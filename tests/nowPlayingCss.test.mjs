@@ -260,7 +260,7 @@ test("mosaic canvas overlays the recovered point-light field at bounded resoluti
 
 test("mosaic reveals immediately while covers decode progressively without text placeholders", () => {
   assert.ok(!mosaicCanvasSource.includes("await preloadWallImages(wallAlbums)"));
-  assert.ok(mosaicCanvasSource.includes("preloadWallImagesProgressively(wallAlbums)"));
+  assert.ok(mosaicCanvasSource.includes("preloadWallImagesProgressively(wallAlbums, wallCache)"));
   assert.ok(mosaicCanvasSource.includes("WALL_IMAGE_LOAD_CONCURRENCY"));
   assert.ok(mosaicCanvasSource.includes("withImageLoadSlot"));
   assert.ok(mosaicCanvasSource.includes("MAX_WALL_IMAGE_EDGE"));

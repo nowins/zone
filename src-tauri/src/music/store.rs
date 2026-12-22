@@ -675,19 +675,35 @@ fn read_playback_snapshot(connection: &Connection) -> Result<MusicPlaybackSnapsh
   })
 }
 
+// The webview names registered tracks, never arbitrary paths or directories.
+pub(crate) fn registered_cover_paths(state: &MusicState, ids: &[String]) -> Result<HashSet<String>, String> {
+  if ids.len() > 128 { return Err("单次请求的封面过多".into()); }
+  let connection = open_music_db(state)?;
+  let mut statement = connection.prepare(
+    "SELECT cover_path FROM music_tracks WHERE id = ?1 AND missing = 0 AND cover_path IS NOT NULL"
+  ).map_err(|error| format!("无法准备封面查询：{error}"))?;
+  let mut paths = HashSet::new();
+  for id in ids {
+    let path: Option<String> = statement.query_row([id], |row| row.get(0)).optional()
+      .map_err(|error| format!("无法读取封面：{error}"))?;
+    if let Some(path) = path { paths.insert(path); }
+  }
+  Ok(paths)
+}
+
 pub(crate) fn load_library_snapshot(state: &MusicState) -> Result<MusicLibrarySnapshot, String> {
   let connection = open_music_db(state)?;
   let folders = list_folders(&connection)?;
   let tracks = list_tracks(&connection)?;
   Ok(MusicLibrarySnapshot {
-    folders: folders.clone(),
-    tracks: tracks.clone(),
+    has_library: !folders.is_empty() || !tracks.is_empty(),
+    folders,
+    tracks,
     playlists: list_playlists(&connection)?,
     home_pins: list_home_pins(&connection)?,
     track_activity: list_track_activity(&connection)?,
     playback: read_playback_snapshot(&connection)?,
     library_revision: get_setting::<i64>(&connection, "music.library_revision")?.unwrap_or(0),
-    has_library: !folders.is_empty() || !tracks.is_empty(),
   })
 }
 
@@ -1451,6 +1467,23 @@ mod tests {
       extension: "mp3".to_string(),
       cover_path: None,
     }
+  }
+
+  #[test]
+  fn cover_grants_require_registered_present_tracks_and_are_bounded() {
+    let state = MusicState::initialize_at(&test_root("cover-grants")).unwrap();
+    let db = open_music_db(&state).unwrap();
+    for id in ["one", "two", "gone"] {
+      let mut track = sample_track(id, &format!("{id}.wav"));
+      track.cover_path = Some(if id == "gone" { "gone.png" } else { "album.jpg" }.into());
+      upsert_track(&db, &track, None, 1).unwrap();
+    }
+    db.execute("UPDATE music_tracks SET missing=1 WHERE id='gone'", []).unwrap();
+    let ids = ["one", "two", "gone", "C:/files/other.jpg"].map(String::from);
+    assert_eq!(registered_cover_paths(&state, &ids).unwrap(), HashSet::from(["album.jpg".into()]));
+    assert!(registered_cover_paths(&state, &vec!["one".into(); 129]).is_err());
+    clear_library(&state).unwrap();
+    assert!(registered_cover_paths(&state, &ids).unwrap().is_empty());
   }
 
   #[test]

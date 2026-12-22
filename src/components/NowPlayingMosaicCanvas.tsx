@@ -1,6 +1,6 @@
 import { NOW_PLAYING_MOTION } from "../motion/tokens";
-import { useEffect, useMemo, useRef } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { useContext, useEffect, useMemo, useRef } from "react";
+import { CoverAccessContext, type CoverAccess } from "../app/coverAccess";
 import type { AlbumGroup, Track } from "../types";
 import { useReducedMotion } from "../motion/useReducedMotion";
 import { buildNowPlayingWall } from "../utils/nowPlayingWall";
@@ -26,10 +26,23 @@ import {
 } from "../utils/nowPlayingCanvas";
 
 const imageReadyListeners = new Set<() => void>();
-const imageCache = new Map<string, IrisMediaImage>();
+type WallCache = {
+  access: CoverAccess;
+  images: Map<string, IrisMediaImage>;
+  pending: Map<string, Promise<IrisMediaImage | null>>;
+};
+
+const caches = new WeakMap<CoverAccess, WallCache>();
+function wallCacheFor(access: CoverAccess): WallCache {
+  let cache = caches.get(access);
+  if (!cache) {
+    cache = { access, images: new Map(), pending: new Map() };
+    caches.set(access, cache);
+  }
+  return cache;
+}
 const turnSurfaces = new WeakMap<IrisMediaImage, HTMLCanvasElement>();
 const coverMaterials = new WeakMap<IrisMediaImage, HTMLCanvasElement>();
-const pendingImageLoads = new Map<string, Promise<IrisMediaImage | null>>();
 const MAX_IMAGE_CACHE = 96;
 const MAX_WALL_IMAGE_EDGE = 384;
 const WALL_IMAGE_LOAD_CONCURRENCY = 4;
@@ -104,6 +117,8 @@ export function NowPlayingMosaicCanvas({
   const wallEntranceStartedRef = useRef(false);
   const motionEnabledRef = useRef(true);
   const reducedMotion = useReducedMotion();
+  const wallCache = wallCacheFor(useContext(CoverAccessContext));
+  const cacheRef = useRef(wallCache);
   const wallAlbums = useMemo(() => buildNowPlayingWall(tracks, activeTrack, queue), [tracks, activeTrack, queue]);
   const wallKey = wallAlbums.map(album => album.coverPath ?? "").join("\0");
 
@@ -133,8 +148,9 @@ export function NowPlayingMosaicCanvas({
     }
     invalidateRef.current();
 
-    return preloadWallImagesProgressively(wallAlbums);
-  }, [onInitialRevealStart, wallKey]);
+    cacheRef.current = wallCache;
+    return preloadWallImagesProgressively(wallAlbums, wallCache);
+  }, [onInitialRevealStart, wallKey, wallCache]);
 
   useEffect(() => {
     motionEnabledRef.current = !reducedMotion;
@@ -231,6 +247,7 @@ export function NowPlayingMosaicCanvas({
           artworkRef.current,
           flipArtworkRef,
           gpu,
+          cacheRef.current.images,
         );
         if (gpuFailed) { gpu?.dispose(); gpu = null; }
         if (flipRef.current.tileIndex < 0 && pendingAlbumsRef.current) {
@@ -314,6 +331,7 @@ function drawMosaic(
   artwork: Array<MosaicArtworkState<IrisMediaImage>>,
   flipArtworkRef: { current: MosaicFlipArtwork | null },
   gpu: IrisGpuRenderer | null,
+  imageCache: Map<string, IrisMediaImage>,
 ) {
   const { width, height, dpr } = size;
   if (width <= 1 || height <= 1) return false;
@@ -652,16 +670,17 @@ function drawImageCover(context: CanvasRenderingContext2D, image: IrisMediaImage
   context.drawImage(image, sourceX, sourceY, sourceWidth, sourceHeight, x, y, width, height);
 }
 
-function preloadWallImagesProgressively(albums: AlbumGroup[]) {
+function preloadWallImagesProgressively(albums: AlbumGroup[], cache: WallCache) {
   const coverPaths = [...new Set(albums.map((album) => album.coverPath).filter((path): path is string => Boolean(path)))];
+  const urls = coverPaths.map(path => cache.access.resolve(path));
   let cancelled = false;
   let nextIndex = 0;
 
   const worker = async () => {
     while (!cancelled && nextIndex < coverPaths.length) {
-      const path = coverPaths[nextIndex];
-      nextIndex += 1;
-      await loadWallImage(path);
+      const index = nextIndex++;
+      const url = await urls[index];
+      if (!cancelled && url) await loadWallImage(cache, coverPaths[index], url);
     }
   };
 
@@ -708,13 +727,13 @@ function waitForImage(image: HTMLImageElement) {
   });
 }
 
-function loadWallImage(path: string) {
+function loadWallImage({ images: imageCache, pending: pendingImageLoads }: WallCache, path: string, url: string) {
   const cached = imageCache.get(path);
   if (cached) return Promise.resolve(cached);
   const pending = pendingImageLoads.get(path);
   if (pending) return pending;
 
-  const load = withImageLoadSlot(() => loadAndResizeWallImage(path)).then((image) => {
+  const load = withImageLoadSlot(() => loadAndResizeWallImage(url)).then((image) => {
     if (!image) return null;
     if (imageCache.size >= MAX_IMAGE_CACHE) {
       const oldestPath = imageCache.keys().next().value;
@@ -750,11 +769,11 @@ async function withImageLoadSlot<T>(load: () => Promise<T>) {
   }
 }
 
-async function loadAndResizeWallImage(path: string) {
+async function loadAndResizeWallImage(url: string) {
   const image = new Image();
   image.crossOrigin = "anonymous";
   image.decoding = "async";
-  image.src = convertFileSrc(path);
+  image.src = url;
   const ready = await waitForImage(image);
   if (!ready || image.naturalWidth <= 0 || image.naturalHeight <= 0) {
     image.src = "";

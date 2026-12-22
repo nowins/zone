@@ -13,34 +13,36 @@ use crate::library::MusicFolder;
 
 #[tauri::command]
 pub(crate) async fn music_get_library_snapshot(
-  app: tauri::AppHandle,
   state: State<'_, MusicState>,
 ) -> Result<MusicLibrarySnapshot, String> {
   let state = state.inner().clone();
+  tauri::async_runtime::spawn_blocking(move || load_library_snapshot(&state))
+    .await.map_err(|error| format!("资料库读取任务异常结束：{error}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn music_allow_covers(
+  app: tauri::AppHandle, state: State<'_, MusicState>, track_ids: Vec<String>,
+) -> Result<Vec<(String, Option<[u8; 16]>)>, String> {
+  let state = state.inner().clone();
   tauri::async_runtime::spawn_blocking(move || {
-    let snapshot = load_library_snapshot(&state)?;
-    crate::image_scope::allow_tracks(&app, &snapshot.tracks);
-    Ok(snapshot)
-  }).await.map_err(|error| format!("资料库读取任务异常结束：{error}"))?
+    let paths = registered_cover_paths(&state, &track_ids)?;
+    Ok(crate::image_scope::allow_music_covers(&app, paths))
+  }).await.map_err(|error| format!("封面读取任务异常结束：{error}"))?
 }
 
 #[tauri::command]
 pub(crate) async fn music_import_legacy_player_state(
-  app: tauri::AppHandle,
   state: State<'_, MusicState>,
   legacy: LegacyPlayerStateV1,
 ) -> Result<MusicLibrarySnapshot, String> {
   let state = state.inner().clone();
-  tauri::async_runtime::spawn_blocking(move || {
-    let snapshot = import_legacy_player_state(&state, legacy)?;
-    crate::image_scope::allow_tracks(&app, &snapshot.tracks);
-    Ok(snapshot)
-  }).await.map_err(|error| format!("资料库迁移任务异常结束：{error}"))?
+  tauri::async_runtime::spawn_blocking(move || import_legacy_player_state(&state, legacy))
+    .await.map_err(|error| format!("资料库迁移任务异常结束：{error}"))?
 }
 
 #[tauri::command]
 pub(crate) async fn music_scan_library(
-  app: tauri::AppHandle,
   progress: tauri::ipc::Channel<usize>,
   state: State<'_, MusicState>,
   folders: Vec<MusicFolder>,
@@ -51,9 +53,7 @@ pub(crate) async fn music_scan_library(
     let _lock = SCAN_LOCK.lock().map_err(|_| "曲库扫描暂不可用".to_string())?;
     let cancelled = || SCAN_GENERATION.load(Ordering::SeqCst) != generation;
     if cancelled() { return Err("曲库扫描已取消".into()); }
-    let result = scan_and_store_library_controlled(&state, folders, &cancelled, &|count| { let _ = progress.send(count); })?;
-    crate::image_scope::allow_tracks(&app, &result.tracks);
-    Ok(result)
+    scan_and_store_library_controlled(&state, folders, &cancelled, &|count| { let _ = progress.send(count); })
   })
     .await
     .map_err(|error| format!("曲库扫描任务异常结束：{error}"))?

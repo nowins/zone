@@ -254,6 +254,7 @@ pub fn run() {
       library::scan_library,
       library::watch_music_folders,
       music::music_get_library_snapshot,
+      music::music_allow_covers,
       music::music_import_legacy_player_state,
       music::music_scan_library,
       music::music_cancel_scan,

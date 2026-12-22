@@ -37,6 +37,7 @@ import {
   musicListTrackFeatures,
   musicGetRadioSession,
 } from "./app/musicLibraryApi";
+import { CoverAccessContext, createCoverAccess } from "./app/coverAccess";
 import { createMusicPersistence } from "./app/musicPersistence";
 import { normalizePlaylists } from "./utils/music";
 import { seedFromTracks } from "./utils/smartDj";
@@ -187,6 +188,7 @@ export default function App() {
     addFolder,
     rescan,
   } = useMusicLibrary({ setQueue, persistenceReady: libraryPersistenceReady });
+  const coverAccess = useMemo(() => createCoverAccess(tracks), [tracks]);
   const metadata = useMetadataEnrichment({
     tracks,
     setTracks,
@@ -1081,6 +1083,7 @@ export default function App() {
   }
 
   return (
+    <CoverAccessContext.Provider value={coverAccess}>
     <div
       ref={shellRef} className={`shell ${compactMode.active ? "shell-compact" : page === "nowPlaying" ? "shell-now-playing" : ""}`}
       data-page-motion="managed"
@@ -1414,5 +1417,6 @@ export default function App() {
         {actionToastElement ?? lastActionToastElement ?? <span style={{ display: "none" }} />}
       </Presence>
     </div>
+    </CoverAccessContext.Provider>
   );
 }
