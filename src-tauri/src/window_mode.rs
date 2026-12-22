@@ -40,11 +40,50 @@ pub(crate) fn fit_initial_window(window: &WebviewWindow) -> tauri::Result<()> {
 }
 
 #[tauri::command]
-pub fn get_main_window_visibility(window: WebviewWindow) -> Result<bool, String> {
+pub fn get_main_window_visibility(window: WebviewWindow, idle: Option<bool>) -> Result<bool, String> {
   main_window(&window)?;
   let visible = window.is_visible().map_err(|error| error.to_string())?;
   let minimized = window.is_minimized().map_err(|error| error.to_string())?;
-  Ok(visible && !minimized)
+  let active = visible && !minimized;
+  if active || idle.unwrap_or(false) {
+    #[cfg(windows)]
+    sync_webview_memory(&window, active);
+  }
+  Ok(active)
+}
+
+#[cfg(windows)]
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+  ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL as MemoryLevel,
+  COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW as LOW,
+  COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL as NORMAL,
+};
+
+#[cfg(windows)]
+fn memory_change(active: bool, current: MemoryLevel) -> Option<MemoryLevel> {
+  let next = if active { NORMAL } else { LOW };
+  (next != current).then_some(next)
+}
+
+#[cfg(windows)]
+fn sync_webview_memory(window: &WebviewWindow, active: bool) {
+  use windows::core::Interface;
+  // Keep the page running for transport controls and podcasts. Older hosts
+  // need no workaround. LOW is sticky, so always restore NORMAL on return.
+  let _ = window.with_webview(move |view| {
+    // SAFETY: the controller stays on its UI thread for the entire operation.
+    unsafe {
+      let Ok(core) = view.controller().CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_19>()) else {
+        return;
+      };
+      let mut level = NORMAL;
+      if core.MemoryUsageTargetLevel(&mut level).is_ok() {
+        if let Some(next) = memory_change(active, level) {
+          let _ = core.SetMemoryUsageTargetLevel(next);
+        }
+      }
+    }
+  });
 }
 
 fn mode_snapshot(window: &WebviewWindow, active: bool) -> Result<CompactMode, String> {
@@ -187,6 +226,15 @@ pub async fn set_compact_mode(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[cfg(windows)]
+  #[test]
+  fn hidden_webviews_restore_the_normal_budget_exactly_once() {
+    assert_eq!(memory_change(true, NORMAL), None);
+    assert_eq!(memory_change(false, NORMAL), Some(LOW));
+    assert_eq!(memory_change(false, LOW), None);
+    assert_eq!(memory_change(true, LOW), Some(NORMAL));
+  }
 
   #[test]
   fn initial_window_fits_the_work_area_including_frame_taskbar_and_dpi() {

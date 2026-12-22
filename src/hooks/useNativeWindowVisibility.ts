@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 
 const WINDOW_CHANGED = "zone-window-changed";
+const IDLE_MEMORY_DELAY_MS = 15_000;
 
 export function refreshWindowVisibility() {
   window.dispatchEvent(new window.Event(WINDOW_CHANGED));
@@ -18,6 +19,8 @@ export function useNativeWindowVisibility() {
     let dirty = false;
     let fallback = false;
     let timer: number | undefined;
+    let idleTimer: number | undefined;
+    let idle = false;
     const stops: Array<() => void> = [];
 
     const schedule = (delay: number) => {
@@ -30,10 +33,20 @@ export function useNativeWindowVisibility() {
       window.clearTimeout(timer);
       pending = true;
       try {
-        const visible = await invoke<boolean>("get_main_window_visibility");
+        const visible = await invoke<boolean>("get_main_window_visibility", { idle });
         if (!alive) return;
         const value = String(visible);
         if (document.documentElement.dataset.zoneWindowVisible !== value) {
+          // A quick task switch should keep hot pages. One delayed visibility
+          // check lets the host lower its budget only if still hidden.
+          window.clearTimeout(idleTimer);
+          idle = false;
+          if (!visible) {
+            idleTimer = window.setTimeout(() => {
+              idle = true;
+              void sync();
+            }, IDLE_MEMORY_DELAY_MS);
+          }
           document.documentElement.dataset.zoneWindowVisible = value;
           document.dispatchEvent(new window.Event(WINDOW_VISIBILITY_EVENT));
         }
@@ -64,6 +77,7 @@ export function useNativeWindowVisibility() {
     return () => {
       alive = false;
       stops.forEach(stop => stop());
+      window.clearTimeout(idleTimer);
       window.clearTimeout(timer);
       window.removeEventListener("focus", sync);
       window.removeEventListener("blur", sync);

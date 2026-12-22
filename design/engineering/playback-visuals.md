@@ -34,6 +34,8 @@
 
 WebView2 隐藏原生窗口时可能仍报告 `document.visibilityState = visible`。`useNativeWindowVisibility` 在原生尺寸、焦点、文档可见性变化以及主动最小化、隐藏时读取主窗口可见状态。连续尺寸变化合并查询，请求中发生变化须再校准。仅在原生事件不可用时低频兜底，查询失败会重试。状态变化通过 DOM 信号停用或恢复音频采样与 Canvas，不增加窗口权限。
 
+主窗口隐藏或最小化持续 15 秒后，复用同一查询做一次校准。Windows 宿主按实际窗口可见性决定是否请求 WebView2 的低内存目标，恢复显示时显式切回正常目标。计时由 `useNativeWindowVisibility` 管理，短时切换或组件卸载会取消。该提示只影响运行时的内存策略，不挂起页面、暂停播放或裁剪进程工作集。旧版运行时不支持时保留正常行为。
+
 关键约束：
 
 - Tauri `convertFileSrc(path)` 默认走 `asset` 协议（通常是 `http://asset.localhost/...`）。

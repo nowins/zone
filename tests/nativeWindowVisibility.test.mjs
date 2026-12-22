@@ -10,7 +10,7 @@ await build({ entryPoints: ['src/hooks/useNativeWindowVisibility.ts'], outfile: 
   builder.onResolve({filter:/^@tauri-apps\/api\/core$/},()=>({path:'core',namespace:'fixture'}));
   builder.onResolve({filter:/^@tauri-apps\/api\/event$/},()=>({path:'event',namespace:'fixture'}));
   builder.onLoad({filter:/^event$/,namespace:'fixture'},()=>({contents:'export const listen = (...args) => globalThis.__listen(...args);',loader:'js'}));
-  builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const isTauri=()=>true; export const invoke=()=>globalThis.__nativeWindowQuery();',loader:'js'}));
+  builder.onLoad({filter:/.*/,namespace:'fixture'},()=>({contents:'export const isTauri=()=>true; export const invoke=(_cmd,options)=>globalThis.__nativeWindowQuery(options);',loader:'js'}));
 } }] });
 const { useNativeWindowVisibility } = await import('../.tmp/native-visibility/hook.js');
 test('native visibility stops visible WebView activity, avoids overlapping queries and cleans late results', async () => {
@@ -50,7 +50,23 @@ test('native visibility stops visible WebView activity, avoids overlapping queri
     assert.equal(timers.size,1,"temporary host failure is retried");
     globalThis.__nativeWindowQuery=async()=>true;await flush();
     assert.equal(timers.size,0);
-    globalThis.__nativeWindowQuery=()=>Promise.resolve(false);await tick();
+    const requests=[];
+    let visible=false;
+    globalThis.__nativeWindowQuery=({idle})=>{requests.push(idle);return Promise.resolve(visible);};
+    await tick();
+    assert.deepEqual([...timers.values()].map(t=>t.delay),[15000]);
+    visible=true;await tick();
+    assert.equal(timers.size,0,'rapid restore cancels the idle request');
+    visible=false;await tick();await tick();
+    assert.deepEqual(requests,[false,false,false,false]);
+    assert.equal(timers.size,1,'repeated hidden notifications keep one deadline');
+    const count=events;
+    await flush();
+    assert.deepEqual(requests,[false,false,false,false,true]);
+    assert.equal(events,count,'the delayed recheck never wakes a hidden canvas');
+    assert.equal(timers.size,0,'idle policy needs no polling');
+    visible=true;await tick();visible=false;await tick();
+    assert.equal(requests.at(-1),false,'returning to the foreground resets the grace period');
     assert.equal(document.visibilityState,'visible');assert.equal(isDocumentVisible(),false);
     const previous=events;await tick();assert.equal(events,previous,'unchanged visibility does not trigger rendering');
     let finish,calls=0;globalThis.__nativeWindowQuery=()=>{calls++;return new Promise(resolve=>finish=resolve);};
