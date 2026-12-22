@@ -1,8 +1,31 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { hash, writeWave } from "./artifactSupport.mjs";
+
+// Only set up the offline episode in the fresh CI identity between launches.
+const feedUrl = "https://example.invalid/ci.xml";
+const feedId = hash("feed\0" + feedUrl);
+const identity = "guid:ci-handoff";
+const episodeId = hash(["episode", feedId, identity].join("\0"));
+async function addOfflineEpisode(dataDirectory, withDb, song) {
+  const directory = join(dataDirectory, "podcast-downloads");
+  const path = join(directory, episodeId + ".wav");
+  await mkdir(directory, { recursive: true });
+  await copyFile(song, path);
+  const size = (await stat(path)).size;
+  withDb(db => {
+    db.prepare(`INSERT INTO podcast_feeds(id, feed_url, title, last_fetched_at, subscribed)
+      VALUES(?, ?, '本地节目', 1, 0)`).run(feedId, feedUrl);
+    db.prepare(`INSERT INTO podcast_episodes(id, feed_id, identity_key, title, duration_seconds, enclosure_url, enclosure_type)
+      VALUES(?, ?, ?, '离线测试单集', 90, 'https://example.invalid/ci.wav', 'audio/wav')`).run(episodeId, feedId, identity);
+    db.prepare(`INSERT INTO podcast_downloads(episode_id, local_path, state, downloaded_bytes, total_bytes, updated_at)
+      VALUES(?, ?, 'downloaded', ?, ?, ?)`).run(episodeId, path, size, size, Date.now());
+    db.prepare(`INSERT INTO podcast_progress(episode_id, position_seconds, duration_seconds, updated_at)
+      VALUES(?, 8, 90, ?)`).run(episodeId, Date.now());
+  });
+}
 
 // Called only after the artifact runner verified a fresh, isolated CI identity.
 export async function checkMusicResources({
@@ -82,6 +105,7 @@ export async function checkMusicResources({
   }});
   await closeNormally();
 
+  await addOfflineEpisode(dataDirectory, withDb, song);
   const tables = ["queue_items", "play_history", "playback_state", "track_stats", "tracks", "playlists", "home_pins", "play_sessions"];
   withDb(db => {
     db.exec("CREATE TABLE qa_writes (name TEXT PRIMARY KEY, n INTEGER NOT NULL DEFAULT 0)");
@@ -181,6 +205,20 @@ export async function checkMusicResources({
   assert.ok(saved.playback.positionSeconds >= 59);
   await css('.zune-controls button[title="下一首"]');
   await until(() => writes().track_stats === 1 && writes().play_sessions === 3, "One settled session and one new session");
+  const switched = await status();
+  assert.equal(switched.id, second.id);
+  assert.notEqual(switched.key, metrics.output.key);
+  const staleRejected = await asynchronous(async key => {
+    try {
+      await window.__TAURI_INTERNALS__.invoke("music_transport", { key, action: { kind: "close" } });
+      return false;
+    } catch { return true; }
+  }, metrics.output.key);
+  assert.ok(staleRejected, "a late close for the previous source must fail");
+  const protectedSource = await status();
+  assert.equal(protectedSource.key, switched.key);
+  assert.ok(protectedSource.playing);
+  metrics.staleCloseRejected = true;
   await toggle(false);
   await delay(800);
   metrics.afterSwitch = writes();
@@ -335,6 +373,58 @@ export async function checkMusicResources({
   await save();
   await assertExclusive();
   assert.equal(metrics.legacyGraph, "suspended");
+
+  // The same element must take over for podcasts and release the output on return.
+  await clickText('//nav[@aria-label="主要导航"]', "播客");
+  await css(`[data-podcast-episode="${episodeId}"] .podcast-play-action`);
+  const episode = () => script(id => {
+    const audio = document.querySelector("audio");
+    return {
+      elements: document.querySelectorAll("audio").length,
+      local: audio.currentSrc.includes("zone-audio") && audio.currentSrc.endsWith(id + ".wav"),
+      playing: !audio.paused && !audio.error, seconds: audio.currentTime, rate: audio.playbackRate,
+    };
+  }, episodeId);
+  await until(async () => {
+    const s = await episode();
+    return s.playing && s.local && s.seconds > 8.25;
+  }, "Offline episode resumes on the one audio element");
+  const started = await episode();
+  assert.equal(started.elements, 1);
+  assert.ok(started.seconds < 13);
+  assert.equal(await status(), null);
+  await css(".podcast-player .podcast-rate-button");
+  await until(async () => (await episode()).rate === 1.25, "Independent podcast speed");
+  await css('.window-controls button[title="关闭到托盘"]');
+  await visible(false);
+  const background = await episode();
+  const startTime = performance.now();
+  await delay(17_000);
+  const endTime = performance.now();
+  const advanced = await episode();
+  assert.ok(advanced.playing && advanced.local && advanced.rate === 1.25);
+  assert.ok(Math.abs(advanced.seconds - background.seconds - 1.25 * (endTime - startTime) / 1000) < 1.5,
+    "The low-memory policy must leave podcast playback and speed intact");
+  assert.equal(await status(), null);
+  await show();
+  await clickText('//nav[@aria-label="主要导航"]', "收藏");
+  await clickText('//nav[@aria-label="收藏视图"]', "歌曲");
+  await until(() => script(() => !!document.querySelector(".collection-track-main")), "Song rows");
+  await script(id => {
+    const song = document.querySelector(`.collection-track-main[data-collection-focus$=":${id}"]`);
+    if (!song) throw Error("First song is missing");
+    song.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  }, first.id);
+  await until(async () => {
+    const s = await status();
+    return s?.playing && s.id === first.id && s.position > 0.5;
+  }, "Music reclaims output after the offline episode");
+  await assertExclusive();
+  const savedPodcast = () => withDb(db => db.prepare("SELECT position_seconds FROM podcast_progress WHERE episode_id=?")
+    .get(episodeId).position_seconds);
+  await until(() => savedPodcast() >= advanced.seconds - 1, "Podcast progress persisted independently");
+  metrics.podcast = { started, background, advanced, saved: savedPodcast(), music: await status() };
+  await save();
   await toggle(false);
   await closeNormally();
   assert.equal(hash(await readFile(song)), digest);
