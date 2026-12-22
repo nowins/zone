@@ -17,7 +17,15 @@ await build({ entryPoints: ["src/App.tsx", "src/components/StartupView.tsx", "sr
       export const isTauri = () => false;
       export const convertFileSrc = path => "asset://" + path;
       export class Channel {}
-      export const listen = async () => () => {};
+      export const listen = async (name, handler) => {
+        if (!name.startsWith("zone://tray-")) return () => {};
+        const set = window.zoneTray.get(name) ?? new Set();
+        window.zoneTray.set(name, set);
+        const subscription = (...args) => handler(...args);
+        set.add(subscription);
+        window.zoneTrayBinds++;
+        return () => set.delete(subscription);
+      };
       export const getCurrentWindow = () => ({
         minimize: async () => window.zoneWindowActions.push("minimize"),
         toggleMaximize: async () => window.zoneWindowActions.push("maximize"),
@@ -49,6 +57,8 @@ function environment(t, overrides = {}) {
   window.HTMLMediaElement.prototype.load = () => {};
   window.HTMLMediaElement.prototype.pause = () => {};
   window.zoneWindowActions = [];
+  window.zoneTray = new Map();
+  window.zoneTrayBinds = 0;
   const commands = [];
   const calls = [];
   window.zoneInvoke = async (command, args) => {
@@ -206,6 +216,33 @@ test("an in-flight edit, failed retry and reversion compare against the last com
   await persist.pins(pins);
   await persist.pins([{ ...pins[0] }]);
   assert.equal(env.commands.filter(c => c === "music_save_home_pins").length, 1);
+});
+
+test("tray controls stay attached through real progress events and invoke only the current action", async t => {
+  const env = environment(t);
+  await env.mount();
+  globalThis.requestAnimationFrame = window.requestAnimationFrame;
+  globalThis.cancelAnimationFrame = window.cancelAnimationFrame;
+  t.after(() => { delete globalThis.requestAnimationFrame; delete globalThis.cancelAnimationFrame; });
+  const audio = document.querySelector("audio");
+  let plays = 0, paused = true;
+  Object.defineProperty(audio, "paused", { get: () => paused });
+  Object.defineProperty(audio, "duration", { get: () => 120 });
+  audio.play = async () => { plays++; paused = false; };
+  audio.pause = () => { paused = true; };
+  const fire = () => act(async () => { for (const handler of window.zoneTray.get("zone://tray-toggle")) handler(); });
+  assert.deepEqual([...window.zoneTray.values()].map(set => set.size), [1, 1, 1]);
+  const initial = window.zoneTrayBinds;
+  await act(async () => audio.dispatchEvent(new Event("loadedmetadata")));
+  await fire();
+  assert.equal(plays, 1);
+  for (let i = 0; i < 24; i++) {
+    await act(async () => { audio.currentTime = 43 + i / 4; audio.dispatchEvent(new Event("timeupdate")); });
+  }
+  await fire();
+  assert.equal(paused, true);
+  assert.equal(plays, 1);
+  assert.equal(window.zoneTrayBinds - initial, 0);
 });
 
 test("restoration is read-only and a user edit writes only the affected state", async t => {

@@ -163,6 +163,12 @@ pub(crate) fn enqueue_missing_feature_jobs(
   connection: &Connection,
   limit: usize,
 ) -> Result<i64, String> {
+  enqueue_due_feature_jobs(connection, limit, i64::MAX)
+}
+
+pub(super) fn enqueue_due_feature_jobs(
+  connection: &Connection, limit: usize, retry_before: i64,
+) -> Result<i64, String> {
   let now = unix_millis();
   let mut statement = connection
     .prepare(
@@ -175,14 +181,15 @@ pub(crate) fn enqueue_missing_feature_jobs(
         ON j.track_id = t.id
       WHERE t.missing = 0
         AND f.track_id IS NULL
-        AND (j.track_id IS NULL OR j.status IN ('failed', 'cancelled'))
+        AND (j.track_id IS NULL OR j.status IN ('done', 'cancelled')
+          OR (j.status = 'failed' AND COALESCE(j.finished_at, 0) <= ?3))
       ORDER BY t.added_at DESC, t.id
       LIMIT ?2
       ",
     )
     .map_err(|error| format!("无法查询待分析曲目：{error}"))?;
   let ids = statement
-    .query_map(params![FEATURE_ANALYZER_VERSION, limit as i64], |row| row.get::<_, String>(0))
+    .query_map(params![FEATURE_ANALYZER_VERSION, limit as i64, retry_before], |row| row.get::<_, String>(0))
     .map_err(|error| format!("无法查询待分析曲目：{error}"))?
     .collect::<Result<Vec<_>, _>>()
     .map_err(|error| format!("无法查询待分析曲目：{error}"))?;
@@ -201,6 +208,7 @@ pub(crate) fn enqueue_missing_feature_jobs(
           queued_at = excluded.queued_at,
           started_at = NULL,
           finished_at = NULL
+        WHERE music_feature_jobs.status NOT IN ('running', 'pending')
         ",
         params![track_id, now],
       )

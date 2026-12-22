@@ -780,6 +780,7 @@ pub(crate) fn import_legacy_player_state(
   transaction
     .commit()
     .map_err(|error| format!("无法提交旧播放状态导入：{error}"))?;
+  super::request_feature_analysis();
   drop(connection);
   load_library_snapshot(state)
 }
@@ -858,6 +859,7 @@ pub(crate) fn scan_and_store_library_controlled(
   transaction
     .commit()
     .map_err(|error| format!("无法提交扫描结果：{error}"))?;
+  super::request_feature_analysis();
 
   Ok(MusicScanWriteResult {
     folders: scan.folders,

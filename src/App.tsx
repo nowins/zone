@@ -11,7 +11,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Titlebar } from "./components/Titlebar";
 import { useCompactMode } from "./hooks/useCompactMode";
 import { useSurfaceTheme } from "./hooks/useSurfaceTheme";
-import { useNativeWindowVisibility } from "./hooks/useNativeWindowVisibility";
+import { useEvent } from "./hooks/useEvent";
+import { refreshWindowVisibility, useNativeWindowVisibility } from "./hooks/useNativeWindowVisibility";
 import { useTouchInteractions } from "./hooks/useTouchInteractions";
 import { AppHeader } from "./components/AppHeader";
 import { PlayerBar } from "./components/PlayerBar";
@@ -768,21 +769,25 @@ export default function App() {
   }
 
 
+  const onTrayToggle = useEvent(() => togglePlay());
+  const onTrayPrevious = useEvent(() => {
+    if (activePodcastEpisode) seek(Math.max(0, progress - 15));
+    else move(-1);
+  });
+  const onTrayNext = useEvent(() => {
+    if (activePodcastEpisode) playNextPodcastEpisode();
+    else move(1);
+  });
+
   useEffect(() => {
-    let unlisteners: Array<() => void> = [];
+    const unlisteners: Array<() => void> = [];
     let cancelled = false;
     async function bindTrayEvents() {
       try {
         const pairs: Array<[string, () => void]> = [
-          ["zone://tray-toggle", () => togglePlay()],
-          ["zone://tray-previous", () => {
-            if (activePodcastEpisode) seek(Math.max(0, progress - 15));
-            else move(-1);
-          }],
-          ["zone://tray-next", () => {
-            if (activePodcastEpisode) playNextPodcastEpisode();
-            else move(1);
-          }],
+          ["zone://tray-toggle", onTrayToggle],
+          ["zone://tray-previous", onTrayPrevious],
+          ["zone://tray-next", onTrayNext],
         ];
         for (const [eventName, handler] of pairs) {
           const unlisten = await listen(eventName, handler);
@@ -801,7 +806,7 @@ export default function App() {
       cancelled = true;
       for (const unlisten of unlisteners) unlisten();
     };
-  }, [activePodcastEpisode, progress, togglePlay, move, seek, playNextPodcastEpisode]);
+  }, [onTrayToggle, onTrayPrevious, onTrayNext]);
 
 
   useEffect(() => {
@@ -822,6 +827,7 @@ export default function App() {
         event.preventDefault();
         try {
           await appWindow.hide();
+          refreshWindowVisibility();
         } catch (error) {
           if (import.meta.env.DEV) console.warn("[window] hide on close failed", error);
           try {

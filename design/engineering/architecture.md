@@ -95,6 +95,7 @@
 - `src-tauri/src/webview_runtime.rs`：Windows 窗口创建前的 WebView2 检测；优先系统运行时，缺失时选择主程序相邻的包内离线运行时。打包与版本维护见 [安装与发布](../../packaging/README.md)。
 - `src-tauri/src/window_mode.rs`：主窗口专用的 `get_compact_mode` / `set_compact_mode` / `set_compact_pinned`，统一返回模式与实际置顶状态。仅接受模式或置顶布尔值，置顶操作限小屏期间；原生端保存正常窗口几何、最大化与置顶快照，应用预设尺寸与工作区边界并处理回滚。不开放任意尺寸／位置参数，不增加通用窗口 capabilities。
 - `src-tauri/src/db/` 与 `src-tauri/src/music/`：音乐 SQLite schema、状态快照/迁移、可取消扫描、特征与电台逻辑；`beat_window.rs` 经 Symphonia 有界解码供前端 Worker 预分析。
+- `src-tauri/src/music/worker.rs` 的分析线程在启动时补偿中断和旧版任务，在扫描和导入提交后、手动请求或重试到期时处理工作。无任务时释放数据库连接并阻塞，通知在处理过程中到达也会保留。托盘监听只注册一次，通过 `useEvent` 访问最新的音乐与播客操作。
 - `src/workers/beatAnalysis.worker.ts`：节拍计算 Worker；由 `useAudioEngine` 管理请求与缓存。
 - `src-tauri/src/diagnostics.rs` 与 `src/utils/diagnostics.ts`：本地诊断和保存对话框导出。
 - `src-tauri/src/library.rs`：曲库扫描与目录监听。命令 `select_music_folder`、`watch_music_folders`；底层扫描 helper 供 `music_scan_library` 调用；`LibraryWatcherState`、`MusicFolder`/`Track`/`ScanResult`/`LibraryFilesChanged`、`is_supported_audio`、`track_from_path`、封面提取与缓存（内嵌封面写入缓存目录）、GBK 乱码修复族、`stable_track_id`。

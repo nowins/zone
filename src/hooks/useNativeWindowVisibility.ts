@@ -1,6 +1,13 @@
 import { useEffect } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
+
+const WINDOW_CHANGED = "zone-window-changed";
+
+export function refreshWindowVisibility() {
+  window.dispatchEvent(new window.Event(WINDOW_CHANGED));
+}
 
 /** WebView2 may remain document-visible when its native window is hidden. */
 export function useNativeWindowVisibility() {
@@ -8,8 +15,19 @@ export function useNativeWindowVisibility() {
     if (!isTauri()) return;
     let alive = true;
     let pending = false;
+    let dirty = false;
+    let fallback = false;
+    let timer: number | undefined;
+    const stops: Array<() => void> = [];
+
+    const schedule = (delay: number) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(sync, delay);
+    };
     const sync = async () => {
-      if (pending || !alive) return;
+      if (!alive) return;
+      if (pending) { dirty = true; return; }
+      window.clearTimeout(timer);
       pending = true;
       try {
         const visible = await invoke<boolean>("get_main_window_visibility");
@@ -19,19 +37,37 @@ export function useNativeWindowVisibility() {
           document.documentElement.dataset.zoneWindowVisible = value;
           document.dispatchEvent(new window.Event(WINDOW_VISIBILITY_EVENT));
         }
-      } catch { /* Keep the last known visibility when the host is unavailable. */ }
-      finally { pending = false; }
+        if (fallback) schedule(5000);
+      } catch {
+        if (alive) schedule(1000);
+      } finally {
+        pending = false;
+        if (dirty) { dirty = false; void sync(); }
+      }
     };
-    void sync();
-    const timer = window.setInterval(() => void sync(), 1000);
+
+    // Coalesce native resize bursts, including minimize/restore without focus.
+    const observe = async (event: string) => {
+      try {
+        const unlisten = await listen(event, () => { if (alive) schedule(80); });
+        if (alive) stops.push(unlisten);
+        else unlisten();
+      } catch {
+        fallback = true;
+      }
+    };
+    void Promise.all([observe("tauri://resize"), observe("zone://window-show-changed")]).then(sync);
     window.addEventListener("focus", sync);
     window.addEventListener("blur", sync);
+    window.addEventListener(WINDOW_CHANGED, sync);
     document.addEventListener("visibilitychange", sync);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      stops.forEach(stop => stop());
+      window.clearTimeout(timer);
       window.removeEventListener("focus", sync);
       window.removeEventListener("blur", sync);
+      window.removeEventListener(WINDOW_CHANGED, sync);
       document.removeEventListener("visibilitychange", sync);
       delete document.documentElement.dataset.zoneWindowVisible;
     };

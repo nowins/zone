@@ -1,3 +1,4 @@
+import { refreshWindowVisibility } from "../hooks/useNativeWindowVisibility";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minus, Pin, Settings2, Smartphone, Square, X } from "lucide-react";
 
@@ -57,7 +58,7 @@ export function Titlebar({
         >
           {compact ? <Maximize2 size={14} /> : <Smartphone size={14} />}
         </button> : null}
-        <button onClick={() => appWindow.minimize()} title="最小化">
+        <button onClick={() => appWindow.minimize().then(refreshWindowVisibility)} title="最小化">
           <Minus size={15} />
         </button>
         {!compact ? <button onClick={() => appWindow.toggleMaximize()} title="最大化">
@@ -67,7 +68,10 @@ export function Titlebar({
           onClick={() => {
             void (async () => {
               try {
-                if (closeToTray) await appWindow.hide();
+                if (closeToTray) {
+                  await appWindow.hide();
+                  refreshWindowVisibility();
+                }
                 else {
                   // Prefer destroy so a lingering closeRequested interceptor
                   // cannot soft-swallow the exit when tray mode is off.

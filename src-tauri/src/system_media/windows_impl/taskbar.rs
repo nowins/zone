@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::mem::size_of_val;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use tauri::Emitter;
 use windows::core::{HSTRING, Result as WindowsResult};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -19,7 +20,7 @@ use windows::Win32::UI::Shell::{
     THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HICON, WM_COMMAND, WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY,
+    HICON, WM_COMMAND, WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY, WM_SHOWWINDOW,
 };
 
 pub(super) fn configure_custom_thumbnail(hwnd: HWND) {
@@ -157,6 +158,9 @@ pub(super) unsafe extern "system" fn taskbar_subclass_proc(
     if message == data.taskbar_created_message {
         data.added.store(false, Ordering::Relaxed);
         unsafe { refresh_taskbar(hwnd, data, true) };
+    } else if message == WM_SHOWWINDOW {
+        // Showing or hiding an unfocused WebView need not cause a focus event.
+        let _ = data.app.emit("zone://window-show-changed", ());
     } else if message == WM_DWMSENDICONICTHUMBNAIL {
         let raw_size = lparam.0 as usize;
         let max_width = ((raw_size >> 16) & 0xffff) as u32;

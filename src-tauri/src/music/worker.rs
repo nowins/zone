@@ -7,25 +7,94 @@
 //! non-blocking indicator.
 use rusqlite::{params, Connection};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 use super::features::{
-  analyze_and_store_track_with_pcm, enqueue_missing_feature_jobs, feature_status,
+  analyze_and_store_track_with_pcm, enqueue_due_feature_jobs, feature_status, FEATURE_ANALYZER_VERSION,
 };
 use super::pcm::summarize_pcm_from_path;
 use super::types::MusicState;
 use crate::db::open_zone_database;
 
 const BATCH_SIZE: usize = 8;
-const IDLE_DELAY_MS: u64 = 1500;
+const RETRY_MS: i64 = 60_000;
 
 static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
-static WAKE_SIGNAL: OnceLock<Mutex<bool>> = OnceLock::new();
+static WAKE: WakeSignal = WakeSignal::new();
 
-fn wake_signal() -> &'static Mutex<bool> {
-  WAKE_SIGNAL.get_or_init(|| Mutex::new(false))
+struct WakeSignal {
+  pending: Mutex<bool>,
+  ready: Condvar,
+}
+
+impl WakeSignal {
+  const fn new() -> Self {
+    Self { pending: Mutex::new(false), ready: Condvar::new() }
+  }
+
+  fn notify(&self) {
+    *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    self.ready.notify_one();
+  }
+
+  fn wait(&self, timeout: Option<Duration>) {
+    let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pending = match timeout {
+      Some(delay) => self.ready.wait_timeout_while(pending, delay, |flag| !*flag)
+        .unwrap_or_else(|e| e.into_inner()).0,
+      None => self.ready.wait_while(pending, |flag| !*flag).unwrap_or_else(|e| e.into_inner()),
+    };
+    *pending = false;
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn wake_during_work_is_latched_and_duplicate_requests_coalesce() {
+    let signal = std::sync::Arc::new(WakeSignal::new());
+    let (send, recv) = std::sync::mpsc::channel();
+    signal.notify();
+    signal.notify();
+    let worker = signal.clone();
+    let thread = std::thread::spawn(move || {
+      for n in 0..2 {
+        worker.wait(None);
+        send.send(n).unwrap();
+      }
+    });
+    assert_eq!(recv.recv_timeout(Duration::from_secs(3)).unwrap(), 0);
+    assert!(recv.recv_timeout(Duration::from_millis(50)).is_err());
+    signal.notify();
+    assert_eq!(recv.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+    thread.join().unwrap();
+    signal.wait(Some(Duration::from_millis(1)));
+  }
+
+  #[test]
+  fn only_stale_or_due_jobs_wake_the_worker() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("
+      CREATE TABLE music_tracks (id TEXT PRIMARY KEY, missing INTEGER, added_at INTEGER);
+      CREATE TABLE music_track_features (track_id TEXT, analyzer_version INTEGER);
+      CREATE TABLE music_feature_jobs (track_id TEXT PRIMARY KEY, status TEXT, attempts INTEGER,
+        last_error TEXT, queued_at INTEGER, started_at INTEGER, finished_at INTEGER);
+      INSERT INTO music_tracks VALUES ('old',0,1),('good',0,2),('offline',1,3),('error',0,4);
+      INSERT INTO music_feature_jobs(track_id,status,finished_at) VALUES
+        ('old','done',1),('good','done',2),('offline','failed',3),('error','failed',4000);
+      INSERT INTO music_track_features VALUES ('old',0);
+    ").unwrap();
+    db.execute("INSERT INTO music_track_features VALUES ('good',?1)", [FEATURE_ANALYZER_VERSION]).unwrap();
+    assert_eq!(enqueue_due_feature_jobs(&db, 10, 0).unwrap(), 1);
+    assert_eq!(enqueue_due_feature_jobs(&db, 10, 0).unwrap(), 0);
+    assert_eq!(retry_delay(&db, 5000).unwrap(), Some(Duration::from_secs(59)));
+    assert_eq!(enqueue_due_feature_jobs(&db, 10, 4000).unwrap(), 1);
+    assert_eq!(retry_delay(&db, 64_000).unwrap(), None);
+  }
 }
 
 /// Ensure the background worker is running. Safe to call multiple times.
@@ -38,55 +107,53 @@ pub(crate) fn start_feature_worker(app: AppHandle, state: MusicState) {
 
 /// Ask the worker to look for new jobs soon (e.g. after a scan or manual trigger).
 pub(crate) fn request_feature_analysis() {
-  if let Ok(mut pending) = wake_signal().lock() {
-    *pending = true;
-  }
+  WAKE.notify();
 }
 
 fn run_worker(app: AppHandle, state: MusicState) {
+  if state.ensure_ready().is_err() { return; }
+  let mut recover = true;
   loop {
-    if state.ensure_ready().is_err() {
-      std::thread::sleep(Duration::from_millis(IDLE_DELAY_MS * 4));
-      continue;
-    }
-
-    let mut connection = match open_zone_database(state.db_path()) {
-      Ok(connection) => connection,
-      Err(_) => {
-        std::thread::sleep(Duration::from_millis(IDLE_DELAY_MS * 4));
-        continue;
+    // Drop the connection before sleeping. A commit racing this call leaves
+    // the predicate set, so the next wait returns immediately.
+    match run_batch(&app, &state, recover) {
+      Ok(delay) => {
+        recover = false;
+        WAKE.wait(delay);
       }
-    };
-
-    // Top up the queue with any tracks that still lack current-version features.
-    let _ = enqueue_missing_feature_jobs(&connection, BATCH_SIZE * 4);
-
-    let processed = match process_batch(&mut connection, &app, BATCH_SIZE) {
-      Ok(count) => count,
       Err(error) => {
         eprintln!("[features] background batch failed: {error}");
-        0
+        recover = true;
+        WAKE.wait(Some(Duration::from_secs(6)));
       }
-    };
-
-    if processed == 0 {
-      // Nothing to do; wait for a wake-up or poll again slowly.
-      let signaled = wake_signal()
-        .lock()
-        .map(|mut flag| {
-          let was = *flag;
-          *flag = false;
-          was
-        })
-        .unwrap_or(false);
-      if !signaled {
-        std::thread::sleep(Duration::from_millis(IDLE_DELAY_MS * 4));
-      }
-    } else {
-      // Yield briefly between batches to stay out of the way of playback.
-      std::thread::sleep(Duration::from_millis(IDLE_DELAY_MS / 3));
     }
   }
+}
+
+fn run_batch(app: &AppHandle, state: &MusicState, recover: bool) -> Result<Option<Duration>, String> {
+  let mut connection = open_zone_database(state.db_path())?;
+  if recover {
+    connection.execute("UPDATE music_feature_jobs SET status='pending' WHERE status='running'", [])
+      .map_err(|error| format!("无法恢复分析任务：{error}"))?;
+  }
+  enqueue_due_feature_jobs(&connection, BATCH_SIZE * 4, crate::db::unix_millis() - RETRY_MS)?;
+  if process_batch(&mut connection, app, BATCH_SIZE)? > 0 {
+    return Ok(Some(Duration::from_millis(500)));
+  }
+  retry_delay(&connection, crate::db::unix_millis())
+}
+
+fn retry_delay(connection: &Connection, now: i64) -> Result<Option<Duration>, String> {
+  let failed_at: Option<i64> = connection.query_row(
+    "SELECT MIN(j.finished_at) FROM music_feature_jobs j
+     JOIN music_tracks t ON t.id = j.track_id AND t.missing = 0
+     LEFT JOIN music_track_features f ON f.track_id = j.track_id AND f.analyzer_version = ?1
+     WHERE j.status = 'failed' AND f.track_id IS NULL",
+    [FEATURE_ANALYZER_VERSION], |row| row.get(0),
+  ).map_err(|error| format!("无法读取重试时间：{error}"))?;
+  Ok(failed_at.map(|at| Duration::from_millis(
+    at.saturating_add(RETRY_MS).saturating_sub(now).clamp(1, RETRY_MS) as u64,
+  )))
 }
 
 fn process_batch(
@@ -101,7 +168,7 @@ fn process_batch(
       SELECT j.track_id, t.path
       FROM music_feature_jobs j
       JOIN music_tracks t ON t.id = j.track_id
-      WHERE j.status IN ('pending', 'failed') AND t.missing = 0
+      WHERE j.status = 'pending' AND t.missing = 0
       ORDER BY j.queued_at ASC
       LIMIT ?1
       ",
@@ -115,12 +182,9 @@ fn process_batch(
     .collect::<Result<Vec<_>, _>>()
     .map_err(|error| format!("无法读取分析任务：{error}"))?;
 
-  if jobs.is_empty() {
-    emit_status(connection, app);
-    return Ok(0);
-  }
-
+  let total = jobs.len();
   let mut processed = 0_usize;
+  let mut last_update = std::time::Instant::now();
   for (track_id, path) in jobs {
     connection
       .execute(
@@ -153,7 +217,10 @@ fn process_batch(
       }
     }
     processed += 1;
-    emit_status(connection, app);
+    if processed == total || last_update.elapsed() >= Duration::from_millis(250) {
+      emit_status(connection, app);
+      last_update = std::time::Instant::now();
+    }
   }
   Ok(processed)
 }
