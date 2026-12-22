@@ -30,19 +30,33 @@ export async function checkMusicResources({
     try { db.exec("PRAGMA busy_timeout=3000"); return run(db); }
     finally { db.close(); }
   };
-  const scan = () => asynchronous(async path => {
+  const scan = (options = {}) => asynchronous(async (path, options) => {
     const api = window.__TAURI_INTERNALS__;
     const callback = api.transformCallback(() => {});
     try {
       return await api.invoke("music_scan_library", {
-        folders: [{ path, name: "CI playback" }], progress: "__CHANNEL__:" + callback,
+        folders: [{ path, name: "CI playback" }], progress: "__CHANNEL__:" + callback, ...options,
       });
     } finally { api.unregisterCallback(callback); }
-  }, folder);
+  }, folder, options);
 
   await launch();
   const result = await scan();
   assert.equal(result.tracks.length, 429);
+  assert.equal(result.parsed, 429);
+  const knownRevision = result.libraryRevision;
+  const unchanged = await scan({ knownRevision, changedPaths: [] });
+  assert.deepEqual(unchanged, { libraryRevision: knownRevision, parsed: 0 });
+  const edited = join(folder, "track-23.wav");
+  await writeWave(edited, { seconds: 1.25 });
+  const changed = await scan({ knownRevision, changedPaths: [edited] });
+  assert.equal(changed.parsed, 1);
+  assert.equal(changed.libraryRevision, knownRevision + 1);
+  assert.equal(changed.tracks.find(track => track.path === edited).duration_seconds, 1);
+  const reconciled = await scan();
+  assert.equal(reconciled.parsed, 429);
+  assert.equal(reconciled.libraryRevision, changed.libraryRevision);
+  assert.deepEqual(changed.tracks, reconciled.tracks, "incremental and full results must agree");
   const first = result.tracks.find(track => track.path === song);
   const second = result.tracks.find(track => track.path === next);
   assert.equal(first.cover_path, cover);
@@ -76,7 +90,7 @@ export async function checkMusicResources({
     }
   });
   const writes = () => withDb(db => Object.fromEntries(db.prepare("SELECT name,n FROM qa_writes WHERE n>0").all().map(row => [row.name, row.n])));
-  const metrics = {};
+  const metrics = { scans: { full: result.parsed, unchanged: unchanged.parsed, single: changed.parsed } };
   const save = () => writeFile(join(report, "music-resources.json"), JSON.stringify(metrics, null, 2));
   await launch();
   await until(() => script(() => {
