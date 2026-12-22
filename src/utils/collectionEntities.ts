@@ -1,3 +1,4 @@
+import { NOW_PLAYING_WALL_TILE_COUNT } from "./nowPlayingWall.js";
 import { albumKey, bestAlbumArtist, compareTracksForAlbum } from "./music.js";
 import type { AlbumGroup, ArtistGroup, ContextPayload, Track } from "../types";
 
@@ -18,6 +19,10 @@ export type CollectionEntityRef =
 export function buildCollectionIndex(tracks: Track[]) {
   const trackById = new Map(tracks.map(track => [track.id, track]));
   const grouped = new Map<string, Track[]>();
+  const photoTracks = new Map<string, Track[]>();
+  const originalOrder = new Map<string, Track[]>();
+  const firstCovers: string[] = [];
+  let hasEmptyAlbumCredit = false;
   const artistsByName = new Map<string, CollectionArtist>();
   const artist = (name: string) => {
     let value = artistsByName.get(name);
@@ -32,9 +37,21 @@ export function buildCollectionIndex(tracks: Track[]) {
     const group = grouped.get(key);
     if (group) group.push(track); else grouped.set(key, [track]);
     artist(track.artist).performedTracks.push(track);
+    if (track.album_artist === "") hasEmptyAlbumCredit = true;
+    if (track.artist_image_path || track.artist_images?.length) {
+      const names = new Set([track.artist, track.album_artist].map(name => name?.trim().toLocaleLowerCase()));
+      for (const name of names) {
+        if (!name) continue;
+        const bucket = photoTracks.get(name);
+        if (bucket) bucket.push(track); else photoTracks.set(name, [track]);
+      }
+    }
   }
   const albums: AlbumGroup[] = [...grouped].map(([key, items]) => {
     const sorted = [...items].sort(compareTracksForAlbum);
+    // The mosaic uses source order, even if collection display order differs.
+    if (sorted.some((item, i) => item !== items[i])) originalOrder.set(key, items);
+    if (firstCovers.length < NOW_PLAYING_WALL_TILE_COUNT && items.some(item => item.cover_path)) firstCovers.push(key);
     return { key, album: sorted[0].album, artist: bestAlbumArtist(sorted), tracks: sorted,
       coverPath: sorted.find(track => track.cover_path)?.cover_path,
       biography: sorted.find(track => track.album_description)?.album_description };
@@ -58,7 +75,8 @@ export function buildCollectionIndex(tracks: Track[]) {
     value.imagePath = profile?.artist_image_path || profile?.artist_images?.[0]?.path;
     value.biography = profile?.artist_biography;
   }
-  return { tracks, trackById, albums, albumByKey, albumByTrackId, artists, artistsByName };
+  const artwork = { firstCovers, originalOrder, photoTracks, hasEmptyAlbumCredit };
+  return { tracks, trackById, albums, albumByKey, albumByTrackId, artists, artistsByName, artwork };
 }
 export type CollectionIndex = ReturnType<typeof buildCollectionIndex>;
 

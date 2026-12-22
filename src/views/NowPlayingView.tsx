@@ -18,6 +18,7 @@ import type { FlipSource } from "../motion/flip";
 import { Presence, useLastNonNull } from "../motion/presence";
 import { MOTION_DURATIONS, NOW_PLAYING_MOTION } from "../motion/tokens";
 import { useReducedMotion } from "../motion/useReducedMotion";
+import type { CollectionIndex } from "../utils/collectionEntities";
 import type { RepeatMode, Track } from "../types";
 
 const IDLE_CHROME_DELAY = 5_000;
@@ -27,6 +28,7 @@ const IDLE_CHROME_DELAY = 5_000;
 const STAGE_ENTRANCE_MS = NOW_PLAYING_MOTION.nowStage;
 
 export function NowPlayingView({
+  collectionIndex,
   track,
   tracks,
   queue,
@@ -55,6 +57,7 @@ export function NowPlayingView({
 }: {
   track: Track | null;
   tracks: Track[];
+  collectionIndex?: CollectionIndex;
   queue: Track[];
   isPlaying: boolean;
   playbackClock: () => number;
@@ -345,13 +348,14 @@ export function NowPlayingView({
       onBlurCapture={wakeChrome}
     >
       <NowPlayingMosaicCanvas
+        collectionIndex={collectionIndex}
         tracks={tracks}
         activeTrack={track}
         queue={queue}
         isPlaying={isPlaying && !artistOpaque}
         onInitialRevealStart={handleInitialWallRevealStart}
       />
-      <NowPlayingArtistCanvas tracks={tracks} activeTrack={track} isPlaying={isPlaying} onOpaqueChange={setArtistOpaque} />
+      <NowPlayingArtistCanvas collectionIndex={collectionIndex} tracks={tracks} activeTrack={track} isPlaying={isPlaying} onOpaqueChange={setArtistOpaque} />
       <div className="now-canvas-grade" />
       <LyricsStage
         document={lyrics.document}

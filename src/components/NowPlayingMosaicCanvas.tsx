@@ -1,6 +1,7 @@
 import { NOW_PLAYING_MOTION } from "../motion/tokens";
 import { useContext, useEffect, useMemo, useRef } from "react";
 import { CoverAccessContext, type CoverAccess } from "../app/coverAccess";
+import type { CollectionIndex } from "../utils/collectionEntities";
 import type { AlbumGroup, Track } from "../types";
 import { useReducedMotion } from "../motion/useReducedMotion";
 import { buildNowPlayingWall } from "../utils/nowPlayingWall";
@@ -74,12 +75,14 @@ type MosaicFlipArtwork = {
 type MosaicTileArtwork = { image: IrisMediaImage | null; previous: IrisMediaImage | null; mix: number };
 
 export function NowPlayingMosaicCanvas({
+  collectionIndex,
   tracks,
   queue = EMPTY_QUEUE,
   activeTrack,
   isPlaying,
   onInitialRevealStart,
 }: {
+  collectionIndex?: CollectionIndex;
   tracks: Track[];
   queue?: Track[];
   activeTrack: Track | null;
@@ -119,7 +122,7 @@ export function NowPlayingMosaicCanvas({
   const reducedMotion = useReducedMotion();
   const wallCache = wallCacheFor(useContext(CoverAccessContext));
   const cacheRef = useRef(wallCache);
-  const wallAlbums = useMemo(() => buildNowPlayingWall(tracks, activeTrack, queue), [tracks, activeTrack, queue]);
+  const wallAlbums = useMemo(() => buildNowPlayingWall(tracks, activeTrack, queue, collectionIndex), [tracks, activeTrack, queue, collectionIndex]);
   const wallKey = wallAlbums.map(album => album.coverPath ?? "").join("\0");
 
   useEffect(() => {

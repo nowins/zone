@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { NOW_PLAYING_MOTION } from "../motion/tokens";
 import { useReducedMotion } from "../motion/useReducedMotion";
+import type { CollectionIndex } from "../utils/collectionEntities";
 import type { Track } from "../types";
 import {
   advanceArtistPhotoOpacity,
@@ -25,7 +26,8 @@ import type { IrisTypography } from "../utils/irisGpuRenderer";
 
 const MAX_DECODED_PHOTO_EDGE = 1600;
 
-export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqueChange }: {
+export function NowPlayingArtistCanvas({ tracks, activeTrack, collectionIndex, isPlaying, onOpaqueChange }: {
+  collectionIndex?: CollectionIndex;
   tracks: Track[];
   activeTrack: Track | null;
   isPlaying: boolean;
@@ -34,7 +36,7 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqu
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const reduced = useReducedMotion();
   const artist = nowPlayingArtistIdentity(activeTrack);
-  const paths = useMemo(() => selectNowPlayingArtistPhotos(tracks, activeTrack), [tracks, activeTrack]);
+  const paths = useMemo(() => selectNowPlayingArtistPhotos(tracks, activeTrack, collectionIndex), [tracks, activeTrack, collectionIndex]);
   const poolKey = paths.join("\0");
   const artistRef = useRef<string | null>(null);
   const sceneRef = useRef(createArtistPhotoScene());

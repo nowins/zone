@@ -1292,6 +1292,7 @@ export default function App() {
             /></Suspense>
           ) : (
             <NowPlayingView
+              collectionIndex={collectionIndex}
               track={activeTrack}
               tracks={tracks}
               queue={playbackQueueTracks}
