@@ -63,8 +63,9 @@ pub(crate) async fn music_scan_library(
 pub(crate) fn music_save_playlists(
   state: State<'_, MusicState>,
   playlists: Vec<PlaylistRecord>,
+  removed_ids: Option<Vec<String>>,
 ) -> Result<(), String> {
-  save_playlists(state.inner(), playlists)
+  save_playlists(state.inner(), playlists, removed_ids)
 }
 
 #[tauri::command]

@@ -796,17 +796,6 @@ export function usePlaybackControls({
     });
   }
 
-  function updateTrackActivity(trackId: string, update: (current: ReturnType<typeof createTrackActivity>) => ReturnType<typeof createTrackActivity>) {
-    setTrackActivity((current) => {
-      const next = {
-        ...current,
-        [trackId]: update(createTrackActivity(current[trackId])),
-      };
-      trackActivityRef.current = next;
-      return next;
-    });
-  }
-
   function markEffectivePlay() {
     // Play counting is finalized by Rust play_sessions aggregation.
     const session = playbackSessionRef.current;

@@ -50,15 +50,17 @@ export function useMusicLibrary({
     const now = Date.now();
     const isMigrating = activityMigrationRef.current;
     setTrackActivity((current) => {
-      const next: TrackActivityMap = { ...current };
+      let next = current;
       for (const track of tracks) {
-        const migrationBaseline = isMigrating ? track.added_at ?? now : now;
-        next[track.id] = createTrackActivity(current[track.id], migrationBaseline);
+        if (current[track.id] && persistenceReady) continue;
+        if (next === current) next = { ...current };
+        const baseline = isMigrating ? track.added_at ?? now : now;
+        next[track.id] = createTrackActivity(current[track.id], baseline);
       }
       return next;
     });
     activityMigrationRef.current = false;
-  }, [needsMetadataRefresh, restored, tracks]);
+  }, [needsMetadataRefresh, persistenceReady, restored, tracks]);
 
   const collectionIndex = useMemo(() => buildCollectionIndex(tracks), [tracks]);
   const { albums, artists } = collectionIndex;

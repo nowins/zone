@@ -22,6 +22,7 @@ pub(crate) fn ensure_default_playlist(db_path: &Path) -> Result<(), String> {
         name = excluded.name,
         description = excluded.description,
         is_system = 1
+      WHERE name IS NOT excluded.name OR description IS NOT excluded.description OR is_system IS NOT 1
       ",
       params![
         DEFAULT_PLAYLIST_ID,
@@ -324,39 +325,32 @@ fn upsert_track_activity(
 
 fn replace_queue_and_history(
   connection: &Connection,
-  queue: &[String],
-  history: &[String],
+  queue: Option<&[String]>,
+  history: Option<&[String]>,
 ) -> Result<(), String> {
-  connection
-    .execute("DELETE FROM music_queue_items", [])
-    .map_err(|error| format!("无法清理播放队列：{error}"))?;
-  connection
-    .execute("DELETE FROM music_play_history", [])
-    .map_err(|error| format!("无法清理播放历史：{error}"))?;
   let now = unix_millis();
-  for (position, track_id) in queue.iter().enumerate() {
-    if !track_exists(connection, track_id) {
-      continue;
+  // Omission preserves the committed sequence. An explicit empty list clears it.
+  for (ids, clear, insert) in [
+    (queue, "DELETE FROM music_queue_items",
+      "INSERT INTO music_queue_items (position, track_id, added_at)
+       SELECT ?1, id, ?3 FROM music_tracks WHERE id = ?2"),
+    (history, "DELETE FROM music_play_history",
+      "INSERT INTO music_play_history (position, track_id, played_at)
+       SELECT ?1, id, ?3 FROM music_tracks WHERE id = ?2"),
+  ] {
+    let Some(ids) = ids else { continue };
+    connection.execute(clear, []).map_err(|error| format!("无法清理播放序列：{error}"))?;
+    let mut statement = connection.prepare(insert).map_err(|error| format!("无法准备播放序列：{error}"))?;
+    for (position, track_id) in ids.iter().enumerate() {
+      statement.execute(params![position as i64, track_id, now])
+        .map_err(|error| format!("无法保存播放序列：{error}"))?;
     }
-    connection
-      .execute(
-        "INSERT INTO music_queue_items (position, track_id, added_at) VALUES (?1, ?2, ?3)",
-        params![position as i64, track_id, now],
-      )
-      .map_err(|error| format!("无法保存播放队列：{error}"))?;
-  }
-  for (position, track_id) in history.iter().enumerate() {
-    if !track_exists(connection, track_id) {
-      continue;
-    }
-    connection
-      .execute(
-        "INSERT INTO music_play_history (position, track_id, played_at) VALUES (?1, ?2, ?3)",
-        params![position as i64, track_id, now],
-      )
-      .map_err(|error| format!("无法保存播放历史：{error}"))?;
   }
   Ok(())
+}
+
+fn position_ms(seconds: f64) -> i64 {
+  (seconds.clamp(0.0, 604800.0) * 1000.0).round() as i64
 }
 
 fn upsert_playback_state(
@@ -394,7 +388,7 @@ fn upsert_playback_state(
         repeat_mode,
         volume.clamp(0.0, 1.0),
         now,
-        position_seconds.filter(|value| value.is_finite()).map(|value| (value.clamp(0.0, 604800.0) * 1000.0).round() as i64)
+        position_seconds.filter(|value| value.is_finite()).map(position_ms)
       ],
     )
     .map_err(|error| format!("无法保存播放状态：{error}"))?;
@@ -683,7 +677,6 @@ fn read_playback_snapshot(connection: &Connection) -> Result<MusicPlaybackSnapsh
 
 pub(crate) fn load_library_snapshot(state: &MusicState) -> Result<MusicLibrarySnapshot, String> {
   let connection = open_music_db(state)?;
-  ensure_default_playlist(state.db_path())?;
   let folders = list_folders(&connection)?;
   let tracks = list_tracks(&connection)?;
   Ok(MusicLibrarySnapshot {
@@ -753,7 +746,7 @@ pub(crate) fn import_legacy_player_state(
   for (track_id, activity) in &legacy.track_activity {
     upsert_track_activity(&transaction, track_id, activity)?;
   }
-  replace_queue_and_history(&transaction, &legacy.queue, &legacy.play_history)?;
+  replace_queue_and_history(&transaction, Some(&legacy.queue), Some(&legacy.play_history))?;
   upsert_playback_state(
     &transaction,
     legacy.active_track_id.as_deref(),
@@ -874,7 +867,9 @@ pub(crate) fn scan_and_store_library_controlled(
   })
 }
 
-pub(crate) fn save_playlists(state: &MusicState, playlists: Vec<PlaylistRecord>) -> Result<(), String> {
+pub(crate) fn save_playlists(
+  state: &MusicState, playlists: Vec<PlaylistRecord>, removed_ids: Option<Vec<String>>,
+) -> Result<(), String> {
   let mut connection = open_music_db(state)?;
   let transaction = connection
     .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -884,19 +879,12 @@ pub(crate) fn save_playlists(state: &MusicState, playlists: Vec<PlaylistRecord>)
   for playlist in &playlists {
     replace_playlist(&transaction, playlist, now)?;
   }
-  let mut existing = transaction
-    .prepare("SELECT id FROM music_playlists")
-    .map_err(|error| format!("无法读取播放列表：{error}"))?;
-  let removable = existing
-    .query_map([], |row| row.get::<_, String>(0))
-    .map_err(|error| format!("无法读取播放列表：{error}"))?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|error| format!("无法读取播放列表：{error}"))?
-    .into_iter()
-    .filter(|id| id != DEFAULT_PLAYLIST_ID && !keep.contains(id))
-    .collect::<Vec<_>>();
-  drop(existing);
+  let removable = match removed_ids {
+    Some(ids) => ids,
+    None => list_id_column(&transaction, "SELECT id FROM music_playlists")?,
+  };
   for id in removable {
+    if id == DEFAULT_PLAYLIST_ID || keep.contains(&id) { continue; }
     transaction
       .execute("DELETE FROM music_playlists WHERE id = ?1", params![id])
       .map_err(|error| format!("无法删除播放列表：{error}"))?;
@@ -940,10 +928,21 @@ pub(crate) fn save_playback_state(
   playback: MusicPlaybackStateInput,
 ) -> Result<(), String> {
   let mut connection = open_music_db(state)?;
+  if playback.position_only {
+    let track_id = playback.active_track_id.ok_or("缺少播放曲目")?;
+    let seconds = playback.position_seconds.filter(|s| s.is_finite()).ok_or("播放位置无效")?;
+    let saved = connection.execute(
+      "UPDATE music_playback_state SET position_ms = ?1, updated_at = ?2
+       WHERE id = 1 AND active_track_id = ?3",
+      params![position_ms(seconds), unix_millis(), track_id],
+    ).map_err(|error| format!("无法保存播放位置：{error}"))?;
+    if saved != 1 { return Err("播放曲目已变更".into()); }
+    return Ok(());
+  }
   let transaction = connection
     .transaction_with_behavior(TransactionBehavior::Immediate)
     .map_err(|error| format!("无法开始保存播放状态：{error}"))?;
-  replace_queue_and_history(&transaction, &playback.queue, &playback.play_history)?;
+  replace_queue_and_history(&transaction, playback.queue.as_deref(), playback.play_history.as_deref())?;
   upsert_playback_state(
     &transaction,
     playback.active_track_id.as_deref(),
@@ -1450,6 +1449,61 @@ mod tests {
       extension: "mp3".to_string(),
       cover_path: None,
     }
+  }
+
+  #[test]
+  fn playlist_edits_do_not_replace_unrelated_memberships() {
+    let state = MusicState::initialize_at(&test_root("playlist-patches")).unwrap();
+    let db = open_music_db(&state).unwrap();
+    upsert_track(&db, &sample_track("one", "one.wav"), None, 1).unwrap();
+    let list = |id: &str| serde_json::from_value(serde_json::json!({
+      "id":id,"name":id,"kind":"manual","description":"","trackIds":["one"]
+    })).unwrap();
+    save_playlists(&state, vec![list("a"), list("b")], Some(vec![])).unwrap();
+    db.execute_batch("CREATE TRIGGER protect_items BEFORE DELETE ON music_playlist_items
+      WHEN old.playlist_id = 'a' BEGIN SELECT RAISE(ABORT, 'untouched list'); END;").unwrap();
+    save_playlists(&state, vec![list("c")], Some(vec!["b".into(), "favorites".into()])).unwrap();
+    let saved = list_playlists(&db).unwrap();
+    assert_eq!(saved.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["favorites","a","c"]);
+    assert_eq!(saved[1].track_ids, ["one"]);
+    assert!(save_playlists(&state, vec![list("a")], Some(vec!["c".into()])).is_err());
+    assert_eq!(list_playlists(&db).unwrap().len(), 3);
+    ensure_default_playlist(state.db_path()).unwrap();
+  }
+
+  #[test]
+  fn checkpoints_preserve_order_and_reject_stale_positions() {
+    let root = test_root("playback-patches");
+    let state = MusicState::initialize_at(&root).unwrap();
+    let db = open_music_db(&state).unwrap();
+    for id in ["one", "two"] {
+      upsert_track(&db, &sample_track(id, &format!("{id}.wav")), None, 1).unwrap();
+    }
+    let save = |value| save_playback_state(&state, serde_json::from_value(value).unwrap());
+    save(serde_json::json!({"activeTrackId":"one", "volume":0.25, "shuffle":true,
+      "queue":["one","two","one"], "playHistory":["one"]})).unwrap();
+    db.execute_batch("CREATE TRIGGER untouched_queue BEFORE DELETE ON music_queue_items
+      BEGIN SELECT RAISE(ABORT, 'queue rewritten'); END;").unwrap();
+    save(serde_json::json!({"activeTrackId":"one","positionSeconds":5.123,"positionOnly":true})).unwrap();
+    let restored = read_playback_snapshot(&db).unwrap();
+    assert_eq!(restored.position_seconds, 5.123);
+    assert!(restored.shuffle);
+    assert_eq!(restored.volume, 0.25);
+    assert_eq!(restored.queue, ["one", "two", "one"]);
+    assert_eq!(restored.play_history, ["one"]);
+    save(serde_json::json!({"activeTrackId":"two", "playHistory":["two","one"]})).unwrap();
+    assert!(save(serde_json::json!({"activeTrackId":"one","positionSeconds":10,"positionOnly":true})).is_err());
+    assert_eq!(read_playback_snapshot(&db).unwrap().position_seconds, 0.0);
+    assert!(save(serde_json::json!({"activeTrackId":"one", "queue":[], "playHistory":[]})).is_err());
+    assert_eq!(read_playback_snapshot(&db).unwrap().play_history, ["two","one"]);
+    db.execute_batch("DROP TRIGGER untouched_queue").unwrap();
+    save(serde_json::json!({"activeTrackId":"two","queue":[]})).unwrap();
+    let restored = read_playback_snapshot(&db).unwrap();
+    assert!(restored.queue.is_empty());
+    assert_eq!(restored.play_history, ["two","one"]);
+    clear_library(&state).unwrap();
+    assert!(save(serde_json::json!({"activeTrackId":"two","positionSeconds":12,"positionOnly":true})).is_err());
+    assert_eq!(read_playback_snapshot(&db).unwrap().active_track_id, None);
   }
 
   #[test]

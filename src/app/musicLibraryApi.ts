@@ -54,6 +54,7 @@ export type LegacyPlayerStateV1 = {
 };
 
 export type MusicPlaybackStateInput = {
+  positionOnly?: boolean;
   activeTrackId?: string | null;
   positionSeconds?: number;
   queue?: string[];
@@ -78,16 +79,12 @@ export async function musicScanLibrary(folders: MusicFolder[], onProgress: (coun
   return invoke<MusicScanWriteResult>("music_scan_library", { folders, progress });
 }
 
-export async function musicSavePlaylists(playlists: Playlist[]) {
-  return invoke<void>("music_save_playlists", { playlists });
+export async function musicSavePlaylists(playlists: Playlist[], removedIds?: string[]) {
+  return invoke<void>("music_save_playlists", { playlists, removedIds });
 }
 
 export async function musicSaveHomePins(pins: HomePin[]) {
   return invoke<void>("music_save_home_pins", { pins });
-}
-
-export async function musicSaveTrackActivity(activity: TrackActivityMap) {
-  return invoke<void>("music_save_track_activity", { activity });
 }
 
 export async function musicSavePlaybackState(playback: MusicPlaybackStateInput) {

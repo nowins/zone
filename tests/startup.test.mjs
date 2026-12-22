@@ -7,7 +7,7 @@ import { createRoot } from "react-dom/client";
 import { build } from "esbuild";
 import { scheduleBackgroundTask } from "../.tmp/visualizer-tests/utils/backgroundTask.js";
 
-await build({ entryPoints: ["src/App.tsx", "src/components/StartupView.tsx"], outdir: ".tmp/startup-tests",
+await build({ entryPoints: ["src/App.tsx", "src/components/StartupView.tsx", "src/app/musicPersistence.ts"], outdir: ".tmp/startup-tests",
   bundle: true, packages: "external", format: "esm", platform: "browser", logLevel: "silent",
   define: { "import.meta.env.DEV": "false", __ZONE_BUILD_ID__: '"test"', __ZONE_RELEASE_LINKS__: "{}" },
   plugins: [{ name: "native-host", setup(builder) {
@@ -29,6 +29,7 @@ await build({ entryPoints: ["src/App.tsx", "src/components/StartupView.tsx"], ou
 });
 const { default: App } = await import("../.tmp/startup-tests/App.js");
 const { StartupShell } = await import("../.tmp/startup-tests/components/StartupView.js");
+const { createMusicPersistence } = await import("../.tmp/startup-tests/app/musicPersistence.js");
 const h = React.createElement;
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 const track = { id: "startup-track", title: "启动恢复的歌曲", artist: "测试艺术家", album: "测试专辑",
@@ -161,11 +162,63 @@ async function confirmRecovery() {
 }
 const saveCommands = ["music_save_playlists", "music_save_home_pins", "music_save_track_activity", "music_save_playback_state"];
 
-test("normal startup enables every automatic persistence channel", async t => {
+test("one hour of checkpoints only sends the active track and position, even with 100k IDs", async t => {
+  const env = environment(t);
+  const state = { ...snapshot().playback, queue: Array.from({ length: 100000 }, (_, i) => String(i)), activeTrackId: "0" };
+  const persist = createMusicPersistence(state, [], []);
+  await persist.playback({ ...state, queue: [...state.queue] });
+  assert.equal(env.calls.length, 0);
+  for (let tick = 1; tick <= 720; tick++) await persist.playback({ ...state, positionSeconds: tick * 5 });
+  assert.equal(env.calls.length, 720);
+  for (const [i, call] of env.calls.entries()) {
+    assert.equal(call.command, "music_save_playback_state");
+    assert.deepEqual(call.args.playback, { activeTrackId: "0", positionSeconds: (i + 1) * 5, positionOnly: true });
+  }
+});
+
+test("an in-flight edit, failed retry and reversion compare against the last committed version", async t => {
+  const wait = deferred();
+  let writes = 0;
+  const env = environment(t, { music_save_playback_state: () => {
+    if (++writes === 1) return wait.promise;
+    if (writes === 2) throw Error("database full");
+  }});
+  const state = snapshot().playback;
+  const list = { id: "a", name: "A", trackIds: [] };
+  const persist = createMusicPersistence(state, [list, { ...list, id: "b" }], []);
+  const edited = { ...state, queue: ["two", "two"], activeTrackId: "two", playHistory: ["two"] };
+  const first = persist.playback(edited);
+  await Promise.resolve();
+  const superseded = persist.playback({ ...state, volume: 0.3 });
+  const reverted = persist.playback(state);
+  assert.equal(env.calls.length, 1);
+  wait.resolve(); await first; await superseded;
+  await assert.rejects(reverted, /database full/);
+  await persist.playback(state);
+  assert.equal(writes, 3);
+  assert.deepEqual(env.calls[2].args.playback.queue, state.queue);
+  assert.deepEqual(env.calls[2].args.playback.playHistory, []);
+  await persist.playback({ ...state, playHistory: [track.id] });
+  assert.equal("queue" in env.calls.at(-1).args.playback, false);
+  await persist.playlists([{ ...list, trackIds: [] }, { ...list, id: "c" }]);
+  assert.deepEqual(env.calls.at(-1).args, { playlists: [{ ...list, id: "c" }], removedIds: ["b"] });
+  const pins = [{ id: "p", kind: "podcastFeed" }];
+  await persist.pins(pins);
+  await persist.pins([{ ...pins[0] }]);
+  assert.equal(env.commands.filter(c => c === "music_save_home_pins").length, 1);
+});
+
+test("restoration is read-only and a user edit writes only the affected state", async t => {
   const env = environment(t);
   await env.mount(); await settleSaves();
-  for (const command of saveCommands) assert.ok(env.commands.includes(command), command);
+  assert.deepEqual(env.commands.filter(command => saveCommands.includes(command)), []);
   assert.equal(document.querySelector(".library-recovery-notice"), null);
+  await act(async () => document.querySelector('[title="随机播放"]').click()); await settleSaves();
+  const writes = env.calls.filter(call => saveCommands.includes(call.command));
+  assert.deepEqual(writes.map(x => x.command), ["music_save_playback_state"]);
+  assert.equal(writes[0].args.playback.shuffle, true);
+  assert.equal("queue" in writes[0].args.playback, false);
+  assert.equal("playHistory" in writes[0].args.playback, false);
 });
 
 test("legacy fallback keeps a persistent warning, pauses music writes and preserves edits on failed retry", async t => {
@@ -208,12 +261,12 @@ test("successful degraded recovery reloads database state before restarting pers
   assert.ok(document.querySelector(".quickplay").textContent.includes(dbTrack.title));
   assert.equal(localStorage.getItem(legacyKey), raw, "existing database must not consume or overwrite the legacy source");
   assert.equal(env.commands.includes("music_import_legacy_player_state"), false);
-  for (const command of saveCommands) assert.ok(env.commands.includes(command), command);
+  assert.deepEqual(env.commands.filter(command => saveCommands.includes(command)), []);
+  assert.equal(document.querySelector('[title="随机播放"]').getAttribute("aria-pressed"), "false");
+  await act(async () => document.querySelector('[title="随机播放"]').click()); await settleSaves();
   const playback = env.calls.filter(call => call.command === "music_save_playback_state").at(-1).args.playback;
   assert.equal(playback.activeTrackId, dbTrack.id);
-  assert.equal(playback.shuffle, false, "volatile edits must never overwrite recovered database state");
-  await act(async () => document.querySelector('[title="随机播放"]').click()); await settleSaves();
-  assert.equal(env.calls.filter(call => call.command === "music_save_playback_state").at(-1).args.playback.shuffle, true);
+  assert.equal(playback.shuffle, true);
 });
 
 test("degraded recovery migrates only the original legacy source and retains it when migration fails", async t => {
@@ -237,5 +290,7 @@ test("degraded recovery migrates only the original legacy source and retains it 
   assert.equal(document.querySelector(".library-recovery-notice"), null);
   assert.equal(localStorage.getItem(legacyKey), null);
   assert.equal(localStorage.getItem(legacyKey + "-backup"), raw);
-  for (const command of saveCommands) assert.ok(env.commands.includes(command), command);
+  assert.deepEqual(env.commands.filter(command => saveCommands.includes(command)), []);
+  await act(async () => document.querySelector('[title="随机播放"]').click()); await settleSaves();
+  assert.deepEqual(env.commands.filter(command => saveCommands.includes(command)), ["music_save_playback_state"]);
 });

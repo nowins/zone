@@ -32,14 +32,11 @@ import {
   musicClearLibrary,
   musicGetLibrarySnapshot,
   musicImportLegacyPlayerState,
-  musicSaveHomePins,
-  musicSavePlaybackState,
-  musicSavePlaylists,
-  musicSaveTrackActivity,
   musicAnalyzeFeatures,
   musicListTrackFeatures,
   musicGetRadioSession,
 } from "./app/musicLibraryApi";
+import { createMusicPersistence } from "./app/musicPersistence";
 import { normalizePlaylists } from "./utils/music";
 import { seedFromTracks } from "./utils/smartDj";
 import { customizeHomePin, homePinStateForPayload, moveHomePin, normalizeHomePins, setHomePinSize, shiftHomePin } from "./utils/homePins";
@@ -116,6 +113,7 @@ export default function App() {
   const [retryingPersistence, setRetryingPersistence] = useState(false);
   const [clearingLibrary, setClearingLibrary] = useState(false);
   const clearingLibraryRef = useRef(false);
+  const musicPersistence = useRef<ReturnType<typeof createMusicPersistence> | null>(null);
   const pendingMusicWritesRef = useRef(new Set<Promise<unknown>>());
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [featureVectors, setFeatureVectors] = useState<Record<string, number[]>>({});
@@ -495,6 +493,20 @@ export default function App() {
         }
 
         if (cancelled) return;
+        const playlists = normalizePlaylists(snapshot.playlists);
+        const pins = normalizeHomePins(snapshot.homePins);
+        const selectedPlaylistId = snapshot.playback.selectedPlaylistId ?? DEFAULT_PLAYLIST_ID;
+        const playback = {
+          activeTrackId: snapshot.playback.activeTrackId ?? null,
+          positionSeconds: snapshot.playback.positionSeconds ?? 0,
+          queue: snapshot.playback.queue ?? [],
+          playHistory: snapshot.playback.playHistory ?? [],
+          volume: snapshot.playback.volume ?? 0.8,
+          shuffle: snapshot.playback.shuffle ?? false,
+          repeat: snapshot.playback.repeat ?? "off",
+          selectedPlaylistId,
+        };
+        musicPersistence.current = createMusicPersistence(playback, playlists, pins);
         libraryPersistenceReadyRef.current = true;
         setLibraryPersistenceReady(true);
         setLibraryDegraded(false);
@@ -502,17 +514,17 @@ export default function App() {
 
         setFolders(snapshot.folders ?? []);
         setTracks(snapshot.tracks ?? []);
-        restoreMusicPosition(snapshot.playback.activeTrackId ?? null, snapshot.playback.positionSeconds ?? 0);
-        setActiveTrackId(snapshot.playback.activeTrackId ?? null);
-        setQueue(snapshot.playback.queue ?? []);
-        setPlayHistory(snapshot.playback.playHistory ?? []);
+        restoreMusicPosition(playback.activeTrackId, playback.positionSeconds);
+        setActiveTrackId(playback.activeTrackId);
+        setQueue(playback.queue);
+        setPlayHistory(playback.playHistory);
         setTrackActivity(snapshot.trackActivity ?? {});
-        setVolume(snapshot.playback.volume ?? 0.8);
-        setShuffle(snapshot.playback.shuffle ?? false);
-        setRepeat(snapshot.playback.repeat ?? "off");
-        setPlaylists(normalizePlaylists(snapshot.playlists));
-        setSelectedPlaylistId(snapshot.playback.selectedPlaylistId ?? DEFAULT_PLAYLIST_ID);
-        setHomePins(normalizeHomePins(snapshot.homePins));
+        setVolume(playback.volume);
+        setShuffle(playback.shuffle);
+        setRepeat(playback.repeat);
+        setPlaylists(playlists);
+        setSelectedPlaylistId(selectedPlaylistId);
+        setHomePins(pins);
         setNeedsMetadataRefresh(false);
       } catch (error) {
         if (cancelled) return;
@@ -560,20 +572,15 @@ export default function App() {
     };
   }, [restoreAttempt]);
 
+  function playbackSnapshot() {
+    return { activeTrackId, positionSeconds: getMusicPosition(), queue, playHistory, volume, shuffle, repeat, selectedPlaylistId };
+  }
+
   useEffect(() => {
     if (!restored || !libraryPersistenceReadyRef.current) return;
     const savePlayback = () => {
       if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
-      void trackMusicWrite(musicSavePlaybackState({
-        activeTrackId,
-        positionSeconds: getMusicPosition(),
-        queue,
-        playHistory,
-        volume,
-        shuffle,
-        repeat,
-        selectedPlaylistId,
-      })).catch((error) => {
+      void trackMusicWrite(musicPersistence.current!.playback(playbackSnapshot())).catch((error) => {
         setPersistenceFailed(true);
         recordDiagnostic({ domain: "library", event: "save_playback_state", outcome: "error" });
         if (import.meta.env.DEV) console.warn("[library] save playback state failed", error);
@@ -625,20 +632,7 @@ export default function App() {
     if (!restored || !libraryPersistenceReadyRef.current) return;
     const timer = window.setTimeout(() => {
       if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
-      void trackMusicWrite(musicSaveTrackActivity(trackActivity)).catch((error) => {
-        setPersistenceFailed(true);
-        recordDiagnostic({ domain: "library", event: "save_track_activity", outcome: "error" });
-        if (import.meta.env.DEV) console.warn("[library] save track activity failed", error);
-      });
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [restored, libraryPersistenceReady, clearingLibrary, trackActivity]);
-
-  useEffect(() => {
-    if (!restored || !libraryPersistenceReadyRef.current) return;
-    const timer = window.setTimeout(() => {
-      if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
-      void trackMusicWrite(musicSavePlaylists(playlists)).catch((error) => {
+      void trackMusicWrite(musicPersistence.current!.playlists(playlists)).catch((error) => {
         setPersistenceFailed(true);
         recordDiagnostic({ domain: "library", event: "save_playlists", outcome: "error" });
         if (import.meta.env.DEV) console.warn("[library] save playlists failed", error);
@@ -651,7 +645,7 @@ export default function App() {
     if (!restored || !libraryPersistenceReadyRef.current) return;
     const timer = window.setTimeout(() => {
       if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
-      void trackMusicWrite(musicSaveHomePins(homePins)).catch((error) => {
+      void trackMusicWrite(musicPersistence.current!.pins(homePins)).catch((error) => {
         setPersistenceFailed(true);
         recordDiagnostic({ domain: "library", event: "save_home_pins", outcome: "error" });
         if (import.meta.env.DEV) console.warn("[library] save home pins failed", error);
@@ -1039,9 +1033,10 @@ export default function App() {
   async function retryLibraryPersistence() {
     if (!libraryPersistenceReadyRef.current || retryingPersistence || clearingLibraryRef.current) return;
     setRetryingPersistence(true);
+    const persistence = musicPersistence.current!;
     const results = await Promise.allSettled([
-      trackMusicWrite(musicSavePlaylists(playlists)), trackMusicWrite(musicSaveHomePins(homePins)), trackMusicWrite(musicSaveTrackActivity(trackActivity)),
-      trackMusicWrite(musicSavePlaybackState({ activeTrackId, positionSeconds: getMusicPosition(), queue, playHistory, volume, shuffle, repeat, selectedPlaylistId })),
+      trackMusicWrite(persistence.playlists(playlists)), trackMusicWrite(persistence.pins(homePins)),
+      trackMusicWrite(persistence.playback(playbackSnapshot())),
     ]);
     const failed = results.some(result => result.status === "rejected");
     setPersistenceFailed(failed);
@@ -1343,6 +1338,13 @@ export default function App() {
               try {
                   await Promise.allSettled([...pendingMusicWritesRef.current]);
                   await musicClearLibrary();
+                  // Queue and playlists were cleared atomically. Keep pending edits to
+                  // podcast pins and preferences eligible for the next flush.
+                  const reset = createMusicPersistence({
+                    activeTrackId: null, positionSeconds: 0, queue: [], playHistory: [],
+                    volume: 0.8, shuffle: false, repeat: "off", selectedPlaylistId: null,
+                  }, normalizePlaylists(undefined), []);
+                  musicPersistence.current = { ...reset, pins: musicPersistence.current!.pins };
                   setFolders([]);
                   setTracks([]);
                   setQueue([]);

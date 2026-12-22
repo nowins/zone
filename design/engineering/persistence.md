@@ -26,7 +26,7 @@
 
 ## 代码入口
 
-- `src/App.tsx`：数据库快照恢复、旧状态迁移与自动写回的接线。
+- `src/App.tsx` 与 `src/app/musicPersistence.ts` 以恢复成功的规范化快照为基准，分别串行保存播放状态、播放列表和磁贴。只有成功提交后才推进基准，重试使用最新状态。仅进度变化时按当前曲目更新一行。队列、历史省略时保留，空数组才清空，变更与播放状态同事务提交。列表只传新增、修改与删除项。统计由原生收听会话结算，前端不回写结算结果或整库默认值。
 - `src/app/musicLibraryApi.ts`：音乐原生命令接口；`src/utils/legacyMigration.ts`：前端迁移门闩；`src/utils/diagnostics.ts`：诊断缓冲。
 - `src/hooks/useMusicLibrary.ts` / `useLibraryWatcher.ts`：扫描状态、取消与目录变化刷新。
 - `src-tauri/src/db/`：音乐数据库与 schema；`src-tauri/src/music/store.rs` / `commands.rs`：快照、迁移、扫描与命令；`src-tauri/src/library.rs`：文件扫描和标签读取；`src-tauri/src/diagnostics.rs`：诊断导出。

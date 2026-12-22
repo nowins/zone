@@ -165,9 +165,11 @@ pub(crate) struct MusicPlaybackStateInput {
   #[serde(default)]
   pub position_seconds: Option<f64>,
   #[serde(default)]
-  pub queue: Vec<String>,
+  pub position_only: bool,
   #[serde(default)]
-  pub play_history: Vec<String>,
+  pub queue: Option<Vec<String>>,
+  #[serde(default)]
+  pub play_history: Option<Vec<String>>,
   #[serde(default)]
   pub volume: Option<f64>,
   #[serde(default)]
