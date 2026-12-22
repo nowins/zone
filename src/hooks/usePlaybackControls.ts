@@ -44,11 +44,14 @@ import {
   type SmartDjSession,
 } from "../utils/smartDj";
 import {
+  musicGetRadioSession,
+  musicListTrackFeatures,
   musicSessionEnd,
   musicSessionStart,
   musicStopRadioSession,
   musicUpsertRadioSession,
 } from "../app/musicLibraryApi";
+import { scheduleBackgroundTask } from "../utils/backgroundTask";
 import type { AudioEngineHandle } from "./useAudioEngine";
 import type {
   PodcastPendingResume,
@@ -192,6 +195,8 @@ export function usePlaybackControls({
     () => readPlaybackBehaviorSettings().closeToTray,
   );
   const smartDjSessionRef = useRef<SmartDjSession | null>(null);
+  const smartDjVectors = useRef<SmartDjContext["featureVectors"]>();
+  const radioRequest = useRef(0);
   const trackActivityRef = useRef<TrackActivityMap>({});
 
   const analysisSourceRef = useRef<string | null>(null);
@@ -554,15 +559,59 @@ export function usePlaybackControls({
     }
   }
 
-
   function smartDjContext(): SmartDjContext {
-    if (getSmartDjContext) return getSmartDjContext();
-    return {
+    const context: SmartDjContext = getSmartDjContext?.() ?? {
       tracks,
       activity: trackActivityRef.current,
       favoriteTrackIds: new Set<string>(),
     };
+    return { ...context, featureVectors: context.featureVectors ?? smartDjVectors.current };
   }
+
+  // The native worker fills the database independently. Only an actual radio
+  // session needs the complete candidate vectors in the WebView.
+  async function readRadioFeatures() {
+    if (!persistenceReadyRef.current) return undefined;
+    try {
+      return await musicListTrackFeatures();
+    } catch (error) {
+      if (import.meta.env.DEV) console.warn("[smartdj] features unavailable", error);
+      return undefined;
+    }
+  }
+
+  useEffect(() => {
+    if (!restored || !persistenceReady || !podcastSessionHydrated || !tracks.length || !getSmartDjContext) {
+      smartDjVectors.current = undefined;
+      if (!tracks.length) smartDjSessionRef.current = null;
+      return () => { ++radioRequest.current; };
+    }
+    const request = ++radioRequest.current;
+    const attempt = audioPlayAttemptRef.current;
+    const current = () => request === radioRequest.current && attempt === audioPlayAttemptRef.current;
+    let cancelRefresh: (() => void) | undefined;
+    if (smartDjSessionRef.current?.status === "playing") {
+      cancelRefresh = scheduleBackgroundTask(() => {
+        void readRadioFeatures().then(vectors => {
+          if (request === radioRequest.current) smartDjVectors.current = vectors;
+        });
+      });
+    } else {
+      void musicGetRadioSession().then(async record => {
+        if (!current() || record?.status !== "playing") return;
+        const vectors = await readRadioFeatures();
+        if (!current()) return;
+        smartDjVectors.current = vectors;
+        if (!restoreSmartDjSession(record)) smartDjVectors.current = undefined;
+      }).catch(error => {
+        if (import.meta.env.DEV) console.warn("[smartdj] resume failed", error);
+      });
+    }
+    return () => {
+      ++radioRequest.current;
+      cancelRefresh?.();
+    };
+  }, [restored, persistenceReady, podcastSessionHydrated, tracks.length]);
 
   function applySmartDjSession(session: SmartDjSession, options?: { restart?: boolean; notice?: string }) {
     const materialized = materializeSmartDjQueue(session, smartDjContext());
@@ -572,6 +621,7 @@ export function usePlaybackControls({
         ...materialized.session,
         status: "exhausted",
       };
+      smartDjVectors.current = undefined;
       persistSmartDjSession(smartDjSessionRef.current);
       showActionNotice("SmartDJ 已播完当前可推荐歌曲");
       return;
@@ -588,12 +638,17 @@ export function usePlaybackControls({
     if (options?.notice) showActionNotice(options.notice);
   }
 
-  function startSmartDj(seed: SmartDjSeed) {
+  async function startSmartDj(seed: SmartDjSeed) {
     if (seed.tracks.length === 0) {
       showActionNotice("没有可用于 SmartDJ 的歌曲");
       return;
     }
     cancelPodcastSessionRestore();
+    const request = ++radioRequest.current;
+    const attempt = audioPlayAttemptRef.current;
+    const vectors = await readRadioFeatures();
+    if (request !== radioRequest.current || attempt !== audioPlayAttemptRef.current) return;
+    smartDjVectors.current = vectors;
     if (activePodcastEpisode) stopPodcastForMusic();
     // Disable shuffle/repeat semantics that fight radio continuation.
     if (shuffle) setShuffle(false);
@@ -620,6 +675,8 @@ export function usePlaybackControls({
   }
 
   function clearSmartDjSession(options?: { persistStop?: boolean }) {
+    ++radioRequest.current;
+    smartDjVectors.current = undefined;
     const current = smartDjSessionRef.current;
     smartDjSessionRef.current = null;
     if (persistenceReadyRef.current && options?.persistStop !== false) {
@@ -1132,7 +1189,6 @@ export function usePlaybackControls({
     playNext,
     startSmartDj,
     clearSmartDjSession,
-    restoreSmartDjSession,
     restoreMusicPosition,
     getMusicPosition,
     dislikeSmartDjTrack,

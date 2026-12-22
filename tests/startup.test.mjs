@@ -102,7 +102,29 @@ test("startup keeps the empty library and transport hidden until music and podca
   assert.equal(document.querySelector("audio"), audio, "the startup hand-off must preserve the unique audio element");
   assert.equal(document.querySelector("main").getAttribute("aria-busy"), "false");
   await env.frame(); await env.frame(); await env.idle();
-  assert.equal(env.commands.filter(command => command === "music_analyze_features").length, 1);
+  assert.equal(env.commands.includes("music_analyze_features"), false, "the native worker already runs on startup");
+  assert.equal(env.commands.includes("music_list_track_features"), false, "ordinary playback has no vector consumer");
+});
+
+test("only a resumable SmartDJ session loads features and uses them before ranking without autoplay", async t => {
+  const a = { ...track, id: "a", title: "A", album: "old", artist: "甲", path: "a.mp3" };
+  const b = { ...track, id: "b", title: "B", album: "other", artist: "乙", path: "b.mp3" };
+  const env = environment(t, {
+    music_get_library_snapshot: () => snapshot([track, a, b]),
+    music_get_radio_session: () => ({
+      id: "dj", status: "playing", seed: { kind: "track", trackIds: [track.id], id: track.id, label: track.title },
+      playedIds: [], bannedIds: [], queuedIds: [track.id], constraints: {},
+    }),
+    music_list_track_features: () => ({ [track.id]: [1, 0], a: [0, 1], b: [1, 0] }),
+  });
+  await env.mount();
+  await env.frame(); await env.frame(); await env.idle();
+  assert.equal(env.commands.filter(c => c === "music_list_track_features").length, 1);
+  assert.equal(env.commands.includes("music_analyze_features"), false);
+  const update = env.calls.find(c => c.command === "music_upsert_radio_session");
+  assert.deepEqual(update.args.session.queuedIds, [track.id, "b", "a"]);
+  assert.equal(env.commands.includes("music_session_start"), false);
+  assert.ok(document.querySelector("audio").paused);
 });
 
 test("no podcast tiles require no feed snapshots on startup", async t => {

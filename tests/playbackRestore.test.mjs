@@ -18,8 +18,11 @@ test("restored music stays paused, restores position and explicit actions still 
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT: true });
   const noop = () => {};
   let plays = 0, state, hydrate, history;
-  const starts = [], ends = [], analyses = [];
+  const starts = [], ends = [], analyses = [], radio = [];
+  let loadFeatures = () => ({});
   window.__TAURI_INTERNALS__ = { invoke: async (name, {session} = {}) => {
+    if (name === "music_list_track_features") return loadFeatures();
+    if (name === "music_upsert_radio_session") radio.push(session);
     if (name === "music_session_start") starts.push(session);
     if (name === "music_session_end") {
       ends.push(session);
@@ -72,6 +75,20 @@ test("restored music stays paused, restores position and explicit actions still 
     await act(() => release());
     assert.equal(starts.length, 3, "failed and stale plays do not count");
     assert.deepEqual(history, ["two","one"]);
+    const seed = { kind: "track", id: "one", label: "一", tracks: [tracks[0]] };
+    let finish;
+    loadFeatures = () => new Promise(resolve => { finish = resolve; });
+    await act(() => { void state.startSmartDj(seed); });
+    assert.equal(typeof finish, "function", "a requested radio session loads acoustic features");
+    await act(() => state.playTrack(tracks[1]));
+    await act(() => finish({ one: [1, 0] }));
+    assert.equal(state.activeTrack.id, "two");
+    assert.equal(radio.length, 0, "a late radio response cannot take over a newer play request");
+    assert.equal(state.getIsSmartDjActive(), false);
+    loadFeatures = () => { throw Error("features unavailable"); };
+    await act(async () => { await state.startSmartDj(seed); });
+    assert.equal(state.getIsSmartDjActive(), true, "metadata-only recommendations survive feature failures");
+    assert.equal(radio.length, 1);
   } finally {
     await act(() => root.unmount()); dom.window.close();
     for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];

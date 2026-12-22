@@ -4,7 +4,6 @@ import { Button } from "./components/Button";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { MetroLoader } from "./components/MetroLoader";
 import { StartupView } from "./components/StartupView";
-import { scheduleBackgroundTask } from "./utils/backgroundTask";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -32,9 +31,6 @@ import {
   musicClearLibrary,
   musicGetLibrarySnapshot,
   musicImportLegacyPlayerState,
-  musicAnalyzeFeatures,
-  musicListTrackFeatures,
-  musicGetRadioSession,
 } from "./app/musicLibraryApi";
 import { CoverAccessContext, createCoverAccess } from "./app/coverAccess";
 import { createMusicPersistence } from "./app/musicPersistence";
@@ -117,7 +113,6 @@ export default function App() {
   const musicPersistence = useRef<ReturnType<typeof createMusicPersistence> | null>(null);
   const pendingMusicWritesRef = useRef(new Set<Promise<unknown>>());
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [featureVectors, setFeatureVectors] = useState<Record<string, number[]>>({});
   const actionNoticeTimerRef = useRef<number | null>(null);
 
   function showActionNotice(message: string) {
@@ -258,11 +253,9 @@ export default function App() {
     appendToQueue,
     playNext,
     startSmartDj,
-    restoreSmartDjSession,
     restoreMusicPosition,
     getMusicPosition,
     dislikeSmartDjTrack,
-    getIsSmartDjActive,
     queueInsertMode,
     adaptivePrevious,
     closeToTray,
@@ -299,7 +292,6 @@ export default function App() {
       tracks,
       activity: trackActivity,
       favoriteTrackIds,
-      featureVectors,
     }),
     activeTrackId,
     setActiveTrackId,
@@ -583,43 +575,6 @@ export default function App() {
   }, [restored, libraryPersistenceReady, clearingLibrary, activeTrackId, queue, playHistory, volume, shuffle, repeat, selectedPlaylistId, isPlaying, activePodcastEpisode?.episodeId, isPlaying || activePodcastEpisode ? null : progress]);
 
   useEffect(() => {
-    if (!startupReady || !libraryPersistenceReady || tracks.length === 0) return;
-    let cancelled = false;
-    async function hydrateFeatures() {
-      try {
-        await musicAnalyzeFeatures(80);
-        const vectors = await musicListTrackFeatures();
-        if (!cancelled) setFeatureVectors(vectors ?? {});
-      } catch (error) {
-        if (import.meta.env.DEV) console.warn("[features] hydrate failed", error);
-      }
-    }
-    const cancelBackgroundTask = scheduleBackgroundTask(() => void hydrateFeatures());
-    return () => {
-      cancelled = true;
-      cancelBackgroundTask();
-    };
-  }, [startupReady, libraryPersistenceReady, tracks.length]);
-
-  useEffect(() => {
-    if (!restored || tracks.length === 0) return;
-    let cancelled = false;
-    async function resumeSmartDjIfNeeded() {
-      try {
-        const record = await musicGetRadioSession();
-        if (cancelled || !record || record.status !== "playing") return;
-        restoreSmartDjSession(record);
-      } catch (error) {
-        if (import.meta.env.DEV) console.warn("[smartdj] resume failed", error);
-      }
-    }
-    void resumeSmartDjIfNeeded();
-    return () => {
-      cancelled = true;
-    };
-  }, [restored, tracks.length]);
-
-  useEffect(() => {
     if (!restored || !libraryPersistenceReadyRef.current) return;
     const timer = window.setTimeout(() => {
       if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
@@ -727,9 +682,7 @@ export default function App() {
       payload.title,
       payload.tracks,
     );
-    startSmartDj(seed);
-    // Acoustic features are produced by the background Rust worker for the
-    // whole library; SmartDJ picks them up via the hydrate effect below.
+    void startSmartDj(seed);
   }
 
   function openPayloadInCollection(payload: ContextPayload) {
