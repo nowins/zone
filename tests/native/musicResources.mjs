@@ -101,6 +101,34 @@ export async function checkMusicResources({
   metrics.restore = writes();
   await save();
   assert.deepEqual(metrics.restore, {});
+  // Observe Zone's own analyser without connecting another source or reading
+  // the device output. The generated WAVs contain a continuous 440 Hz tone.
+  await script(() => {
+    const create = BaseAudioContext.prototype.createAnalyser;
+    BaseAudioContext.prototype.createAnalyser = function (...args) {
+      const node = create.apply(this, args);
+      BaseAudioContext.prototype.createAnalyser = create;
+      window.zoneTestAnalyser = node;
+      return node;
+    };
+  });
+  const measureTone = () => script(() => {
+    const analyser = window.zoneTestAnalyser;
+    if (!analyser) return null;
+    const pcm = new Float32Array(analyser.fftSize);
+    analyser.getFloatTimeDomainData(pcm);
+    let peak = 0, rises = 0;
+    for (let i = 1; i < pcm.length; i++) {
+      peak = Math.max(peak, Math.abs(pcm[i]));
+      if (pcm[i - 1] <= 0 && pcm[i] > 0) rises++;
+    }
+    const resolution = analyser.context.sampleRate / pcm.length;
+    return { peak, hz: rises * resolution, resolution };
+  });
+  const assertTone = tone => {
+    assert.ok(tone?.peak > 0, "the actual playback graph must receive non-silent samples");
+    assert.ok(Math.abs(tone.hz - 440) <= 1.5 * tone.resolution, "the analyser must receive the generated tone");
+  };
   const toggle = async playing => {
     await css(".zune-play");
     await until(() => script(state => !document.querySelector("audio").paused === state, playing), "Transport changed");
@@ -108,12 +136,14 @@ export async function checkMusicResources({
   await toggle(true);
   await until(() => script(() => document.querySelector("audio").currentTime >= 65), "One minute of playback", 80000);
   metrics.checkpoints = writes();
+  metrics.tone = await measureTone();
   metrics.clock = await script(() => ({
     audio: document.querySelector("audio").currentTime,
     bar: Number(document.querySelector(".zune-progress input").value),
     resume: Number(document.querySelector(".quick-resume-progress").getAttribute("aria-valuenow")),
   }));
   await save();
+  assertTone(metrics.tone);
   for (const position of [metrics.clock.bar, metrics.clock.resume]) {
     assert.ok(Math.abs(position - metrics.clock.audio) < 1, "both progress indicators follow the playing audio");
   }
@@ -188,9 +218,41 @@ export async function checkMusicResources({
   await css(".titlebar-settings");
   await clickText('//nav[@aria-label="设置分区"]', "常规");
   await css('.settings-general [role="switch"][aria-checked="false"]');
+  // Count real passes on this canvas only. The two visible intervals are
+  // positive controls for the hidden playback assertion, even in reduced motion.
+  await script(() => {
+    const ctx = document.querySelector(".audio-glow-canvas").getContext("2d");
+    const clear = ctx.clearRect;
+    window.zoneGlowPasses = 0;
+    ctx.clearRect = function (...args) {
+      window.zoneGlowPasses++;
+      return clear.apply(this, args);
+    };
+  });
+  const sample = () => script(() => ({
+    passes: window.zoneGlowPasses,
+    bar: Number(document.querySelector(".zune-progress input").value),
+    seconds: document.querySelector("audio").currentTime,
+    paused: document.querySelector("audio").paused,
+  }));
+  await toggle(true);
+  await until(async () => (await sample()).passes > 0, "Active glow canvas before hiding");
   await css('.window-controls button[title="关闭到托盘"]');
   await visible(false);
+  await delay(300);
+  const hidden = await sample();
+  await delay(2400);
+  const playing = await sample();
+  const tone = await measureTone();
   await show();
+  await until(async () => (await sample()).passes > playing.passes, "Glow canvas resumes when shown");
+  metrics.tray = { hidden, playing, tone, shown: await sample() };
+  await save();
+  assertTone(tone);
+  assert.equal(playing.paused, false);
+  assert.ok(playing.seconds - hidden.seconds >= 1.5, "audio advances in the tray");
+  assert.equal(playing.passes, hidden.passes, "a hidden window must not redraw the glow canvas");
+  await toggle(false);
   metrics.windowRecovery = true;
   await closeNormally();
   assert.equal(hash(await readFile(song)), digest);
