@@ -194,47 +194,40 @@ export function usePlaybackControls({
   const smartDjSessionRef = useRef<SmartDjSession | null>(null);
   const trackActivityRef = useRef<TrackActivityMap>({});
 
-  useEffect(() => {
-    if (!activeTrackId) return;
-    setPlayHistory((current) => [activeTrackId, ...current.filter((id) => id !== activeTrackId)].slice(0, 24));
-  }, [activeTrackId]);
+  const analysisSourceRef = useRef<string | null>(null);
 
   useEffect(() => {
     const previous = playbackSessionRef.current;
-    if (previous && !previous.finalized) {
-      finalizeSession(previous, "replaced");
-    }
-
-    if (!activePodcastEpisode && activeTrackId) {
-      const sessionId = `music-${activeTrackId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const startedAt = Date.now();
-      playbackSessionRef.current = {
-        sessionId,
-        trackId: activeTrackId,
-        startedAt,
-        startPosition: 0,
-        maxProgress: 0,
-        listenedMs: 0,
-        lastTickAt: null,
-        source: "queue",
-        durationHint: null,
-        countedPlay: false,
-        countedComplete: false,
-        finalized: false,
-      };
-      if (persistenceReadyRef.current) persistedMusicSessionIdsRef.current.add(sessionId);
-      if (persistenceReadyRef.current) void musicSessionStart({
-        sessionId,
-        trackId: activeTrackId,
-        startPositionMs: 0,
-        source: "queue",
-      }).catch((error) => {
-        if (import.meta.env.DEV) console.warn("[stats] session start failed", error);
-      });
-    } else {
-      playbackSessionRef.current = null;
-    }
+    if (previous && !previous.finalized) finalizeSession(previous, "replaced");
+    playbackSessionRef.current = null;
   }, [activePodcastEpisode?.episodeId, activeTrackId]);
+
+  function beginMusicSession(trackId: string, source: "queue" | "restart", position: number) {
+    const previous = playbackSessionRef.current;
+    const now = Date.now();
+    if (previous && !previous.finalized && previous.trackId === trackId) {
+      previous.lastTickAt = now;
+      return;
+    }
+    const sessionId = `music-${trackId}-${now}-${Math.random().toString(36).slice(2, 8)}`;
+    const duration = audioRef.current?.duration;
+    const durationHint = duration && Number.isFinite(duration) && duration > 0 ? duration : null;
+    playbackSessionRef.current = {
+      sessionId, trackId, startedAt: now, startPosition: position, maxProgress: position,
+      listenedMs: 0, lastTickAt: now, source, durationHint,
+      countedPlay: false, countedComplete: false, finalized: false,
+    };
+    setPlayHistory(current => current[0] === trackId ? current
+      : [trackId, ...current.filter(id => id !== trackId)].slice(0, 24));
+    if (!persistenceReadyRef.current) return;
+    persistedMusicSessionIdsRef.current.add(sessionId);
+    void musicSessionStart({
+      sessionId, trackId, source, startPositionMs: Math.round(position * 1000),
+      durationMs: durationHint === null ? undefined : Math.round(durationHint * 1000),
+    }).catch((error) => {
+      if (import.meta.env.DEV) console.warn("[stats] session start failed", error);
+    });
+  }
 
   const activeTrack = useMemo(
     () => tracks.find((track) => track.id === activeTrackId) ?? null,
@@ -353,6 +346,7 @@ export function usePlaybackControls({
     podcastEpisodeId: string | null;
     playAttempt?: number;
     resumeGraph?: () => void | Promise<void>;
+    restart?: boolean;
   }) {
     const audio = audioRef.current;
     if (!audio) return;
@@ -360,6 +354,14 @@ export function usePlaybackControls({
     const { sourceKey, podcastEpisodeId } = options;
     const resumeGraph = options.resumeGraph
       ?? (() => audioEngineRef.current?.resumeAudioGraph());
+
+    // Only an actual play request warrants a decoded beat window. Resume reuses it.
+    if (activePlayback && sourceKey && sourceKey === activePlaybackSourceKey && analysisSourceRef.current !== sourceKey) {
+      if (activePlayback.kind === "music") {
+        analysisSourceRef.current = sourceKey;
+        void audioEngineRef.current?.preAnalyzeBeatGrid(activePlayback.track);
+      }
+    }
 
     const started = performance.now();
     recordDiagnostic({ domain: podcastEpisodeId ? "podcast" : "music", event: "play_attempt", attempt: playAttempt });
@@ -378,6 +380,9 @@ export function usePlaybackControls({
           podcastPlaybackStartedEpisodeRef.current = podcastEpisodeId;
           setPodcastPlaybackStatus("playing");
           consumePendingPodcastQueueEpisode(podcastEpisodeId, podcastAudioEpisodeRef.current);
+        } else if (activePlayback?.kind === "music" && !audio.paused) {
+          beginMusicSession(activePlayback.track.id, options.restart ? "restart" : "queue",
+            options.restart ? 0 : getMusicPosition());
         }
         recordDiagnostic({ domain: podcastEpisodeId ? "podcast" : "music", event: "play_result", outcome: "ok", attempt: playAttempt, elapsedMs: performance.now() - started });
         void resumeGraph();
@@ -409,11 +414,11 @@ export function usePlaybackControls({
       beatFrameRef,
       cancelBeatAnalysis,
       resumeAudioGraph,
-      preAnalyzeBeatGrid,
       publishIdleBeatFrame,
       publishPodcastVisualizerReset,
     } = audioEngineRef.current!;
     cancelBeatAnalysis();
+    analysisSourceRef.current = null;
     const sourceKey = activePlaybackSourceKey;
     const playAttempt = audioPlayAttemptRef.current + 1;
     audioPlayAttemptRef.current = playAttempt;
@@ -464,7 +469,6 @@ export function usePlaybackControls({
       pendingPodcastResumeRef.current = null;
       pendingPodcastStartRef.current = null;
       setPodcastPlaybackStatus("idle");
-      void preAnalyzeBeatGrid(activePlayback.track);
     } else {
       if (podcastPlaybackStartedEpisodeRef.current !== podcastEpisodeId) {
         podcastPlaybackStartedEpisodeRef.current = null;
@@ -1026,10 +1030,7 @@ export function usePlaybackControls({
       if (activePodcastEpisodeRef.current) {
         resumePodcastProgressWrites(activePodcastEpisodeRef.current.episodeId);
       }
-      const musicSession = playbackSessionRef.current;
-      if (musicSession && !musicSession.finalized) {
-        musicSession.lastTickAt = Date.now();
-      }
+
       const sourceKey = activeAudioSourceKeyRef.current;
       const playAttempt = audioPlayAttemptRef.current + 1;
       audioPlayAttemptRef.current = playAttempt;
@@ -1103,39 +1104,7 @@ export function usePlaybackControls({
     setProgress(0);
     const previous = playbackSessionRef.current;
     if (previous && !previous.finalized) finalizeSession(previous, "replaced");
-    const sessionId = `music-${activeTrack.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    playbackSessionRef.current = {
-      sessionId,
-      trackId: activeTrack.id,
-      startedAt: Date.now(),
-      startPosition: 0,
-      maxProgress: 0,
-      listenedMs: 0,
-      lastTickAt: null,
-      source: "restart",
-      durationHint: duration || null,
-      countedPlay: false,
-      countedComplete: false,
-      finalized: false,
-    };
-    if (persistenceReadyRef.current) persistedMusicSessionIdsRef.current.add(sessionId);
-    if (persistenceReadyRef.current) void musicSessionStart({
-      sessionId,
-      trackId: activeTrack.id,
-      startPositionMs: 0,
-      durationMs: duration > 0 ? Math.round(duration * 1000) : undefined,
-      source: "restart",
-    }).catch((error) => {
-      if (import.meta.env.DEV) console.warn("[stats] session start failed", error);
-    });
-    const sourceKey = activeAudioSourceKeyRef.current;
-    const playAttempt = audioPlayAttemptRef.current + 1;
-    audioPlayAttemptRef.current = playAttempt;
-    runPlayAttempt({
-      sourceKey,
-      podcastEpisodeId: null,
-      playAttempt,
-    });
+    runPlayAttempt({ sourceKey: activeAudioSourceKeyRef.current, podcastEpisodeId: null, restart: true });
   }
 
   function restoreMusicPosition(trackId: string | null, position: number) {

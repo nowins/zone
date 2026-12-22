@@ -7,13 +7,13 @@
 - 本地音乐支持 `mp3`、`flac`、`m4a`、`aac`、`wav`、`ogg`，事实源是 `src-tauri/src/library.rs` 的 `is_supported_audio`；增加格式时同步扫描、协议 MIME 与解码验证。
 - M4A 中的 ALAC 经 `audio_transcode.rs` 在后台转换为无损 PCM32 WAV，再由同一 `zone-audio` 协议提供 Range 与 CORS。缓存按原文件路径、长度和修改时间区分，不改写媒体源文件；当前支持最高 192 kHz 的单/双声道，源文件上限 512 MiB、输出上限 1 GiB、转换时限 60 秒，缓存总量上限 2 GiB。超过边界或损坏文件明确失败，不跳过损坏数据生成成功缓存。
 - `src/hooks/usePlaybackControls.ts` 拥有播放尝试与 transport ref；`audioPlayAttemptRef` 仅由 `beginPlayAttempt` 递增，`runPlayAttempt` 统一处理 `audio.play()` 成功/失败，避免旧请求回调覆盖新音源状态。
-- 音乐启动恢复保持暂停，显式播放、切歌与自然续播才建立播放意图；SmartDJ 启动恢复只恢复队列和推荐会话，不抢占播客。音乐位置写入 `zone.sqlite` 已有的 `music_playback_state.position_ms`，播放中每 5 秒及状态变化后保存；元数据就绪后恢复位置，超出实际时长或已接近结尾时从头开始。
+- 音乐启动恢复只选中曲目并保持暂停。显式播放、切歌与自然续播才建立播放意图。仅当前音源、当前代次的播放成功后创建收听会话并更新历史，续播沿用会话，失败或过期请求不得记账。SmartDJ 启动恢复只恢复队列和推荐会话，不抢占播客。音乐位置写入 `zone.sqlite` 已有的 `music_playback_state.position_ms`，播放中每 5 秒及状态变化后保存；元数据就绪后恢复位置，超出实际时长或已接近结尾时从头开始。
 - `usePodcastPlayback.ts` 通过 `podcastTransport.ts` 暴露产品状态与语义方法。播客自然结束委托 `handleEpisodeEnded`，待播消费以对应音源实际开始为准；守卫统一复用 `src/utils/playbackTransport.ts`。
 - Web Audio 图由 `useAudioEngine.ts` 持有，通过 `AudioEngineHandle` 接入播放控制。跨 hook 共享 ref/state 只创建一次，沿 App 的单向传参和 late-bound ref 接线；修改组合关系先读 [架构地图](architecture.md)。
 
 ## 音频分析与 Canvas 生命周期
 
-- 音乐节拍预分析通过 `music_decode_beat_window`：只接受数据库曲目 ID，原生端最多解码前 30 秒、22050 Hz 单声道，传输有版本/文件修改时间/长度头的二进制 PCM；`music_cancel_beat_window` 取消旧请求。节拍计算在 `src/workers/beatAnalysis.worker.ts` 执行，前端只缓存最多 32 个按文件版本区分的节拍结果。失败回退到实时分析，不影响播放；播客不得进入此链路。
+- 音乐节拍预分析在音源第一次收到播放请求时并行进行，不阻塞播放。`music_decode_beat_window` 以数据库曲目 ID 定位已登记文件，按打开的文件身份与变更信息核验缓存版本。命中只返回 24 字节头，版本不可用时跳过缓存。未命中最多解码前 30 秒、22050 Hz 单声道，返回同格式头和二进制 PCM。`music_cancel_beat_window` 取消旧请求。节拍计算在 `src/workers/beatAnalysis.worker.ts` 执行，前端只缓存最多 32 个带版本的结果。失败回退到实时分析，不影响播放。播客不得进入此链路。
 - 可视化采样由普通窗口中的音乐播放共享，quickplay、收藏及其他普通页面与正在播放页沿用同一总线；浏览页面切换不重启采样或触发节拍预分析。仅在音乐正在播放、音量非零、窗口文档可见且未开启减少动态效果时采样；小屏与播客播放停用。光焰在暂停、静音或减少动态效果后收敛并停止连续 rAF；拼贴在暂停或减少动态效果后收敛停转，静音时仍保留封面运动。Canvas 由封面加载、尺寸、播放状态或可见性变化唤醒。
 - 当前 DSP 参数以 `src/hooks/useAudioEngine.ts`、`src/utils/visualizer.ts`、`src/utils/zuneSpectrumGlow.ts` 为准。既有4096点FFT（平滑0.35、上限−12dB）继续供节拍与12频段分析；底部光效使用独立左右声道的2048点FFT（1024字节、平滑0.35、−100…−12dB），每4个相邻字节求平均再除255，形成256频段。只读分支在播放输出之前接入，使用speakers显式双声道上混后分离，单声道在两侧显示相同真实信号，立体声各自独立，反相声道不会因合并抵消而让光效消失；分支不连接destination，不改变听到的声音。创建失败时使用已有真实单声道频谱回退，不阻断播放。逐声道PCM静音门限压制FFT残留；播客、小屏、暂停、静音、隐藏及reduced-motion不采样。总线新增`glowBands`40项空间频段与`sourceKey`，仍保留既有节拍／轮廓字段；光效不消费预测拍点。
 - 色彩连续性约束：初始化和换封面时不得产生空间断层。当前用连续 RGB 插值，旧嵌套 HSL 最短弧插值在色相接近 180° 时会跳变；若更换算法，需要覆盖该回归场景。

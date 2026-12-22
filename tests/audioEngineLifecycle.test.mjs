@@ -53,7 +53,8 @@ test("shared music sampler keeps one loop across browsing and sleeps on mute, hi
   const audioRef = { current: { currentTime: 1, volume: 0.5 } };
   const initial = { audioRef, volume: 0.5, progress: 1, isPlaying: true, activePlayback: { kind: "music" },
     activePlaybackSourceKey: "music:a", activeTrackId: "a", visualizerVisible: true };
-  function Harness(props) { useAudioEngine(props); return null; }
+  let engine;
+  function Harness(props) { engine = useAudioEngine(props); return null; }
   const render = async (changes = {}) => act(() => root.render(React.createElement(React.StrictMode, null,
     React.createElement(Harness, { ...initial, ...changes }))));
   const step = () => { audioRef.current.currentTime += 0.016; const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback()); };
@@ -122,7 +123,31 @@ test("shared music sampler keeps one loop across browsing and sleeps on mute, hi
     assert.equal(getVisualizerFrame().energy, 0, "the legacy downmix may cancel opposite-phase stereo");
     assert.ok(getVisualizerFrame().glowBands.some(value => value > 0), "real stereo channels still light the new glow");
     assert.ok(!commands.includes("music_decode_beat_window"), "opening a visual surface does not start offline analysis");
+
+    const payloads = [];
+    let workers = 0;
+    let revision = 1;
+    window.__TAURI_INTERNALS__.invoke = async (command, { trackId, knownVersion } = {}) => {
+      if (command !== "music_decode_beat_window") return;
+      const version = new Array(16).fill(revision);
+      const hit = knownVersion?.every((value, i) => value === version[i]);
+      const packet = new Uint8Array(hit ? 24 : 128);
+      packet.set([2, 0, 0, 0, 34, 86]);
+      packet.set(version, 8);
+      payloads.push([trackId, packet.length]);
+      return packet.buffer;
+    };
+    globalThis.Worker = class {
+      postMessage() { workers++; this.onmessage({ data: { grid: null } }); }
+      terminate() {}
+    };
+    for (const id of ["a", "b", "a"]) await engine.preAnalyzeBeatGrid({ id });
+    revision++;
+    await engine.preAnalyzeBeatGrid({ id: "a" });
+    assert.deepEqual(payloads, [["a",128], ["b",128], ["a",24], ["a",128]]);
+    assert.equal(workers, 3, "cache a completed null result, invalidate it on file change");
   } finally {
+    delete globalThis.Worker;
     await act(() => root.unmount());
     assert.equal(frames.size, 0);
     assert.equal(listeners.size, 0);

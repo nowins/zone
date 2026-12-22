@@ -66,7 +66,7 @@ export function useAudioEngine({
   const beatFrameRef = useRef<BeatFrame>(createIdleBeatFrame());
   const realtimeBeatRef = useRef<RealtimeBeatAnalyzer | null>(null);
   const offlineBeatGridRef = useRef<BeatGrid | null>(null);
-  const beatGridCacheRef = useRef(new Map<string, BeatGrid | null>());
+  const beatGridCacheRef = useRef(new Map<string, { version: number[]; grid: BeatGrid | null }>());
   const beatAnalysisRequestRef = useRef(0);
   const beatWorkerRef = useRef<Worker | null>(null);
   const finishWorkerRef = useRef<(() => void) | null>(null);
@@ -235,11 +235,18 @@ export function useAudioEngine({
     try {
       await nativeCancellationRef.current;
       if (requestId !== beatAnalysisRequestRef.current) return;
-      const bytes = await invoke<ArrayBuffer>("music_decode_beat_window", { trackId: track.id });
+      const cache = beatGridCacheRef.current;
+      const cached = cache.get(track.id);
+      const bytes = await invoke<ArrayBuffer>("music_decode_beat_window", {
+        trackId: track.id, knownVersion: cached?.version,
+      });
       if (requestId !== beatAnalysisRequestRef.current) return;
-      const cacheKey = `${track.id}:${Array.from(new Uint8Array(bytes, 0, 24)).join(".")}`;
-      let grid = beatGridCacheRef.current.get(cacheKey);
-      if (grid === undefined) {
+      const version = Array.from(new Uint8Array(bytes, 8, 16));
+      let grid: BeatGrid | null;
+      if (bytes.byteLength === 24) {
+        if (!cached || !cached.version.every((value, i) => version[i] === value)) throw new Error("节拍缓存已失效");
+        grid = cached.grid;
+      } else {
         const worker = new Worker(new URL("../workers/beatAnalysis.worker.ts", import.meta.url), { type: "module" });
         beatWorkerRef.current = worker;
         grid = await new Promise<BeatGrid | null>((resolve, reject) => {
@@ -252,8 +259,11 @@ export function useAudioEngine({
         worker.terminate();
         beatWorkerRef.current = null;
         finishWorkerRef.current = null;
-        if (beatGridCacheRef.current.size >= 32) beatGridCacheRef.current.delete(beatGridCacheRef.current.keys().next().value!);
-        beatGridCacheRef.current.set(cacheKey, grid);
+      }
+      cache.delete(track.id);
+      if (version.some(Boolean)) {
+        if (cache.size >= 32) cache.delete(cache.keys().next().value!);
+        cache.set(track.id, { version, grid });
       }
       if (activeTrackRef.current === track.id) offlineBeatGridRef.current = grid;
       recordDiagnostic({ domain: "visualizer", event: "beat_analysis", outcome: "ok", elapsedMs: performance.now() - started });

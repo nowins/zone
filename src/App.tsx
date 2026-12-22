@@ -198,7 +198,6 @@ export default function App() {
     showActionNotice,
     requestNavigation,
     playbackControlsRef,
-    playbackSessionRef,
   });
   const {
     transport: podcastTransport,

@@ -2,7 +2,8 @@
 //! stays independent; only a registered music track may be analyzed.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
+use crate::file_version::file_version;
 use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error,
   formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
 use tauri::State;
@@ -18,7 +19,7 @@ pub(crate) fn music_cancel_beat_window() { GENERATION.fetch_add(1, Ordering::Seq
 
 #[tauri::command]
 pub(crate) async fn music_decode_beat_window(
-  state: State<'_, MusicState>, track_id: String,
+  state: State<'_, MusicState>, track_id: String, known_version: Option<[u8; 16]>,
 ) -> Result<tauri::ipc::Response, String> {
   let state = state.inner().clone();
   let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
@@ -31,15 +32,21 @@ pub(crate) async fn music_decode_beat_window(
       "SELECT path FROM music_tracks WHERE id = ?1 AND missing = 0", [&track_id], |row| row.get(0),
     ).map_err(|_| "找不到待分析的音乐".to_string())?;
     drop(connection);
-    decode_window(&path, cancelled).map(tauri::ipc::Response::new)
+    decode_window(&path, known_version, cancelled).map(tauri::ipc::Response::new)
   }).await.map_err(|_| "音频分析任务异常结束".to_string())?
 }
 
-fn decode_window(path: &str, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+fn decode_window(path: &str, known_version: Option<[u8; 16]>, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, String> {
   let file = std::fs::File::open(path).map_err(|_| "无法读取待分析的音乐".to_string())?;
-  let metadata = file.metadata().map_err(|_| "无法读取音乐版本".to_string())?;
-  let modified = metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-    .map(|time| time.as_nanos() as u64).unwrap_or(0);
+  if cancelled() { return Err("音频分析已取消".into()); }
+  let version = file_version(&file);
+  // Version 2: format, sample rate (zero on hit), opaque source revision.
+  // No PCM is reused when a reliable file revision is unavailable.
+  let mut bytes = Vec::with_capacity(24);
+  bytes.extend(2u32.to_le_bytes());
+  bytes.extend(0u32.to_le_bytes());
+  bytes.extend(version.unwrap_or_default());
+  if version.is_some() && version == known_version { return Ok(bytes); }
   let mut hint = Hint::new();
   if let Some(extension) = std::path::Path::new(path).extension().and_then(|value| value.to_str()) {
     hint.with_extension(extension);
@@ -91,12 +98,8 @@ fn decode_window(path: &str, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, St
     if samples.len() >= rate as usize * SECONDS { break; }
   }
   if samples.len() < rate as usize || rate == 0 { return Err("音频片段过短，使用实时分析".into()); }
-  // Header: version, sample rate, file modification nanos, file size (24 bytes).
-  let mut bytes = Vec::with_capacity(24 + samples.len() * 4);
-  bytes.extend(1u32.to_le_bytes());
-  bytes.extend(rate.to_le_bytes());
-  bytes.extend(modified.to_le_bytes());
-  bytes.extend(metadata.len().to_le_bytes());
+  bytes[4..8].copy_from_slice(&rate.to_le_bytes());
+  bytes.reserve_exact(samples.len() * 4);
   for sample in samples { bytes.extend(sample.to_le_bytes()); }
   Ok(bytes)
 }
@@ -109,7 +112,7 @@ mod tests {
   fn supported_audio_format_windows() {
     let dir = std::path::PathBuf::from(std::env::var("ZONE_AUDIO_FIXTURES").expect("fixture directory"));
     for name in ["sample.mp3", "sample.flac", "sample.m4a", "sample.aac", "sample.wav", "sample.ogg", "alac.m4a"] {
-      let bytes = decode_window(dir.join(name).to_str().unwrap(), || false)
+      let bytes = decode_window(dir.join(name).to_str().unwrap(), None, || false)
         .unwrap_or_else(|error| panic!("{name}: {error}"));
       assert!(bytes.len() <= 24 + MAX_RATE as usize * SECONDS * 4);
       assert!(bytes[24..].chunks_exact(4).any(|sample| f32::from_le_bytes(sample.try_into().unwrap()).abs() > 0.01), "{name} decoded silence");
@@ -129,9 +132,27 @@ mod tests {
     bytes.extend(2u16.to_le_bytes()); bytes.extend(16u16.to_le_bytes()); bytes.extend(b"data");
     bytes.extend(length.to_le_bytes()); bytes.resize(44 + length as usize, 0);
     std::fs::write(&path, bytes).unwrap();
-    let result = decode_window(path.to_str().unwrap(), || false).unwrap();
+    let result = decode_window(path.to_str().unwrap(), None, || false).unwrap();
     assert_eq!(u32::from_le_bytes(result[4..8].try_into().unwrap()), MAX_RATE);
     assert_eq!(result.len(), 24 + MAX_RATE as usize * SECONDS * 4);
-    assert!(decode_window(path.to_str().unwrap(), || true).unwrap_err().contains("取消"));
+    let start = Instant::now();
+    let version = Some(result[8..24].try_into().unwrap());
+    let cached = decode_window(path.to_str().unwrap(), version, || false).unwrap();
+    eprintln!("repeat decode: {} bytes, {:?}", cached.len(), start.elapsed());
+    assert_eq!(cached.len(), 24);
+    assert_eq!(&cached[8..], &result[8..24]);
+    assert!(decode_window(path.to_str().unwrap(), version, || true).unwrap_err().contains("取消"));
+
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let mut replacement = std::fs::read(&path).unwrap();
+    replacement[46..48].copy_from_slice(&32000i16.to_le_bytes());
+    let other = dir.join("replacement.wav");
+    std::fs::write(&other, replacement).unwrap();
+    std::fs::File::options().write(true).open(&other).unwrap().set_modified(modified).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(other, &path).unwrap();
+    let changed = decode_window(path.to_str().unwrap(), version, || false).unwrap();
+    assert_ne!(&changed[8..24], &result[8..24]);
+    assert_ne!(&changed[24..28], &result[24..28]);
   }
 }
