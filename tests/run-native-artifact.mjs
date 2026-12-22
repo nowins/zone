@@ -239,6 +239,12 @@ try {
   await until(() => script(() => Array.from(document.querySelectorAll('.playlist-list button')).some(button => button.title === 'CI 持久化列表')), 'UI recovered playlist');
   await screenshot('03-restarted');
   await record('Fresh native process recovered library, favorite, playlist and close preference');
+  if (process.argv.includes('--mosaic')) {
+    const { checkMosaicFrames } = await import('./native/mosaicFrames.mjs');
+    await checkMosaicFrames({ command, report });
+    outcome.coverage.mosaicFrames = true;
+    await record('WebGL 1 and 2 wall updates matched every pixel of the full redraw');
+  }
   await closeNormally();
   for (let i = 0; i < paths.length; i++) assert.equal(hash(await readFile(paths[i])), originalHashes[i], 'Source audio must remain unchanged.');
   outcome.coverage.core = true;

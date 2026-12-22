@@ -40,11 +40,12 @@ export { buildCanvasMosaicTiles } from './src/utils/nowPlayingCanvas';`, resolve
         return {
           canvas,
           get available() { return !instance.disposed && !fixture.lost; },
-          begin(size) {
+          get rasterSize() { return { width: canvas.width, height: canvas.height }; },
+          begin(size, clip) {
             canvas.width = Math.floor(size.width * size.rasterScale);
             canvas.height = Math.floor(size.height * size.rasterScale);
             fixture.begins++;
-            instance.frame = {size:{...size},covers:[]};
+            instance.frame = {size:{...size},covers:[],clip};
             fixture.frames.push(instance.frame);
             return !fixture.failBegin;
           },
@@ -54,6 +55,10 @@ export { buildCanvasMosaicTiles } from './src/utils/nowPlayingCanvas';`, resolve
           },
           finishWall(options) {
             fixture.finishes++;
+            if (instance.frame.lighting) {
+              instance.frame = {...instance.frame, lighting:undefined};
+              fixture.frames.push(instance.frame);
+            }
             instance.frame.lighting = options;
             if (fixture.failFinish) return null;
             canvas.frame = instance.frame;
@@ -368,6 +373,38 @@ test("the GPU wall receives raw covers and matches the settled Canvas tile bound
   }
 });
 
+test("unchanged covers reuse the unlit texture while the light pass continues", async () => {
+  const fixture = await createWallFixture({ gpu: true });
+  try {
+    await fixture.render({ playing: false });
+    fixture.step(2500);
+    const { begins, finishes } = fixture.gpu;
+    fixture.hide(true); fixture.hide(false); fixture.step(16);
+    assert.equal(fixture.gpu.begins, begins);
+    assert.equal(fixture.gpu.finishes, finishes + 1);
+    fixture.changeDpi(1.25); fixture.step(16);
+    assert.equal(fixture.gpu.begins, begins + 1);
+    assert.equal(fixture.gpu.frames.at(-1).clip, undefined);
+    assert.deepEqual(fixture.backingSize(), [1475, 950]);
+  } finally { await fixture.dispose(); }
+});
+
+test("a single turn repairs only intersecting covers and a resize redraws every cover", async () => {
+  const fixture = await createWallFixture({ gpu: true, dpi: 1.25 });
+  try {
+    for (let i = 0; i < 200 && !fixture.gpu.frames.at(-1)?.clip; i++) fixture.step(40);
+    const patch = fixture.gpu.frames.at(-1);
+    assert.ok(patch.clip && patch.clip.width > 0 && patch.clip.height > 0);
+    assert.ok(patch.covers.length >= 1 && patch.covers.length < buildCanvasMosaicTiles(1180, 760, []).length);
+    assert.ok(patch.clip.x >= 0 && patch.clip.y >= 0);
+    assert.ok(patch.clip.x + patch.clip.width <= 1475 && patch.clip.y + patch.clip.height <= 950);
+    fixture.resize(920, 620); fixture.step(16);
+    const resized = fixture.gpu.frames.at(-1);
+    assert.equal(resized.clip, undefined);
+    assert.equal(resized.covers.length, buildCanvasMosaicTiles(920, 620, []).length);
+  } finally { await fixture.dispose(); }
+});
+
 test("a paused GPU wall wakes on context loss and presents the complete fallback before sleeping", async () => {
   const fixture = await createWallFixture({ gpu: true });
   try {
@@ -401,6 +438,7 @@ for (const failure of ["cover", "finish", "begin", "context loss"]) {
       else if (failure === "finish") fixture.gpu.failFinish = true;
       else if (failure === "begin") fixture.gpu.failBegin = true;
       else fixture.gpu.lost = true;
+      if (failure === "cover" || failure === "begin") fixture.changeDpi(1.25);
       await fixture.render({ playing: true });
       const fallback = fixture.step(16);
       assert.equal(fallback.length, coverCount, "tiles before and after the rejected GPU draw all render this frame");
@@ -459,18 +497,20 @@ test("GPU rejection during a back-face fade retains its decoded face and animati
     assert.ok(turning, "real playback reaches the partially faded back face");
     const tile = buildCanvasMosaicTiles(1180, 760, [])[turning.tileIndex];
     const slot = `${tile.x + 1},${tile.y + 1},${tile.width - 2},${tile.height - 2}`;
-    const back = fixture.gpu.frames.at(-1).covers[turning.tileIndex].image;
+    const face = covers => covers.find(c => c.vertices[0].x === tile.x + 1 && c.vertices[0].y === tile.y + 1);
+    const back = face(fixture.gpu.frames.at(-1).covers).image;
     fixture.gpu.failFinish = true;
     const before = fixture.advanceCount();
     const fallback = fixture.step(16).filter(draw => draw.slot === slot);
     const prepared = fixture.gpu.frames.at(-1).covers;
-    const gpuFace = prepared[turning.tileIndex];
+    const gpuFace = face(prepared);
     assert.equal(gpuFace.image, back);
     assert.ok(gpuFace.opacity > 0 && gpuFace.opacity < 89 / 255);
     assert.deepEqual(fallback.map(draw => draw.cover), [back.cover]);
     assert.equal(fallback[0].alpha, gpuFace.opacity / (89 / 255), "the same quantized alpha is applied once to the flattened fallback");
     assert.equal(fixture.observedFlip().startedAt, turning.startedAt);
-    assert.equal(fixture.advanceCount() - before, prepared.length - 1, "the captured turn never enters a replacement dissolve");
+    assert.equal(fixture.advanceCount() - before, buildCanvasMosaicTiles(1180, 760, []).length - 1,
+      "the captured turn never enters a replacement dissolve");
     await fixture.render({ playing: false });
     fixture.finishTurn({ slot }, back.cover);
     fixture.step(2000);

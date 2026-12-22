@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { build } from 'esbuild';
+
+export async function checkMosaicFrames({ command, report }) {
+  const { outputFiles } = await build({
+    entryPoints: [join(import.meta.dirname, 'mosaicFrameFixture.mjs')],
+    bundle: true, platform: 'browser', format: 'iife', globalName: 'mosaicFixture', write: false,
+  });
+  const script = outputFiles[0].text + '\nreturn mosaicFixture.compare(...arguments);';
+  const results = [];
+  for (const args of [[920, 620, 1.25, 1], [1180, 760, 2, 2], [1460, 860, 1, 2], [953, 637, 2.5, 2]]) {
+    const stats = await command('POST', '/execute/sync', { script, args });
+    results.push(stats);
+    await writeFile(join(report, 'mosaic-frames.json'), JSON.stringify(results, null, 2));
+    assert.equal(stats.differences, 0, 'Every output pixel must match an unconditional full redraw.');
+    assert.ok(stats.compared > 0 && stats.frames === 26);
+    assert.equal(stats.passes[1], 1, 'A light-only update needs just the final shader.');
+    assert.ok(stats.full.every(draws => draws > 1));
+    assert.ok(stats.passes.some((draws, i) => draws > 1 && draws < stats.full[i]), 'A turn must repaint a subset of the wall.');
+  }
+}

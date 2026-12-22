@@ -6,9 +6,10 @@ import type { AlbumGroup, Track } from "../types";
 import { useReducedMotion } from "../motion/useReducedMotion";
 import { buildNowPlayingWall } from "../utils/nowPlayingWall";
 import { isDocumentVisible, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
-import { createMosaicCamera, drawProjectedMosaicImage, projectMosaicPoint, projectMosaicVertex, type MosaicCamera } from "../utils/mosaicProjection";
+import { createMosaicCamera, drawProjectedMosaicImage, projectMosaicPoint, type MosaicCamera } from "../utils/mosaicProjection";
 import { applyMosaicCoverMaterial, mosaicCoverVertexAlpha, MOSAIC_COVER_MATERIAL } from "../utils/mosaicCoverMaterial";
-import { createIrisGpuRenderer, irisCoverCropUv, irisMediaImageSize, type IrisMediaImage, type IrisGpuRenderer, type IrisQuad, type IrisProjectedVertex } from "../utils/irisGpuRenderer";
+import { createIrisGpuRenderer, irisMediaImageSize, type IrisMediaImage, type IrisGpuRenderer } from "../utils/irisGpuRenderer";
+import { drawGpuWall } from "../utils/mosaicGpuWall";
 import { createMosaicLightingSampler } from "../utils/mosaicLighting";
 import { advanceMosaicPalette, createMosaicPaletteClock, randomMosaicLightPath, type LightingPalette, type MosaicPaletteClock } from "../utils/mosaicPalette";
 import {
@@ -418,14 +419,9 @@ function drawMosaic(
 
   if (gpu) {
     try {
-      if (gpu.available && gpu.begin({ width, height, rasterScale: dpr, dpiScale: size.dpiScale })) {
-        const complete = prepared.every(({ tile, tileReveal, revealScale, flip, frame }) =>
-          tileReveal <= 0 || drawGpuTile(gpu, tile, camera, flip, frame, tileReveal, revealScale));
-        if (complete) {
-          const wall = gpu.finishWall({ palette, timeSeconds: sceneSeconds, pathIndex: lightPath, opacity: wallReveal });
-          if (wall) return wall;
-        }
-      }
+      const wall = drawGpuWall(gpu, size, camera, prepared,
+        { palette, timeSeconds: sceneSeconds, pathIndex: lightPath, opacity: wallReveal });
+      if (wall) return wall;
     } catch { /* Redraw the same prepared frame on a separate surface. */ }
   }
   const target = getFallback();
@@ -542,37 +538,6 @@ function createColorFieldRenderer(aspectRatio: number): MosaicColorFieldRenderer
 }
 
 type TileFlip = { progress: number; direction: -1 | 1; artwork: MosaicFlipArtwork } | null;
-
-function drawGpuTile(
-  gpu: IrisGpuRenderer,
-  tile: MosaicTile,
-  camera: MosaicCamera,
-  flip: TileFlip,
-  artwork: MosaicTileArtwork,
-  tileReveal: number,
-  revealScale: number,
-) {
-  const isFlipping = flip !== null && flip.progress >= 0 && flip.progress <= 1;
-  const turn = mosaicFlipFrame(isFlipping ? flip.progress * NOW_PLAYING_MOTION.mosaicTurnFade : 0);
-  const { image, mix } = artwork;
-  const width = tile.width - 2, height = tile.height - 2;
-  const face = { x: tile.x + tile.width / 2 * (1 - revealScale) + revealScale,
-    y: tile.y + tile.height / 2 * (1 - revealScale) + revealScale,
-    width: width * revealScale, height: height * revealScale };
-  const angle = isFlipping ? turn.angle * flip.direction : 0;
-  const vertices: IrisQuad<IrisProjectedVertex> = [projectMosaicVertex(face, camera, angle, 0, 0),
-    projectMosaicVertex(face, camera, angle, 1, 0), projectMosaicVertex(face, camera, angle, 1, 1),
-    projectMosaicVertex(face, camera, angle, 0, 1)];
-  if (image) {
-    const size = irisMediaImageSize(image);
-    const previousSize = artwork.previous ? irisMediaImageSize(artwork.previous) : null;
-    return gpu.cover({ image, previous: !isFlipping ? artwork.previous : null, mix,
-      vertices, uv: irisCoverCropUv(size.width, size.height, width, height),
-      previousUv: previousSize ? irisCoverCropUv(previousSize.width, previousSize.height, width, height) : undefined,
-      opacity: mosaicCoverVertexAlpha(isFlipping ? turn.alpha : 1, tileReveal), backingOpacity: tileReveal });
-  }
-  return true;
-}
 
 function drawTile(
   context: CanvasRenderingContext2D,

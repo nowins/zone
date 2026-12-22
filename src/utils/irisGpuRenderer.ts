@@ -14,6 +14,8 @@ export function irisMediaImageSize(image: IrisMediaImage) {
 }
 export type IrisPalette = readonly [RgbColor & { a?: number }, RgbColor & { a?: number }, RgbColor & { a?: number }, ...RgbColor[]];
 export type IrisRasterSize = { width: number; height: number; rasterScale: number };
+/** Integer framebuffer coordinates, origin at the lower left. */
+export type IrisScissor = { x: number; y: number; width: number; height: number };
 export type IrisFrame = {
   width: number; height: number; rasterScale: number; dpiScale: number; transparent?: boolean;
 };
@@ -43,7 +45,7 @@ export type IrisGpuRenderer = {
   readonly available: boolean;
   readonly canvas: HTMLCanvasElement;
   readonly rasterSize: IrisRasterSize;
-  begin(frame: IrisFrame): boolean;
+  begin(frame: IrisFrame, clip?: IrisScissor): boolean;
   cover(cover: IrisCover): boolean;
   finishWall(options: { palette: IrisPalette; timeSeconds: number; pathIndex?: number; opacity: number }): HTMLCanvasElement | null;
   photo(photo: IrisPhoto): boolean;
@@ -383,6 +385,7 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
     two(program, "uLight2", positions.highlight2[0] * frame.width * dpi, positions.highlight2[1] * frame.height * dpi);
   }
   function outputGeometry(program: Program) {
+    context.disable(context.SCISSOR_TEST);
     // FBO texture coordinates use GL's lower-left origin.
     geometry(program, new Float32Array([-1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1,
       1, -1, 1, 1, 0, 1, 0, -1, -1, 1, 0, 0, 0, 0]));
@@ -394,12 +397,13 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
   return {
     get available() { return available(); }, canvas,
     get rasterSize() { return { ...raster }; },
-    begin(nextFrame) {
+    begin(nextFrame, clip) {
       started = false;
       if (!available()) return false;
       try {
         positive(nextFrame.dpiScale);
         const nextRaster = irisBoundedRasterSize(nextFrame.width, nextFrame.height, nextFrame.rasterScale, maximumEdge);
+        if (clip && (!targetAllocated || nextRaster.width !== raster.width || nextRaster.height !== raster.height)) return false;
         frame = { ...nextFrame };
         if (canvas.width !== nextRaster.width || canvas.height !== nextRaster.height) {
           canvas.width = nextRaster.width; canvas.height = nextRaster.height;
@@ -416,6 +420,10 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
         context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT0, context.TEXTURE_2D, targetTexture, 0);
         if (context.checkFramebufferStatus(context.FRAMEBUFFER) !== context.FRAMEBUFFER_COMPLETE) return false;
         context.viewport(0, 0, raster.width, raster.height); context.disable(context.BLEND);
+        if (clip) {
+          context.enable(context.SCISSOR_TEST);
+          context.scissor(clip.x, clip.y, clip.width, clip.height);
+        }
         if (nextFrame.transparent) context.clearColor(0, 0, 0, 0);
         else context.clearColor(3 / 255, 3 / 255, 3 / 255, 1);
         context.clear(context.COLOR_BUFFER_BIT);
