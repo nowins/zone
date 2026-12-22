@@ -38,8 +38,8 @@ export async function validateArtifact(manifestPath) {
   }
   return { manifest, executable };
 }
-export async function writeWave(path) {
-  const rate = 22050, frames = rate * 2;
+export async function writeWave(path, { seconds = 2 } = {}) {
+  const rate = 22050, frames = Math.round(rate * seconds);
   const bytes = Buffer.alloc(44 + frames * 2);
   bytes.write('RIFF', 0); bytes.writeUInt32LE(bytes.length - 8, 4); bytes.write('WAVEfmt ', 8);
   bytes.writeUInt32LE(16, 16); bytes.writeUInt16LE(1, 20); bytes.writeUInt16LE(1, 22);

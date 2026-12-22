@@ -14,6 +14,7 @@
     "test:visualizer": "node packaging/check-version.mjs && tsc -p tsconfig.test.json && node --test tests/*.test.mjs",
     "build:ci:native": "node scripts/ci/build-native.mjs",
     "test:ci:artifact": "node tests/run-native-artifact.mjs",
+    "test:ci:resources": "node tests/run-native-artifact.mjs --resources",
     "test:ci:faults": "node tests/run-native-artifact.mjs --faults",
     "test:ci:baselines": "node tests/run-native-artifact.mjs --baselines",
     "qa:compare-baselines": "node scripts/qa/compare-native-baselines.mjs",

@@ -32,7 +32,7 @@ await writeFile(join(report, 'shell-before.json'), JSON.stringify(shellBefore, n
 const media = join(report, 'media');
 await mkdir(media);
 const paths = [join(media, 'CI Sample One.wav'), join(media, 'CI Sample Two.wav')];
-const originalHashes = await Promise.all(paths.map(writeWave));
+const originalHashes = await Promise.all(paths.map(path => writeWave(path)));
 const server = createServer();
 await new Promise(yes => server.listen(0, '127.0.0.1', yes));
 const port = server.address().port;
@@ -112,7 +112,9 @@ async function launch() {
 }
 async function closeNormally() {
   // This is a real window-control click; DELETE session is only later cleanup.
-  await click('css selector', '.titlebar-settings');
+  if (!await script(() => document.querySelector('.titlebar-settings')?.classList.contains('active'))) {
+    await click('css selector', '.titlebar-settings');
+  }
   await clickText('//nav[@aria-label="设置分区"]', '常规');
   if (await script(() => document.querySelector('.settings-general [role="switch"]').getAttribute('aria-checked') === 'true')) {
     await click('css selector', '.settings-general [role="switch"]');
@@ -240,6 +242,25 @@ try {
   await closeNormally();
   for (let i = 0; i < paths.length; i++) assert.equal(hash(await readFile(paths[i])), originalHashes[i], 'Source audio must remain unchanged.');
   outcome.coverage.core = true;
+  if (process.argv.includes('--resources')) {
+    const { checkMusicResources } = await import('./native/musicResources.mjs');
+    const restoreWindow = () => {
+      const pids = ownedProcesses();
+      assert.equal(pids.length, 1);
+      const restored = spawnSync('powershell.exe', ['-NoProfile', '-Command', `
+        Add-Type -Name Restore -Namespace CI -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr hwnd, int cmd);'
+        $p = Get-Process -Id ${pids[0]}
+        if ($p.Path -ne $env:ZONE_CI_TEST_APP) { throw 'Expected the isolated executable' }
+        if (![CI.Restore]::ShowWindowAsync($p.MainWindowHandle, 9)) { throw 'Restore failed' }
+      `], { windowsHide: true, timeout: 15000, env: { ...process.env, ZONE_CI_TEST_APP: executable } });
+      assert.equal(restored.status, 0, String(restored.stderr));
+    };
+    outcome.musicResources = await checkMusicResources({
+      root, report, dataDirectory, script, asynchronous, invoke, click, clickText,
+      launch, closeNormally, until, screenshot, restoreWindow,
+    });
+    await record('Native music resource checks passed with a generated library and one minute of playback');
+  }
   outcome.ok = true;
 } catch (error) {
   outcome.error = error.stack ?? String(error);
