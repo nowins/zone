@@ -76,6 +76,10 @@ export function openSpectrumDisplay() {
   };
 }
 
+// Cleanup and the next source's effect run in the same commit. Only an
+// immediate native successor may carry the old key into its load command.
+export type NativeRelease = { done: Promise<void>; successor?: NativePlayback };
+
 // A binding lives for exactly one source, even if the next song has the same id.
 // All transport commands are ordered. Spectrum reads can never hold up a pause.
 export class NativePlayback {
@@ -89,20 +93,24 @@ export class NativePlayback {
   private closed = false;
   private failed = false;
   private loaded = false;
+  private previousKey?: string;
   private display: ReturnType<typeof openSpectrumDisplay> = null;
   private tail: Promise<void>;
 
   constructor(
     private readonly id: string,
     private volume: number,
-    previous: Promise<void> | null,
+    previous: NativeRelease | null,
     private readonly callbacks: Callbacks,
   ) {
-    this.tail = (previous ?? Promise.resolve()).then(async () => {
+    if (previous) previous.successor = this;
+    this.tail = (previous?.done ?? Promise.resolve()).then(async () => {
       if (this.closed) return;
       const events = new Channel<Status>();
       events.onmessage = event => this.receive(event);
-      const state = await invoke<Status>("music_transport_load", { key: this.key, trackId: id, volume, events });
+      const state = await invoke<Status>("music_transport_load", {
+        key: this.key, previousKey: this.previousKey, trackId: id, volume, events,
+      });
       this.loaded = true;
       if (this.closed) return;
       this.apply(state);
@@ -214,12 +222,27 @@ export class NativePlayback {
     return this.closed || this.seeking ? null : readSpectrum(raw);
   }
 
-  async close() {
+  close(): NativeRelease {
     this.closed = true;
     this.display?.close();
     this.display = null;
     this.paused = true;
-    await this.tail;
-    if (this.loaded) await this.command({ kind: "close" });
+    const release: NativeRelease = {
+      done: this.tail.then(async () => {
+        if (this.loaded) {
+          const next = release.successor;
+          if (next && !next.closed) next.previousKey = this.key;
+          else await this.command({ kind: "close" });
+        } else if (this.previousKey) {
+          // Cancellation or a failed IPC may have interrupted the transfer.
+          // Check actual ownership before allowing the element to play.
+          const state = await invoke<Status | null>("music_transport_status");
+          if (!state) return;
+          if (state.key !== this.previousKey && state.key !== this.key) throw new Error("Stale release");
+          await invoke("music_transport", { key: state.key, action: { kind: "close" } });
+        }
+      }),
+    };
+    return release;
   }
 }

@@ -1,6 +1,6 @@
 import { cancelPodcastNetworkRequest, newPodcastNetworkRequestId, podcastProtocolRequestUrl } from "../utils/podcastNetwork.js";
 import { recordDiagnostic } from "../utils/diagnostics";
-import { NativePlayback, nativeMusicAvailable } from "./nativePlayback";
+import { NativePlayback, nativeMusicAvailable, type NativeRelease } from "./nativePlayback";
 import { usePodcastRecovery } from "./usePodcastRecovery";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -208,7 +208,7 @@ export function usePlaybackControls({
 
   const analysisSourceRef = useRef<string | null>(null);
   const nativeRef = useRef<NativePlayback | null>(null);
-  const releaseRef = useRef<Promise<void> | null>(null);
+  const releaseRef = useRef<NativeRelease | null>(null);
   const live = useRef({ handleTimeUpdate, onEnded });
   live.current = { handleTimeUpdate, onEnded };
 
@@ -220,7 +220,7 @@ export function usePlaybackControls({
     nativeRef.current = null;
     const release = source.close();
     releaseRef.current = release;
-    void release.then(() => {
+    void release.done.then(() => {
       if (releaseRef.current === release) releaseRef.current = null;
     }, () => {
       recordDiagnostic({ domain: "music", event: "native_release", outcome: "error" });
@@ -398,7 +398,7 @@ export function usePlaybackControls({
     const started = performance.now();
     recordDiagnostic({ domain: podcastEpisodeId ? "podcast" : "music", event: "play_attempt", attempt: playAttempt });
     const release = audio === audioRef.current && releaseRef.current;
-    const startedPlayback = release ? release.then(() => {
+    const startedPlayback = release ? release.done.then(() => {
       if (!isCurrentPlayAttempt({ sourceKey, attempt: playAttempt }, audioPlayAttemptRef.current, activeAudioSourceKeyRef.current)) return;
       return audio.play();
     }) : audio.play();

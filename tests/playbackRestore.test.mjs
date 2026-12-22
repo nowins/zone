@@ -100,8 +100,8 @@ test("native clock, sessions and exclusive handoff survive slow replies, a podca
   Object.defineProperty(dom.window.navigator, "platform", { value: "Win32" });
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT: true });
   const noop = () => {};
-  let controls, selectEpisode, hydrate, live, events, releaseClose, rejectPlay = false;
-  const played = [], starts = [], analyses = [], overlap = [];
+  let controls, selectEpisode, hydrate, live, events, releaseClose, rejectPlay = false, rejectTransfer = false;
+  const played = [], starts = [], analyses = [], overlap = [], transfers = [];
   const audio = { currentTime: 0, duration: 120, paused: true, src: "", load: noop, addEventListener: noop, removeEventListener: noop, hasAttribute() { return !!this.src; },
     removeAttribute() { this.src = ""; }, pause() { this.paused = true; },
     async play() { if (live) overlap.push("element"); this.paused = false; played.push(this.src); } };
@@ -112,7 +112,14 @@ test("native clock, sessions and exclusive handoff survive slow replies, a podca
   window.__TAURI_INTERNALS__ = { invoke: async (name, args = {}) => {
     if (name === "music_session_start") starts.push(args.session.trackId);
     if (name === "music_session_end") return { trackId: args.session.trackId, activity: {} };
+    if (name === "music_transport_status") return live;
     if (name === "music_transport_load") {
+      if (args.previousKey) {
+        if (rejectTransfer) throw Error("transfer interrupted before reaching the host");
+        assert.equal(args.previousKey, live?.key);
+        transfers.push([live.id, args.trackId]);
+        live = null;
+      }
       if (live || !audio.paused) overlap.push("native");
       events = args.events;
       live = { key: args.key, id: args.trackId, position: 0, duration: 120, revision: 0, playing: false, volume: args.volume };
@@ -183,14 +190,35 @@ test("native clock, sessions and exclusive handoff survive slow replies, a podca
     await finish();
     assert.equal(live.id, "two");
     assert.ok(audio.paused && !audio.src && live.playing);
+    const beforeSwap = { ...live }, oldChannel = events;
+    await act(async () => controls.playTrack(tracks[0]));
+    assert.ok(live.playing && live.id === "one");
+    await act(async () => controls.playTrack(tracks[1]));
+    assert.deepEqual(transfers, [["two", "one"], ["one", "two"]]);
+    assert.notEqual(beforeSwap.key, live.key);
+    await act(async () => oldChannel.onmessage({ ...beforeSwap, event: "ended" }));
+    assert.ok(live.playing && live.id === "two");
     await act(async () => controls.pausePlayback());
     rejectPlay = true;
     await act(async () => controls.togglePlay());
     await finish();
     assert.equal(live, null);
     assert.deepEqual(played, ["podcast.mp3", "two.mp3"]);
-    assert.deepEqual(starts, ["one", "two"], "compatibility resume keeps one listening session");
-    assert.deepEqual(analyses, ["one", "two"]);
+    assert.deepEqual(starts, ["one", "two", "one", "two"], "compatibility resume keeps one listening session");
+    assert.deepEqual(analyses, ["one", "two", "one", "two"]);
+    rejectPlay = false;
+    await act(async () => controls.playTrack(tracks[0]));
+    assert.equal(live.id, "one");
+    releaseClose = undefined;
+    rejectTransfer = true;
+    await act(async () => controls.playTrack(tracks[1]));
+    assert.equal(live.id, "one");
+    assert.equal(typeof releaseClose, "function");
+    assert.equal(played.length, 2, "an interrupted transfer still owns the old output");
+    await act(async () => releaseClose());
+    await finish();
+    assert.equal(live, null);
+    assert.deepEqual(played, ["podcast.mp3", "two.mp3", "two.mp3"]);
     assert.deepEqual(overlap, []);
   } finally {
     await act(async () => root.unmount()); dom.window.close();

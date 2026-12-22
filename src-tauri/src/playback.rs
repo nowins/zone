@@ -53,16 +53,34 @@ impl Engine {
   }
 }
 
+impl Slot {
+  fn unsubscribe(&mut self) {
+    if let Some(task) = self.display.take() {
+      task.abort();
+    }
+    if let Some(task) = self.forwarding.take() {
+      task.abort();
+    }
+  }
+}
+
 impl Host {
+  async fn close(&self, key: String) -> Result<(), String> {
+    let Some(engine) = self.engine() else {
+      return Ok(());
+    };
+    execute(&engine.player, key, Command::Close).await?;
+    let mut slot = self.0.lock().map_err(|_| "播放器暂不可用")?;
+    if slot.engine.as_ref().is_some_and(|p| Arc::ptr_eq(p, &engine)) {
+      slot.unsubscribe();
+    }
+    Ok(())
+  }
+
   pub(crate) fn reset(&self) {
     if let Ok(mut slot) = self.0.lock() {
       slot.generation += 1;
-      if let Some(task) = slot.display.take() {
-        task.abort();
-      }
-      if let Some(task) = slot.forwarding.take() {
-        task.abort();
-      }
+      slot.unsubscribe();
       if let Some(engine) = slot.engine.take() {
         tauri::async_runtime::spawn_blocking(move || drop(engine));
       }
@@ -158,9 +176,15 @@ pub(crate) async fn music_transport_load(
   host: State<'_, Host>,
   key: String,
   track_id: String,
+  previous_key: Option<String>,
   volume: f32,
   events: Channel<Update>,
 ) -> Result<Update, String> {
+  // Keep close and load ordered on the host. A stale key must never silence
+  // a newer track. Authorization, decoding and playback remain separate.
+  if let Some(old) = previous_key {
+    host.close(old).await?;
+  }
   if key.is_empty() || key.len() > 128 || !(0.0..=1.0).contains(&volume) {
     return Err("无效的播放请求".into());
   }
@@ -236,10 +260,10 @@ pub(crate) async fn music_transport(
     Action::Seek(value) => Command::Seek(value),
     Action::Volume(value) => Command::Volume(value),
     Action::Analyze(value) => Command::Analyze(value),
-    Action::Close => Command::Close,
+    Action::Close => return host.close(key).await.map(|_| None),
   };
   let subscribe = matches!(command, Command::Analyze(true));
-  let update_display = matches!(command, Command::Analyze(_) | Command::Close);
+  let update_display = matches!(command, Command::Analyze(_));
   let result = execute(&engine.player, key.clone(), command).await?;
   if update_display {
     let publisher = if subscribe {
@@ -255,11 +279,7 @@ pub(crate) async fn music_transport(
       if let Some(task) = slot.display.take() {
         task.abort();
       }
-      if result.is_none() {
-        if let Some(task) = slot.forwarding.take() {
-          task.abort();
-        }
-      } else if let Some(mut publisher) = publisher {
+      if let Some(mut publisher) = publisher {
         let mut signals = engine.samples.clone();
         slot.display = Some(tauri::async_runtime::spawn(async move {
           while signals.changed().await.is_ok() {
