@@ -41,19 +41,38 @@ pub(crate) async fn music_import_legacy_player_state(
     .await.map_err(|error| format!("资料库迁移任务异常结束：{error}"))?
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum ScanReply {
+  Full(MusicScanWriteResult),
+  Unchanged { #[serde(rename = "libraryRevision")] library_revision: i64, parsed: usize },
+}
+
 #[tauri::command]
 pub(crate) async fn music_scan_library(
   progress: tauri::ipc::Channel<usize>,
   state: State<'_, MusicState>,
   folders: Vec<MusicFolder>,
-) -> Result<MusicScanWriteResult, String> {
+  changed_paths: Option<Vec<String>>,
+  known_revision: Option<i64>,
+) -> Result<ScanReply, String> {
   let state = state.inner().clone();
   let generation = SCAN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
   tauri::async_runtime::spawn_blocking(move || {
     let _lock = SCAN_LOCK.lock().map_err(|_| "曲库扫描暂不可用".to_string())?;
     let cancelled = || SCAN_GENERATION.load(Ordering::SeqCst) != generation;
     if cancelled() { return Err("曲库扫描已取消".into()); }
-    scan_and_store_library_controlled(&state, folders, &cancelled, &|count| { let _ = progress.send(count); })
+    let report = |count| { let _ = progress.send(count); };
+    let Some(paths) = changed_paths else {
+      return scan_and_store_library_controlled(&state, folders, &cancelled, &report).map(ScanReply::Full);
+    };
+    let result = scan_with_changes(&state, folders, Some(&paths), &cancelled, &report)?;
+    // A cover's bytes can change without changing the path in the library.
+    if known_revision == Some(result.library_revision)
+      && !paths.iter().any(|path| crate::library::is_folder_cover(std::path::Path::new(path))) {
+      return Ok(ScanReply::Unchanged { library_revision: result.library_revision, parsed: result.parsed });
+    }
+    Ok(ScanReply::Full(result))
   })
     .await
     .map_err(|error| format!("曲库扫描任务异常结束：{error}"))?

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager};
 use std::fs;
 use std::path::Path;
@@ -18,6 +19,8 @@ pub(crate) const DEFAULT_PLAYLIST_DESCRIPTION: &str = "收藏的歌曲";
 pub(crate) struct MusicState {
   pub(crate) db_path: PathBuf,
   pub(crate) initialization_error: Option<String>,
+  // Process-local file identities only. The database owns the actual metadata.
+  pub(crate) scan_versions: Arc<Mutex<HashMap<u64, [u8; 16]>>>,
 }
 
 impl MusicState {
@@ -36,6 +39,7 @@ impl MusicState {
     Ok(Self {
       db_path,
       initialization_error: None,
+      scan_versions: Default::default(),
     })
   }
 
@@ -43,6 +47,7 @@ impl MusicState {
     Self {
       db_path: PathBuf::new(),
       initialization_error: Some(error),
+      scan_versions: Default::default(),
     }
   }
 
@@ -186,6 +191,7 @@ pub(crate) struct MusicScanWriteResult {
   pub folders: Vec<String>,
   pub tracks: Vec<Track>,
   pub skipped: usize,
+  pub parsed: usize,
   pub library_revision: i64,
 }
 

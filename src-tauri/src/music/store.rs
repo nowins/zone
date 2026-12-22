@@ -136,18 +136,13 @@ fn upsert_track(
   track: &Track,
   folder_path: Option<&str>,
   now: i64,
-) -> Result<(), String> {
-  let genres_json = serde_json::to_string(&track.genres)
-    .map_err(|error| format!("无法序列化曲目流派：{error}"))?;
-  let metadata = fs::metadata(&track.path).ok();
-  let file_mtime_ms = metadata
-    .as_ref()
-    .and_then(|value| value.modified().ok())
-    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-    .map(|duration| duration.as_millis() as i64);
-  let file_size = metadata.map(|value| value.len() as i64);
+) -> Result<usize, String> {
+  write_track(&mut prepare_track_upsert(connection)?, track, folder_path, now)
+}
+
+fn prepare_track_upsert(connection: &Connection) -> Result<rusqlite::Statement<'_>, String> {
   connection
-    .execute(
+    .prepare(
       "
       INSERT INTO music_tracks (
         id, path, folder_path, file_name, extension, title, artist, album, album_artist,
@@ -178,7 +173,35 @@ fn upsert_track(
         added_at = COALESCE(music_tracks.added_at, excluded.added_at),
         missing = 0,
         scanned_at = excluded.scanned_at
-      ",
+      WHERE (path, folder_path, file_name, extension, title, artist, album, album_artist,
+             track_number, disc_number, year, duration_seconds, genres_json, cover_path,
+             file_mtime_ms, file_size, missing)
+        IS NOT (excluded.path, excluded.folder_path, excluded.file_name, excluded.extension,
+                excluded.title, excluded.artist, excluded.album, excluded.album_artist,
+                excluded.track_number, excluded.disc_number, excluded.year, excluded.duration_seconds,
+                excluded.genres_json, excluded.cover_path, excluded.file_mtime_ms, excluded.file_size, 0)
+        OR (added_at IS NULL AND excluded.added_at IS NOT NULL)
+      "
+    ).map_err(|error| format!("无法准备保存曲目：{error}"))
+}
+
+fn write_track(
+  statement: &mut rusqlite::Statement<'_>,
+  track: &Track,
+  folder_path: Option<&str>,
+  now: i64,
+) -> Result<usize, String> {
+  let genres_json = serde_json::to_string(&track.genres)
+    .map_err(|error| format!("无法序列化曲目流派：{error}"))?;
+  let metadata = fs::metadata(&track.path).ok();
+  let file_mtime_ms = metadata
+    .as_ref()
+    .and_then(|value| value.modified().ok())
+    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+    .map(|duration| duration.as_millis() as i64);
+  let file_size = metadata.map(|value| value.len() as i64);
+  statement
+    .execute(
       params![
         track.id,
         track.path,
@@ -201,8 +224,7 @@ fn upsert_track(
         now
       ],
     )
-    .map_err(|error| format!("无法保存曲目：{error}"))?;
-  Ok(())
+    .map_err(|error| format!("无法保存曲目：{error}"))
 }
 
 fn replace_playlist(connection: &Connection, playlist: &PlaylistRecord, now: i64) -> Result<(), String> {
@@ -804,9 +826,68 @@ pub(crate) fn import_legacy_player_state(
 pub(crate) fn scan_and_store_library_controlled(
   state: &MusicState, folders: Vec<MusicFolder>, cancelled: &dyn Fn() -> bool, progress: &dyn Fn(usize),
 ) -> Result<MusicScanWriteResult, String> {
-  let folder_paths = folders.iter().map(|folder| folder.path.clone()).collect::<Vec<_>>();
-  let scan = library::scan_library_controlled(folder_paths, cancelled, progress)?;
+  scan_with_changes(state, folders, None, cancelled, progress)
+}
+
+fn refresh_cached_track(path: &Path, mut track: Track) -> Option<(Track, bool)> {
+  if Path::new(&track.path) != path { return None; }
+  if let Some(cover) = track.cover_path.as_deref().map(Path::new) {
+    if cover.parent() != path.parent() {
+      // A missing embedded image has to be recovered from the tags.
+      return cover.is_file().then_some((track, false));
+    }
+  }
+  let cover = library::folder_cover_path(path);
+  let changed = track.cover_path != cover;
+  track.cover_path = cover;
+  Some((track, changed))
+}
+
+pub(crate) fn scan_with_changes(
+  state: &MusicState, folders: Vec<MusicFolder>, changed_paths: Option<&[String]>,
+  cancelled: &dyn Fn() -> bool, progress: &dyn Fn(usize),
+) -> Result<MusicScanWriteResult, String> {
+  let mut versions = state.scan_versions.lock().map_err(|_| "曲库扫描暂不可用".to_string())?;
   let mut connection = open_music_db(state)?;
+  let mut previous = HashMap::new();
+  if changed_paths.is_some() && !versions.is_empty() {
+    for track in list_tracks(&connection)? {
+      previous.insert(library::path_hash(Path::new(&track.path)), track);
+    }
+  }
+  let dirty = changed_paths.unwrap_or_default().iter()
+    .map(|path| library::path_hash(Path::new(path))).collect::<HashSet<_>>();
+  let mut next = HashMap::new();
+  let mut reused = HashSet::new();
+  let mut replaced = HashSet::new();
+  let mut artwork_only = HashSet::new();
+  let mut parsed = 0;
+  let folder_paths = folders.iter().map(|folder| folder.path.clone()).collect::<Vec<_>>();
+  // Hints can force a reread, never suppress one. Always walk and open every file:
+  // a dropped notification, disconnect or cancellation must not lose library state.
+  let scan = library::scan_library_controlled(folder_paths, cancelled, progress, &mut |path, file| {
+    let key = library::path_hash(path);
+    let version = crate::file_version::file_version(file);
+    if let Some(version) = version {
+      next.insert(key, version);
+      match versions.get(&key) {
+        Some(old) if *old != version => { replaced.insert(key); }
+        Some(_) if !dirty.contains(&key) => {
+          if let Some((track, changed_cover)) = previous.remove(&key).and_then(|t| refresh_cached_track(path, t)) {
+            if changed_cover { artwork_only.insert(key); } else { reused.insert(key); }
+            return Ok(track);
+          }
+        }
+        _ => {}
+      }
+    }
+    parsed += 1;
+    let track = library::track_from_path(path, file);
+    if version.is_some() && fs::File::open(path).ok().as_ref().and_then(crate::file_version::file_version) != version {
+      return Err("音乐文件在扫描时发生变化，已保留原资料库".into());
+    }
+    Ok(track)
+  })?;
   let transaction = connection
     .transaction_with_behavior(TransactionBehavior::Immediate)
     .map_err(|error| format!("无法开始保存扫描结果：{error}"))?;
@@ -816,26 +897,51 @@ pub(crate) fn scan_and_store_library_controlled(
     .map(|folder| folder.path.clone())
     .collect::<HashSet<_>>();
 
-  transaction
-    .execute("UPDATE music_folders SET enabled = 0", [])
-    .map_err(|error| format!("无法更新文件夹状态：{error}"))?;
+  let enabled = list_folders(&transaction)?.into_iter()
+    .map(|folder| (folder.path, folder.name)).collect::<HashMap<_, _>>();
+  let mut changed = false;
+  for path in enabled.keys().filter(|path| !selected.contains(*path)) {
+    transaction.execute("UPDATE music_folders SET enabled = 0 WHERE path = ?1", [path])
+      .map_err(|error| format!("无法更新文件夹状态：{error}"))?;
+    changed = true;
+  }
   for folder in &folders {
-    upsert_folder(&transaction, folder, now)?;
+    if enabled.get(&folder.path) != Some(&folder.name) {
+      upsert_folder(&transaction, folder, now)?;
+      changed = true;
+    }
   }
 
+  let folders_changed = changed;
+  let has_features: bool = transaction.query_row(
+    "SELECT EXISTS(SELECT 1 FROM music_track_features) OR EXISTS(SELECT 1 FROM music_feature_jobs)",
+    [], |row| row.get(0),
+  ).map_err(|error| format!("无法检查歌曲分析状态：{error}"))?;
   let scanned_ids = scan
     .tracks
     .iter()
-    .map(|track| track.id.clone())
+    .map(|track| track.id.as_str())
     .collect::<HashSet<_>>();
+  let mut save_track = prepare_track_upsert(&transaction)?;
   for track in &scan.tracks {
     if cancelled() { return Err("曲库扫描已取消".into()); }
+    let key = library::path_hash(Path::new(&track.path));
+    if !folders_changed && reused.contains(&key) { continue; }
     let folder_path = folder_for_path(&folders, &track.path);
-    upsert_track(&transaction, track, folder_path.as_deref(), now)?;
+    let written = write_track(&mut save_track, track, folder_path.as_deref(), now)? > 0;
+    if has_features && (replaced.contains(&key) || (written && !artwork_only.contains(&key) && !reused.contains(&key))) {
+      // A replacement can keep both its path and its old duration/mtime.
+      for sql in ["DELETE FROM music_track_features WHERE track_id = ?1", "DELETE FROM music_feature_jobs WHERE track_id = ?1"] {
+        transaction.execute(sql, [&track.id])
+          .map_err(|error| format!("无法更新歌曲分析状态：{error}"))?;
+      }
+    }
+    changed |= written || replaced.contains(&key);
   }
 
+  drop(save_track);
   let mut existing_statement = transaction
-    .prepare("SELECT id, path, folder_path FROM music_tracks")
+    .prepare("SELECT id, path, folder_path FROM music_tracks WHERE missing = 0")
     .map_err(|error| format!("无法读取已有曲目：{error}"))?;
   let existing_rows = existing_statement
     .query_map([], |row| {
@@ -849,7 +955,7 @@ pub(crate) fn scan_and_store_library_controlled(
   let mut to_mark_missing = Vec::new();
   for row in existing_rows {
     let (id, path, folder_path) = row.map_err(|error| format!("无法读取已有曲目：{error}"))?;
-    if scanned_ids.contains(&id) {
+    if scanned_ids.contains(id.as_str()) {
       continue;
     }
     let still_selected = folder_path
@@ -861,6 +967,7 @@ pub(crate) fn scan_and_store_library_controlled(
     }
   }
   drop(existing_statement);
+  changed |= !to_mark_missing.is_empty();
   for id in to_mark_missing {
     transaction
       .execute(
@@ -871,16 +978,22 @@ pub(crate) fn scan_and_store_library_controlled(
   }
 
   if cancelled() { return Err("曲库扫描已取消".into()); }
-  let library_revision = bump_library_revision(&transaction)?;
+  let library_revision = if changed {
+    bump_library_revision(&transaction)?
+  } else {
+    get_setting(&transaction, "music.library_revision")?.unwrap_or(0)
+  };
   transaction
     .commit()
     .map_err(|error| format!("无法提交扫描结果：{error}"))?;
-  super::request_feature_analysis();
+  *versions = next;
+  if changed { super::request_feature_analysis(); }
 
   Ok(MusicScanWriteResult {
     folders: scan.folders,
     tracks: scan.tracks,
     skipped: scan.skipped,
+    parsed,
     library_revision,
   })
 }
@@ -1005,6 +1118,7 @@ pub(crate) fn clear_library(state: &MusicState) -> Result<(), String> {
     .map_err(|error| format!("无法清空音乐库：{error}"))?;
   let _ = bump_library_revision(&transaction)?;
   transaction.commit().map_err(|error| format!("无法提交音乐库清理：{error}"))?;
+  if let Ok(mut versions) = state.scan_versions.lock() { *versions = HashMap::new(); }
   Ok(())
 }
 
@@ -1386,6 +1500,98 @@ mod tests {
     assert_eq!(before.library_revision, after.library_revision);
     save_home_pins(&state, vec![small, legacy]).unwrap();
     assert_eq!(load_library_snapshot(&state).unwrap().home_pins[0].id, "track:one");
+  }
+
+  #[test]
+  fn scan_reuses_only_committed_file_versions_and_revalidates_folder_covers() {
+    let root = test_root("scan-reuse");
+    let state = MusicState::initialize_at(&root).unwrap();
+    let dir = root.join("Music");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..12 { fs::write(dir.join(format!("{i}.mp3")), b"id3").unwrap(); }
+    let folder = MusicFolder { path: dir.to_string_lossy().into(), name: "音乐".into() };
+    let scan = |paths: &[String]| scan_with_changes(&state, vec![folder.clone()], Some(paths), &|| false, &|_| {}).unwrap();
+    let first = scan(&[]);
+    assert_eq!(first.parsed, 12);
+    let file = dir.join("4.mp3");
+    if crate::file_version::file_version(&fs::File::open(&file).unwrap()).is_none() {
+      assert_eq!(scan(&[]).parsed, 12);
+      return;
+    }
+    let second = scan(&[]);
+    assert_eq!(second.parsed, 0);
+    assert_eq!(second.library_revision, first.library_revision);
+    assert_eq!(serde_json::to_value(&first.tracks).unwrap(), serde_json::to_value(&second.tracks).unwrap());
+    let hint = file.to_string_lossy().to_string();
+    assert_eq!(scan(&[hint.clone(), hint]).parsed, 1, "an explicit hint forces one parse");
+    let db = open_music_db(&state).unwrap();
+    let id = library::stable_track_id(&file);
+    crate::music::analyze_and_store_track(&db, &id).unwrap();
+    let has_vector = || db.query_row("SELECT EXISTS(SELECT 1 FROM music_track_features WHERE track_id = ?1)",
+      [&id], |row| row.get::<_, bool>(0)).unwrap();
+    let cover = dir.join("cover.png");
+    fs::write(&cover, b"image").unwrap();
+    let art = scan(&[]);
+    assert_eq!(art.parsed, 0);
+    assert!(art.tracks.iter().all(|t| t.cover_path.as_deref() == cover.to_str()));
+    fs::remove_file(&cover).unwrap();
+    let no_art = scan(&[]);
+    assert!(no_art.tracks.iter().all(|t| t.cover_path.is_none()));
+    assert!(has_vector(), "art changes should not discard the PCM results");
+
+    let modified = file.metadata().unwrap().modified().unwrap();
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, b"new").unwrap();
+    fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_scan BEFORE UPDATE ON app_settings BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
+    let failed = scan_with_changes(&state, vec![folder.clone()], Some(&[]), &|| false, &|_| {});
+    assert!(failed.is_err());
+    assert!(has_vector());
+    db.execute_batch("DROP TRIGGER fail_scan").unwrap();
+    let replaced = scan(&[]);
+    assert_eq!(replaced.parsed, 1, "same length and mtime, but new file identity");
+    assert_eq!(replaced.library_revision, no_art.library_revision + 1);
+    assert!(!has_vector(), "replacement invalidates old analysis");
+    assert_eq!(scan(&[]).parsed, 0);
+    let full = scan_and_store_library_controlled(&state, vec![folder.clone()], &|| false, &|_| {}).unwrap();
+    assert_eq!(full.parsed, 12);
+    assert_eq!(full.library_revision, replaced.library_revision);
+    fs::rename(&file, dir.join("renamed.mp3")).unwrap();
+    let renamed = scan(&[]);
+    assert_eq!(renamed.parsed, 1);
+    assert!(renamed.tracks.iter().all(|track| track.id != id));
+    assert_eq!(renamed.tracks.len(), 12);
+  }
+
+  #[test]
+  fn full_reconciliation_does_not_rewrite_unchanged_rows_or_advance_the_revision() {
+    let root = test_root("scan-noop");
+    let state = MusicState::initialize_at(&root).unwrap();
+    let dir = root.join("Music");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..30 { fs::write(dir.join(format!("{i}.mp3")), b"id3").unwrap(); }
+    let folder = MusicFolder { path: dir.to_string_lossy().into(), name: "音乐".into() };
+    let scan = || scan_and_store_library_controlled(&state, vec![folder.clone()], &|| false, &|_| {}).unwrap();
+    let first = scan();
+    let db = open_music_db(&state).unwrap();
+    db.execute_batch("CREATE TABLE changes(id TEXT);
+      CREATE TRIGGER count_updates AFTER UPDATE ON music_tracks BEGIN INSERT INTO changes VALUES(NEW.id); END;
+      CREATE TRIGGER count_folders AFTER UPDATE ON music_folders BEGIN INSERT INTO changes VALUES(NEW.path); END;").unwrap();
+    let changes = || db.query_row("SELECT COUNT(*) FROM changes", [], |row| row.get::<_, i64>(0)).unwrap();
+    let again = scan();
+    assert_eq!(changes(), 0);
+    assert_eq!(again.library_revision, first.library_revision);
+    assert_eq!(serde_json::to_value(&first.tracks).unwrap(), serde_json::to_value(&again.tracks).unwrap());
+    let changed = dir.join("12.mp3");
+    fs::write(&changed, b"id3!").unwrap();
+    let update = scan();
+    assert_eq!(changes(), 1);
+    assert_eq!(update.library_revision, first.library_revision + 1);
+    fs::remove_file(&changed).unwrap();
+    let deleted = scan();
+    assert_eq!(deleted.tracks.len(), 29);
+    assert_eq!(scan().library_revision, deleted.library_revision);
+    assert_eq!(changes(), 2, "a missing row is marked only once");
   }
 
   #[test]

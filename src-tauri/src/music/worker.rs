@@ -55,6 +55,19 @@ mod tests {
   use super::*;
 
   #[test]
+  fn only_the_claimed_job_can_publish_a_completed_pcm_read() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE music_feature_jobs (track_id TEXT PRIMARY KEY, status TEXT, started_at INTEGER);
+      INSERT INTO music_feature_jobs VALUES ('a', 'running', 5)").unwrap();
+    assert!(job_is_current(&db, "a", 5).unwrap());
+    assert!(!job_is_current(&db, "a", 4).unwrap());
+    db.execute("DELETE FROM music_feature_jobs", []).unwrap();
+    assert!(!job_is_current(&db, "a", 5).unwrap());
+    db.execute("INSERT INTO music_feature_jobs VALUES ('a','pending',5)", []).unwrap();
+    assert!(!job_is_current(&db, "a", 5).unwrap());
+  }
+
+  #[test]
   fn wake_during_work_is_latched_and_duplicate_requests_coalesce() {
     let signal = std::sync::Arc::new(WakeSignal::new());
     let (send, recv) = std::sync::mpsc::channel();
@@ -182,25 +195,31 @@ fn process_batch(
     .collect::<Result<Vec<_>, _>>()
     .map_err(|error| format!("无法读取分析任务：{error}"))?;
 
+  drop(statement);
   let total = jobs.len();
   let mut processed = 0_usize;
   let mut last_update = std::time::Instant::now();
   for (track_id, path) in jobs {
-    connection
+    let claimed = connection
       .execute(
         "
         UPDATE music_feature_jobs
         SET status = 'running', attempts = attempts + 1, started_at = ?2, last_error = NULL
-        WHERE track_id = ?1
+        WHERE track_id = ?1 AND status = 'pending'
         ",
         params![track_id, now],
       )
       .map_err(|error| format!("无法更新分析任务：{error}"))?;
 
+    if claimed == 0 { continue; }
     let pcm = summarize_pcm_from_path(&path);
-    match analyze_and_store_track_with_pcm(connection, &track_id, pcm) {
+    // Decode outside SQLite. A concurrent scan can retire this job while we read.
+    let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+      .map_err(|error| format!("无法开始保存分析结果：{error}"))?;
+    if !job_is_current(&tx, &track_id, now)? { continue; }
+    match analyze_and_store_track_with_pcm(&tx, &track_id, pcm) {
       Ok(_) => {
-        connection
+        tx
           .execute(
             "UPDATE music_feature_jobs SET status = 'done', finished_at = ?2 WHERE track_id = ?1",
             params![track_id, crate::db::unix_millis()],
@@ -208,7 +227,7 @@ fn process_batch(
           .map_err(|error| format!("无法完成分析任务：{error}"))?;
       }
       Err(error) => {
-        connection
+        tx
           .execute(
             "UPDATE music_feature_jobs SET status = 'failed', finished_at = ?2, last_error = ?3 WHERE track_id = ?1",
             params![track_id, crate::db::unix_millis(), error],
@@ -216,6 +235,7 @@ fn process_batch(
           .map_err(|error| format!("无法记录分析失败：{error}"))?;
       }
     }
+    tx.commit().map_err(|error| format!("无法提交分析结果：{error}"))?;
     processed += 1;
     if processed == total || last_update.elapsed() >= Duration::from_millis(250) {
       emit_status(connection, app);
@@ -223,6 +243,13 @@ fn process_batch(
     }
   }
   Ok(processed)
+}
+
+fn job_is_current(connection: &Connection, track_id: &str, started: i64) -> Result<bool, String> {
+  connection.query_row(
+    "SELECT EXISTS(SELECT 1 FROM music_feature_jobs WHERE track_id = ?1 AND status = 'running' AND started_at = ?2)",
+    params![track_id, started], |row| row.get(0),
+  ).map_err(|error| format!("无法检查分析任务：{error}"))
 }
 
 fn emit_status(connection: &Connection, app: &AppHandle) {

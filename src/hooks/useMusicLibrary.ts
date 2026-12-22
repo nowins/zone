@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { musicScanLibrary } from "../app/musicLibraryApi";
-import { useLibraryWatcher } from "./useLibraryWatcher";
+import { mergeScanPaths, useLibraryWatcher } from "./useLibraryWatcher";
 import { buildCollectionIndex } from "../utils/collectionEntities";
 import { reconcileQueueWithLibrary } from "../utils/playback";
 import { createTrackActivity } from "../utils/smartPlaylist";
@@ -10,6 +10,8 @@ import type {
   Track,
   TrackActivityMap,
 } from "../types";
+
+type ScanRequest = { folders: MusicFolder[]; automatic: boolean; paths?: string[] };
 
 type UseMusicLibraryParams = {
   persistenceReady?: boolean;
@@ -22,7 +24,8 @@ export function useMusicLibrary({
 }: UseMusicLibraryParams) {
   const activityMigrationRef = useRef(false);
   const scanInFlightRef = useRef(false);
-  const queuedScanRef = useRef<{ folders: MusicFolder[]; automatic: boolean } | null>(null);
+  const queuedScanRef = useRef<ScanRequest | null>(null);
+  const [scanRevisions] = useState(() => new WeakMap<Track[], number>());
   const [folders, setFolders] = useState<MusicFolder[]>([]);
   const foldersRef = useRef<MusicFolder[]>(folders);
   const [tracks, setTracks] = useState<Track[]>([]);
@@ -33,8 +36,8 @@ export function useMusicLibrary({
   const [trackActivity, setTrackActivity] = useState<TrackActivityMap>({});
   foldersRef.current = folders;
 
-  useLibraryWatcher(folders, restored && persistenceReady, () => {
-    void rescan(folders, true);
+  useLibraryWatcher(folders, restored && persistenceReady, (paths) => {
+    void rescan(folders, true, paths);
   });
 
   useEffect(() => {
@@ -75,11 +78,16 @@ export function useMusicLibrary({
     await rescan(nextFolders);
   }
 
-  async function rescan(targetFolders = folders, automatic = false) {
+  async function rescan(targetFolders = folders, automatic = false, paths?: string[]) {
     if (!persistenceReady) { setScanNote("资料库尚未恢复，扫描已暂停"); return; }
     if (targetFolders.length === 0) return;
     if (scanInFlightRef.current) {
-      queuedScanRef.current = { folders: targetFolders, automatic };
+      const previous = queuedScanRef.current;
+      queuedScanRef.current = {
+        folders: targetFolders,
+        automatic: automatic && previous?.automatic !== false,
+        paths: previous ? mergeScanPaths(previous.paths, paths) : paths,
+      };
       return;
     }
     scanInFlightRef.current = true;
@@ -87,21 +95,27 @@ export function useMusicLibrary({
     setScanNote(automatic ? "检测到文件变化，正在同步" : "正在扫描");
 
     try {
-      let pending: { folders: MusicFolder[]; automatic: boolean } | null = {
-        folders: targetFolders,
-        automatic,
-      };
+      let pending: ScanRequest | null = { folders: targetFolders, automatic, paths };
+      let current = tracks;
       while (pending) {
         queuedScanRef.current = null;
         setScanNote(pending.automatic ? "检测到文件变化，正在同步" : "正在扫描");
-        const result = await musicScanLibrary(pending.folders, count => setScanNote(`已读取 ${count} 首歌曲`));
+        const known = scanRevisions.get(current);
+        const result = await musicScanLibrary(pending.folders, count => setScanNote(`已读取 ${count} 首歌曲`),
+          pending.paths, known);
         const requestedFolders = pending.folders.map((folder) => folder.path).join("\u0000");
         const currentFolders = foldersRef.current.map((folder) => folder.path).join("\u0000");
         if (requestedFolders === currentFolders) {
-          const scannedIds = result.tracks.map((track) => track.id);
-          setTracks(result.tracks);
-          setQueue((current) => reconcileQueueWithLibrary(current, scannedIds));
-          setScanNote(`已索引 ${result.tracks.length} 首歌曲`);
+          if (result.tracks) {
+            current = result.tracks;
+            scanRevisions.set(current, result.libraryRevision);
+            const scannedIds = current.map((track) => track.id);
+            setTracks(current);
+            setQueue((queue) => reconcileQueueWithLibrary(queue, scannedIds));
+          } else if (known !== result.libraryRevision) {
+            throw new Error("曲库版本不一致");
+          }
+          setScanNote(`已索引 ${current.length} 首歌曲`);
           setNeedsMetadataRefresh(false);
         }
         pending = queuedScanRef.current;

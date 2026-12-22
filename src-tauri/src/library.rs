@@ -1,7 +1,7 @@
 use encoding_rs::GBK;
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::prelude::{Accessor, ItemKey};
-use lofty::read_from_path;
+use lofty::probe::Probe;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,7 @@ pub(crate) struct ScanResult {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LibraryFilesChanged {
   paths: Vec<String>,
+  full_scan: bool,
 }
 
 #[tauri::command]
@@ -72,13 +73,14 @@ pub(crate) fn select_music_folder() -> Option<MusicFolder> {
 
 #[tauri::command]
 pub(crate) fn scan_library(app: tauri::AppHandle, folders: Vec<String>) -> Result<ScanResult, String> {
-  let result = scan_library_controlled(folders, &|| false, &|_| {})?;
+  let result = scan_library_controlled(folders, &|| false, &|_| {}, &mut |path, file| Ok(track_from_path(path, file)))?;
   crate::image_scope::allow_tracks(&app, &result.tracks);
   Ok(result)
 }
 
 pub(crate) fn scan_library_controlled(
   folders: Vec<String>, cancelled: &dyn Fn() -> bool, progress: &dyn Fn(usize),
+  read: &mut dyn FnMut(&Path, &fs::File) -> Result<Track, String>,
 ) -> Result<ScanResult, String> {
   let mut tracks = Vec::new();
   let mut skipped = 0usize;
@@ -104,9 +106,9 @@ pub(crate) fn scan_library_controlled(
       }
 
       // An unreadable file cannot authoritatively replace a previous snapshot.
-      fs::File::open(path).map_err(|_| "音乐文件读取失败，已保留原资料库".to_string())?;
+      let file = fs::File::open(path).map_err(|_| "音乐文件读取失败，已保留原资料库".to_string())?;
 
-      tracks.push(track_from_path(path));
+      tracks.push(read(path, &file)?);
       if tracks.len() % 25 == 0 { progress(tracks.len()); }
     }
   }
@@ -147,7 +149,7 @@ pub(crate) fn watch_music_folders(
 
   let app_handle = app.clone();
   let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| match result {
-    Ok(event) if should_refresh_library(&event) => {
+    Ok(event) if event.need_rescan() || should_refresh_library(&event) => {
       let mut paths = event
         .paths
         .iter()
@@ -155,14 +157,18 @@ pub(crate) fn watch_music_folders(
         .collect::<Vec<_>>();
       paths.sort();
       paths.dedup();
-      paths.truncate(12);
+      let full_scan = event.need_rescan() || paths.is_empty() || paths.len() > 256;
+      if full_scan { paths.clear(); }
       eprintln!("[library] filesystem change kind={:?} paths={}", event.kind, paths.len());
-      if let Err(error) = app_handle.emit("library-files-changed", LibraryFilesChanged { paths }) {
+      if let Err(error) = app_handle.emit("library-files-changed", LibraryFilesChanged { paths, full_scan }) {
         eprintln!("[library] unable to notify frontend: {error}");
       }
     }
     Ok(_) => {}
-    Err(error) => eprintln!("[library] filesystem watcher error: {error}"),
+    Err(error) => {
+      eprintln!("[library] filesystem watcher error: {error}");
+      let _ = app_handle.emit("library-files-changed", LibraryFilesChanged { paths: vec![], full_scan: true });
+    }
   })
   .map_err(|error| format!("无法初始化曲库目录监听：{error}"))?;
 
@@ -197,7 +203,10 @@ pub(crate) fn watch_music_folders(
 }
 
 fn should_refresh_library(event: &Event) -> bool {
-  if event.paths.iter().any(|path| is_supported_audio(path)) {
+  if matches!(event.kind, EventKind::Access(notify::event::AccessKind::Read | notify::event::AccessKind::Open(_))) {
+    return false;
+  }
+  if event.paths.iter().any(|path| is_supported_audio(path) || is_folder_cover(path)) {
     return true;
   }
 
@@ -220,8 +229,10 @@ pub(crate) fn is_supported_audio(path: &Path) -> bool {
   )
 }
 
-fn track_from_path(path: &Path) -> Track {
-  let tagged_file = read_from_path(path).ok();
+pub(crate) fn track_from_path(path: &Path, file: &fs::File) -> Track {
+  // Match Probe::open's extension-based selection using the validated handle.
+  let tagged_file = FileType::from_path(path)
+    .and_then(|ty| Probe::with_file_type(std::io::BufReader::new(file), ty).read().ok());
   let primary_tag = tagged_file.as_ref().and_then(|file| file.primary_tag().or_else(|| file.first_tag()));
   let file_stem = path
     .file_stem()
@@ -273,7 +284,7 @@ fn track_from_path(path: &Path) -> Track {
     .as_ref()
     .map(|file| file.properties().duration().as_secs())
     .filter(|duration| *duration > 0);
-  let added_at = fs::metadata(path)
+  let added_at = file.metadata()
     .ok()
     .and_then(|metadata| metadata.created().or_else(|_| metadata.modified()).ok())
     .and_then(|timestamp| timestamp.duration_since(UNIX_EPOCH).ok())
@@ -311,18 +322,23 @@ fn split_genres(value: &str) -> Vec<String> {
   genres
 }
 
-fn folder_cover_path(path: &Path) -> Option<String> {
-  const COVER_NAMES: [&str; 8] = [
-    "cover.jpg",
-    "cover.jpeg",
-    "cover.png",
-    "folder.jpg",
-    "folder.jpeg",
-    "folder.png",
-    "album.jpg",
-    "album.png",
-  ];
+const COVER_NAMES: [&str; 8] = [
+  "cover.jpg",
+  "cover.jpeg",
+  "cover.png",
+  "folder.jpg",
+  "folder.jpeg",
+  "folder.png",
+  "album.jpg",
+  "album.png",
+];
 
+pub(crate) fn is_folder_cover(path: &Path) -> bool {
+  path.file_name().and_then(|name| name.to_str())
+    .is_some_and(|name| COVER_NAMES.iter().any(|candidate| name.eq_ignore_ascii_case(candidate)))
+}
+
+pub(crate) fn folder_cover_path(path: &Path) -> Option<String> {
   let parent = path.parent()?;
   for name in COVER_NAMES {
     let candidate = parent.join(name);
@@ -476,12 +492,15 @@ fn text_quality(value: &str) -> i32 {
 }
 
 pub(crate) fn stable_track_id(path: &Path) -> String {
+  path_hash(path).to_string()
+}
+
+pub(crate) fn path_hash(path: &Path) -> u64 {
   path.to_string_lossy()
     .bytes()
     .fold(0xcbf29ce484222325u64, |hash, byte| {
       (hash ^ byte as u64).wrapping_mul(0x100000001b3)
     })
-    .to_string()
 }
 
 #[cfg(test)]
@@ -496,7 +515,7 @@ mod library_tests {
   }
 
   #[test]
-  fn library_watcher_refreshes_only_for_audio_or_directory_changes() {
+  fn library_watcher_refreshes_only_for_audio_folder_art_or_directory_changes() {
     let audio = Event::new(EventKind::Any).add_path(PathBuf::from("music/Track.FLAC"));
     let cover = Event::new(EventKind::Create(CreateKind::File))
       .add_path(PathBuf::from("music/cover.jpg"));
@@ -509,7 +528,8 @@ mod library_tests {
     .add_path(PathBuf::from("music/New Name"));
 
     assert!(should_refresh_library(&audio));
-    assert!(!should_refresh_library(&cover));
+    assert!(should_refresh_library(&cover));
+    assert!(!should_refresh_library(&Event::new(EventKind::Any).add_path("music/other.jpg".into())));
     assert!(should_refresh_library(&folder));
     assert!(should_refresh_library(&rename));
   }

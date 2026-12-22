@@ -35,7 +35,7 @@ export type MusicScanWriteResult = {
   tracks: Track[];
   skipped: number;
   libraryRevision: number;
-};
+} | { libraryRevision: number; tracks?: never };
 
 export type LegacyPlayerStateV1 = {
   librarySchemaVersion?: number;
@@ -73,10 +73,13 @@ export async function musicImportLegacyPlayerState(legacy: LegacyPlayerStateV1) 
   return invoke<MusicLibrarySnapshot>("music_import_legacy_player_state", { legacy });
 }
 
-export async function musicScanLibrary(folders: MusicFolder[], onProgress: (count: number) => void = () => {}) {
+export async function musicScanLibrary(
+  folders: MusicFolder[], onProgress: (count: number) => void = () => {},
+  changedPaths?: string[], knownRevision?: number,
+) {
   const progress = new Channel<number>();
   progress.onmessage = onProgress;
-  return invoke<MusicScanWriteResult>("music_scan_library", { folders, progress });
+  return invoke<MusicScanWriteResult>("music_scan_library", { folders, progress, changedPaths, knownRevision });
 }
 
 export async function musicSavePlaylists(playlists: Playlist[], removedIds?: string[]) {
