@@ -88,6 +88,42 @@ fn invalid_files_and_layouts_are_never_silently_downmixed() {
 }
 
 #[test]
+#[ignore = "Requires the high resolution and edited movie fixtures"]
+fn high_resolution_and_edited_movies_preserve_the_presentation() {
+    let dir = PathBuf::from(std::env::var_os("ZONE_AUDIO_FIXTURES").unwrap());
+    for rate in [96000, 192000] {
+        let mut movie = Stream::open(&dir.join(format!("wide-{rate}.m4a"))).unwrap();
+        let mut raw = Stream::open(&dir.join(format!("wide-{rate}.wav"))).unwrap();
+        assert_eq!(movie.rate(), rate);
+        assert_eq!(movie.duration(), Some(2.));
+        assert_eq!(all_samples(&mut movie), all_samples(&mut raw));
+        movie.seek(1.25).unwrap();
+        raw.seek(1.25).unwrap();
+        assert_eq!(all_samples(&mut movie), all_samples(&mut raw));
+    }
+    let mut movie = Stream::open(&dir.join("edit.m4a")).unwrap();
+    assert_eq!(movie.position(), 0);
+    assert_eq!(movie.duration(), Some(4.));
+    assert_eq!(all_samples(&mut movie).len(), 4 * 44100);
+    movie.seek(1.75).unwrap();
+    let mut actual = vec![[0.; 2]; 22050];
+    assert_eq!(movie.read(&mut actual).unwrap(), actual.len());
+    let expected = std::fs::read(dir.join("seek.f32")).unwrap();
+    assert_eq!(expected.len(), actual.len() * 8);
+    let error = expected
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(actual.iter().flatten())
+        .map(|(bytes, sample)| (f32::from_le_bytes(*bytes) - sample).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        error < 0.0001,
+        "edited AAC seek changed the signal: {error}"
+    );
+}
+
+#[test]
 #[ignore = "Requires the seven generated ZONE_AUDIO_FIXTURES files"]
 fn formats_match_pcm_and_seek_to_the_same_signal() {
     let dir = PathBuf::from(std::env::var_os("ZONE_AUDIO_FIXTURES").unwrap());
@@ -115,6 +151,10 @@ fn formats_match_pcm_and_seek_to_the_same_signal() {
             (pcm.len() as f64 / rate as f64 - expected).abs() < 0.1,
             "{name}"
         );
+        if name == "sample.m4a" {
+            assert_eq!(pcm.len(), reference.len(), "AAC priming and padding");
+            assert_eq!(stream.duration(), Some(expected));
+        }
         let lossless = matches!(name, "sample.wav" | "sample.flac" | "alac.m4a");
         if lossless {
             assert_eq!(pcm.len(), reference.len());
@@ -187,9 +227,10 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
         });
         assert_eq!(init.position, 0.);
         assert!(!init.playing);
-        assert!(send(Command::Play).playing);
+        let playing = send(Command::Play);
+        assert!(playing.playing);
         assert!(player.spectrum(name).is_none());
-        send(Command::Analyze(true));
+        assert_eq!(send(Command::Analyze(true)).revision, playing.revision);
         delay(330);
         let signal = player.spectrum(name).unwrap();
         assert!(
@@ -200,13 +241,14 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
         assert!((0.18..0.65).contains(&live.position), "{name} {:?}", live);
         assert!((live.position - signal.position).abs() < 0.12);
         assert_eq!(request("old", Command::Pause).unwrap_err(), Failure::Stale);
-        send(Command::Volume(0.));
+        assert_eq!(send(Command::Volume(0.)).revision, live.revision);
         delay(250);
         assert_eq!(player.spectrum(name).unwrap().rms, [0.; 3], "{name} mute");
         send(Command::Analyze(false));
         assert!(player.spectrum(name).is_none());
         let paused = send(Command::Pause);
         assert!(!paused.playing);
+        assert!(paused.revision > live.revision);
         delay(50);
         assert_eq!(player.snapshot().unwrap().position, paused.position);
         assert_eq!(send(Command::Seek(11.125)).position, 11.125);

@@ -1,0 +1,367 @@
+//! The host authorizes tracks and translates IPC. No paths or raw PCM are sent to the UI.
+use crate::{
+  library::is_supported_audio,
+  music::{open_music_db, MusicState},
+};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use tauri::{
+  ipc::{Channel, Response},
+  State,
+};
+use tokio::sync::{oneshot, watch};
+use zone_playback::{Command, Event, Player, Snapshot, Spectrum, Track};
+
+mod spectrum;
+const FRAME_BYTES: usize = 20 + 4096;
+
+#[derive(Default)]
+pub(crate) struct Host(Mutex<Slot>);
+
+#[derive(Default)]
+struct Slot {
+  generation: u64,
+  engine: Option<Arc<Engine>>,
+  forwarding: Option<tauri::async_runtime::JoinHandle<()>>,
+  display: Option<tauri::async_runtime::JoinHandle<()>>,
+}
+
+struct Engine {
+  player: Player,
+  updates: watch::Receiver<Option<Update>>,
+  samples: watch::Receiver<u64>,
+}
+
+impl Engine {
+  fn new() -> Result<Self, String> {
+    // Keep only the latest pending clock. Slow UI work never runs on the device thread.
+    let (send, updates) = watch::channel(None);
+    let (ready, samples) = watch::channel(0);
+    let player = Player::new(move |event, state| {
+      if event == Event::Samples {
+        ready.send_replace(state.revision);
+      } else {
+        send.send_replace(Some(update(state.clone(), event)));
+      }
+    })
+    .map_err(|_| "原生播放不可用")?;
+    Ok(Self {
+      player,
+      updates,
+      samples,
+    })
+  }
+}
+
+impl Host {
+  pub(crate) fn reset(&self) {
+    if let Ok(mut slot) = self.0.lock() {
+      slot.generation += 1;
+      if let Some(task) = slot.display.take() {
+        task.abort();
+      }
+      if let Some(task) = slot.forwarding.take() {
+        task.abort();
+      }
+      if let Some(engine) = slot.engine.take() {
+        tauri::async_runtime::spawn_blocking(move || drop(engine));
+      }
+    }
+  }
+
+  fn engine(&self) -> Option<Arc<Engine>> {
+    self.0.lock().ok()?.engine.clone()
+  }
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct Update {
+  key: String,
+  id: String,
+  revision: u64,
+  playing: bool,
+  position: f64,
+  duration: f64,
+  volume: f32,
+  rate: u32,
+  underruns: u32,
+  recoveries: u32,
+  event: &'static str,
+}
+
+fn update(state: Snapshot, event: Event) -> Update {
+  let event = match event {
+    Event::Position | Event::Samples => "position",
+    Event::Ended => "ended",
+    Event::DeviceChanged => "device",
+    Event::Error(_) => "error",
+  };
+  let Snapshot {
+    key,
+    id,
+    revision,
+    playing,
+    position,
+    duration,
+    volume,
+    rate,
+    underruns,
+    recoveries,
+  } = state;
+  Update {
+    key,
+    id,
+    revision,
+    playing,
+    position,
+    duration,
+    volume,
+    rate,
+    underruns,
+    recoveries,
+    event,
+  }
+}
+
+fn registered_track(db: &rusqlite::Connection, id: String) -> Result<Track, String> {
+  let path: String = db
+    .query_row(
+      "SELECT path FROM music_tracks WHERE id = ?1 AND missing = 0",
+      [&id],
+      |row| row.get(0),
+    )
+    .map_err(|_| "找不到要播放的音乐")?;
+  let path = std::path::PathBuf::from(path);
+  if !is_supported_audio(&path) || !path.is_absolute() {
+    return Err("不支持的音乐文件".into());
+  }
+  Ok(Track { id, path })
+}
+
+async fn execute(player: &Player, key: String, command: Command) -> Result<Option<Update>, String> {
+  let (send, receive) = oneshot::channel();
+  player
+    .submit(key, command, move |result| {
+      let _ = send.send(result);
+    })
+    .map_err(|_| "播放命令未提交")?;
+  let snapshot = receive
+    .await
+    .map_err(|_| "播放已停止")?
+    .map_err(|_| "无法执行播放命令")?;
+  Ok(snapshot.map(|s| update(s, Event::Position)))
+}
+
+#[tauri::command]
+pub(crate) async fn music_transport_load(
+  music: State<'_, MusicState>,
+  host: State<'_, Host>,
+  key: String,
+  track_id: String,
+  volume: f32,
+  events: Channel<Update>,
+) -> Result<Update, String> {
+  if key.is_empty() || key.len() > 128 || !(0.0..=1.0).contains(&volume) {
+    return Err("无效的播放请求".into());
+  }
+  let generation = {
+    let mut slot = host.0.lock().map_err(|_| "播放器暂不可用")?;
+    if slot.forwarding.is_some() {
+      return Err("请先关闭上个音源".into());
+    }
+    slot.generation += 1;
+    slot.generation
+  };
+  let music = music.inner().clone();
+  let track =
+    tauri::async_runtime::spawn_blocking(move || registered_track(&open_music_db(&music)?, track_id))
+      .await
+      .map_err(|_| "无法读取曲目信息")??;
+  let engine = match host.engine() {
+    Some(engine) => engine,
+    None => Arc::new(Engine::new()?),
+  };
+  let loaded = execute(&engine.player, key, Command::Load { track, volume })
+    .await?
+    .ok_or("音乐加载失败")?;
+  let mut slot = host.0.lock().map_err(|_| "播放器暂不可用")?;
+  if slot.generation != generation {
+    return Err("播放请求已过期".into());
+  }
+  let mut receive = engine.updates.clone();
+  receive.borrow_and_update();
+  slot.engine = Some(engine);
+  slot.forwarding = Some(tauri::async_runtime::spawn(async move {
+    while receive.changed().await.is_ok() {
+      let value = receive.borrow_and_update().clone();
+      if let Some(value) = value {
+        if events.send(value).is_err() {
+          break;
+        }
+      }
+    }
+  }));
+  Ok(loaded)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+pub(crate) enum Action {
+  Play,
+  Pause,
+  Seek(f64),
+  Volume(f32),
+  Analyze(bool),
+  Close,
+}
+
+#[tauri::command]
+pub(crate) async fn music_transport(
+  host: State<'_, Host>,
+  key: String,
+  action: Action,
+  webview: tauri::Webview,
+  display: Option<String>,
+) -> Result<Option<Update>, String> {
+  let Some(engine) = host.engine() else {
+    return if matches!(action, Action::Close) {
+      Ok(None)
+    } else {
+      Err("未加载音乐".into())
+    };
+  };
+  let command = match action {
+    Action::Play => Command::Play,
+    Action::Pause => Command::Pause,
+    Action::Seek(value) => Command::Seek(value),
+    Action::Volume(value) => Command::Volume(value),
+    Action::Analyze(value) => Command::Analyze(value),
+    Action::Close => Command::Close,
+  };
+  let subscribe = matches!(command, Command::Analyze(true));
+  let update_display = matches!(command, Command::Analyze(_) | Command::Close);
+  let result = execute(&engine.player, key.clone(), command).await?;
+  if update_display {
+    let publisher = if subscribe {
+      match display {
+        Some(token) if token.len() <= 64 => display_mapping(webview, token).await,
+        _ => None,
+      }
+    } else {
+      None
+    };
+    let mut slot = host.0.lock().map_err(|_| "播放器暂不可用")?;
+    if slot.engine.as_ref().is_some_and(|p| Arc::ptr_eq(p, &engine)) {
+      if let Some(task) = slot.display.take() {
+        task.abort();
+      }
+      if result.is_none() {
+        if let Some(task) = slot.forwarding.take() {
+          task.abort();
+        }
+      } else if let Some(mut publisher) = publisher {
+        let mut signals = engine.samples.clone();
+        slot.display = Some(tauri::async_runtime::spawn(async move {
+          while signals.changed().await.is_ok() {
+            let revision = *signals.borrow_and_update();
+            if let Some(data) = engine.player.spectrum(&key) {
+              publisher.publish(revision as u32, &encode_spectrum(data));
+            }
+          }
+        }));
+      }
+    }
+  }
+  Ok(result)
+}
+
+#[tauri::command]
+pub(crate) fn music_transport_status(host: State<'_, Host>) -> Option<Update> {
+  host
+    .engine()?
+    .player
+    .snapshot()
+    .map(|s| update(s, Event::Position))
+}
+
+async fn display_mapping(webview: tauri::Webview, token: String) -> Option<spectrum::Publisher> {
+  let (send, receive) = oneshot::channel();
+  webview
+    .with_webview(move |view| {
+      let _ = send.send(spectrum::Publisher::open(view, &token).ok());
+    })
+    .ok()?;
+  receive.await.ok().flatten()
+}
+
+// Five little-endian floats, then the 2048 mono and two 1024 stereo bins.
+fn encode_spectrum(frame: Spectrum) -> Vec<u8> {
+  let mut bytes = Vec::with_capacity(FRAME_BYTES);
+  for value in [frame.rate as f32, frame.position as f32]
+    .into_iter()
+    .chain(frame.rms)
+  {
+    bytes.extend_from_slice(&value.to_le_bytes());
+  }
+  bytes.extend_from_slice(&frame.mono);
+  bytes.extend_from_slice(&frame.left);
+  bytes.extend_from_slice(&frame.right);
+  bytes
+}
+
+#[tauri::command]
+pub(crate) async fn music_transport_spectrum(host: State<'_, Host>, key: String) -> Result<Response, String> {
+  Ok(Response::new(
+    host
+      .engine()
+      .and_then(|engine| engine.player.spectrum(&key))
+      .map(encode_spectrum)
+      .unwrap_or_default(),
+  ))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn loads_only_registered_local_music_by_id() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE music_tracks (id TEXT PRIMARY KEY,path TEXT,missing INTEGER);")
+      .unwrap();
+    let path = std::env::temp_dir().join("music.flac");
+    for (id, file, gone) in [
+      ("ok", path.clone(), 0),
+      ("missing", path.clone(), 1),
+      ("other", path.with_extension("txt"), 0),
+      ("relative", "relative.wav".into(), 0),
+    ] {
+      db.execute(
+        "INSERT INTO music_tracks VALUES (?1,?2,?3)",
+        rusqlite::params![id, file.to_string_lossy(), gone],
+      )
+      .unwrap();
+    }
+    assert_eq!(registered_track(&db, "ok".into()).unwrap().path, path);
+    for id in ["missing", "other", "relative", "unknown", path.to_str().unwrap()] {
+      assert!(registered_track(&db, id.into()).is_err());
+    }
+  }
+
+  #[test]
+  fn spectrum_is_fixed_size_and_preserves_channel_order() {
+    let bytes = encode_spectrum(Spectrum {
+      rate: 48000,
+      position: 0.5,
+      rms: [0., 1., 0.5],
+      mono: vec![7; 2048],
+      left: vec![8; 1024],
+      right: vec![9; 1024],
+    });
+    assert_eq!(bytes.len(), 4116);
+    assert_eq!(&bytes[..4], &48000f32.to_le_bytes());
+    assert_eq!(bytes[20], 7);
+    assert_eq!(bytes[2068], 8);
+    assert_eq!(bytes[3092], 9);
+  }
+}

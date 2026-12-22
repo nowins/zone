@@ -6143,6 +6143,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tokio",
  "walkdir",
+ "webview2-com",
  "windows",
  "zone-playback",
 ]

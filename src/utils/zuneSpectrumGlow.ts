@@ -17,8 +17,8 @@ export type GlowSprite = { x: number; width: number; height: number; alpha: numb
 export function createZuneGlowBands(
   leftFrequency: Uint8Array,
   rightFrequency: Uint8Array,
-  leftPcm: Uint8Array,
-  rightPcm: Uint8Array,
+  leftPcm: Uint8Array | number,
+  rightPcm: Uint8Array | number,
 ): number[] {
   const leftGate = pcmSignal(leftPcm), rightGate = pcmSignal(rightPcm);
   return [
@@ -36,7 +36,8 @@ function groupedMagnitude(data: Uint8Array, band: number): number {
   return total / (end - first) / 255;
 }
 
-function pcmSignal(data: Uint8Array): number {
+function pcmSignal(data: Uint8Array | number): number {
+  if (typeof data === "number") return clamp((data - 0.004) / 0.026, 0, 1);
   if (!data.length) return 0;
   let total = 0;
   for (const value of data) total += ((value - 128) / 128) ** 2;

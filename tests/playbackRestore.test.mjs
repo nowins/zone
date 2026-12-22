@@ -94,3 +94,106 @@ test("restored music stays paused, restores position and explicit actions still 
     for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
   }
 });
+
+test("native clock, sessions and exclusive handoff survive slow replies, a podcast and a failed device", async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: "https://zone.test" });
+  Object.defineProperty(dom.window.navigator, "platform", { value: "Win32" });
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT: true });
+  const noop = () => {};
+  let controls, selectEpisode, hydrate, live, events, releaseClose, rejectPlay = false;
+  const played = [], starts = [], analyses = [], overlap = [];
+  const audio = { currentTime: 0, duration: 120, paused: true, src: "", load: noop, addEventListener: noop, removeEventListener: noop, hasAttribute() { return !!this.src; },
+    removeAttribute() { this.src = ""; }, pause() { this.paused = true; },
+    async play() { if (live) overlap.push("element"); this.paused = false; played.push(this.src); } };
+  const audioRef = { current: audio }, session = { current: null };
+  const engine = { cancelBeatAnalysis: noop, resumeAudioGraph: noop, preAnalyzeBeatGrid: async t => { analyses.push(t.id); },
+    publishIdleBeatFrame: noop, publishPodcastVisualizerReset: noop, visualizerUnavailableRef: {}, realtimeBeatRef: {}, offlineBeatGridRef: {}, beatFrameRef: {} };
+  const finish = async () => act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+  window.__TAURI_INTERNALS__ = { invoke: async (name, args = {}) => {
+    if (name === "music_session_start") starts.push(args.session.trackId);
+    if (name === "music_session_end") return { trackId: args.session.trackId, activity: {} };
+    if (name === "music_transport_load") {
+      if (live || !audio.paused) overlap.push("native");
+      events = args.events;
+      live = { key: args.key, id: args.trackId, position: 0, duration: 120, revision: 0, playing: false, volume: args.volume };
+      return { ...live };
+    }
+    if (name !== "music_transport") return;
+    if (!live || args.key !== live.key) throw Error("retired source");
+    const { kind, value } = args.action;
+    if (kind === "close") {
+      if (live.id === "one") await new Promise(resolve => { releaseClose = resolve; });
+      live = null;
+      return null;
+    }
+    if (kind === "play" && rejectPlay) throw Error("device not available");
+    if (kind === "play" || kind === "pause") live.playing = kind === "play";
+    if (kind === "seek") live.position = value;
+    live.revision++;
+    return { ...live };
+  } };
+  function Fixture() {
+    const [activeTrackId, setActiveTrackId] = useState(null), [queue, setQueue] = useState([]);
+    const [library, setLibrary] = useState([]);
+    const [playHistory, setPlayHistory] = useState([]), [activePodcastEpisode, setEpisode] = useState(null);
+    selectEpisode = setEpisode;
+    controls = usePlaybackControls({ audioRef, playbackSessionRef: session, audioEngineRef: { current: engine }, showActionNotice: noop,
+      tracks: library, restored: true, setTrackActivity: noop, activeTrackId, setActiveTrackId, queue, setQueue, playHistory, setPlayHistory,
+      podcast: { activePodcastEpisode, podcastPlaybackRate: 1.5, podcastSessionHydrated: true, setPodcastPlaybackStatus: noop,
+        cancelPendingQueueConsume: noop, cancelPendingPodcastAutofill: noop, cancelPodcastSessionRestore: noop, clearActivePodcast: () => setEpisode(null), flushPodcastProgress: noop,
+        persistPodcastProgress: noop, resumePodcastProgressWrites: noop, consumePendingPodcastQueueEpisode: noop, handleEpisodeEnded: noop } });
+    hydrate = () => { controls.restoreMusicPosition("one", 42); setLibrary(tracks); setQueue(["one", "two"]); setActiveTrackId("one"); };
+    return null;
+  }
+  const root = createRoot(document.getElementById("root"));
+  try {
+    await act(async () => root.render(React.createElement(React.StrictMode, null, React.createElement(Fixture))));
+    await act(async () => hydrate());
+    assert.equal(live.position, 42);
+    assert.equal(controls.isPlaying, false);
+    assert.deepEqual(starts, []);
+    await act(async () => controls.togglePlay());
+    assert.ok(controls.isPlaying && live.playing);
+    await act(async () => { controls.handleAudioPause(); controls.handleAudioError(); });
+    assert.ok(controls.isPlaying && live.playing, "late events from the old element do not close the new output");
+    const old = events, beforeSeek = { ...live };
+    await act(async () => { controls.seek(12); controls.seek(17); });
+    assert.equal(live.position, 17);
+    await act(async () => events.onmessage({ ...beforeSeek, position: 43, event: "position" }));
+    assert.equal(controls.progress, 17);
+    await act(async () => events.onmessage({ ...beforeSeek, playing: false, event: "error" }));
+    assert.ok(controls.isPlaying && live.playing && !audio.src, "an old failure cannot take over a newer timeline");
+    await act(async () => events.onmessage({ ...live, position: 18, event: "position" }));
+    assert.equal(controls.progress, 18);
+    await act(async () => controls.pausePlayback());
+    await act(async () => controls.togglePlay());
+    assert.deepEqual(starts, ["one"]);
+    await act(async () => {
+      controls.armPodcastPlay({ episodeId: "p" });
+      selectEpisode({ episodeId: "p", playbackLocalPath: "podcast.mp3", durationSeconds: 200 });
+    });
+    assert.deepEqual(played, [], "wait for native close before HTML play");
+    await act(async () => releaseClose());
+    assert.deepEqual(played, ["podcast.mp3"]);
+    assert.equal(audio.playbackRate, 1.5);
+    assert.deepEqual(analyses, ["one"]);
+    await act(async () => old.onmessage({ ...beforeSeek, position: 120, event: "ended" }));
+    assert.equal(controls.activePlayback.kind, "podcast");
+    await act(async () => controls.playTrack(tracks[1]));
+    await finish();
+    assert.equal(live.id, "two");
+    assert.ok(audio.paused && !audio.src && live.playing);
+    await act(async () => controls.pausePlayback());
+    rejectPlay = true;
+    await act(async () => controls.togglePlay());
+    await finish();
+    assert.equal(live, null);
+    assert.deepEqual(played, ["podcast.mp3", "two.mp3"]);
+    assert.deepEqual(starts, ["one", "two"], "compatibility resume keeps one listening session");
+    assert.deepEqual(analyses, ["one", "two"]);
+    assert.deepEqual(overlap, []);
+  } finally {
+    await act(async () => root.unmount()); dom.window.close();
+    for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+  }
+});

@@ -54,6 +54,7 @@ impl Player {
                     shared: state,
                     notify: Box::new(notify),
                     session: None,
+                    standby: None,
                 }
                 .run(receiver, apartment);
             })
@@ -109,6 +110,8 @@ struct Engine {
     shared: Arc<Shared>,
     notify: Notify,
     session: Option<Session>,
+    // Reuse a stopped, reset endpoint only during a same-rate handoff.
+    standby: Option<(Instant, u32, Output)>,
 }
 
 struct Session {
@@ -135,13 +138,26 @@ impl Engine {
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => break,
                 }
+            } else if let Some((until, _, _)) = self.standby.as_ref() {
+                match receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(value) => Some(value),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        self.standby = None;
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             } else {
                 match receiver.recv() {
                     Ok(value) => Some(value),
                     Err(_) => break,
                 }
             };
-            let changed = apartment.device_changed() && playing;
+            let changed = apartment.device_changed();
+            if changed {
+                self.standby = None;
+            }
+            let changed = changed && playing;
             let had_request = request.is_some();
             if let Some(req) = request {
                 let result = self.execute(req.key, req.command);
@@ -158,6 +174,7 @@ impl Engine {
             let needs_reopen = changed
                 && s.last_recovery
                     .is_none_or(|at| at.elapsed() > Duration::from_millis(200));
+            let position = s.state.position;
             let tick = if needs_reopen || device_failed {
                 Err(Failure::Device)
             } else {
@@ -167,6 +184,7 @@ impl Engine {
             let event = match tick {
                 Ok(false) => {
                     s.state.duration = s.state.position;
+                    self.standby = s.standby();
                     s.stop(monitor);
                     Some(Event::Ended)
                 }
@@ -196,6 +214,9 @@ impl Engine {
                     state.recoveries = s.state.recoveries;
                 }
             }
+            if s.analyze && s.state.playing && s.state.position > position {
+                (self.notify)(Event::Samples, &s.state);
+            }
             if let Some(event) = event {
                 (self.notify)(event, &s.state);
             }
@@ -207,6 +228,7 @@ impl Engine {
             }
         }
         self.session = None;
+        self.standby = None;
     }
 
     fn publish(&self) {
@@ -220,6 +242,11 @@ impl Engine {
         if let Command::Load { track, volume } = command {
             if key.is_empty() || !(0.0..=1.0).contains(&volume) {
                 return Err(Failure::Invalid);
+            }
+            if let Some(session) = &mut self.session {
+                if session.output.is_some() {
+                    self.standby = session.standby();
+                }
             }
             self.session = None;
             monitor.clear();
@@ -266,7 +293,10 @@ impl Engine {
                 if s.state.position >= s.state.duration {
                     s.state.position = 0.0;
                 }
-                s.start(monitor)?;
+                let standby = self.standby.take().and_then(|(until, rate, output)| {
+                    (Instant::now() < until && rate == s.state.rate).then_some(output)
+                });
+                s.start(monitor, standby)?;
             }
             Command::Play => {}
             Command::Pause => s.stop(monitor),
@@ -275,6 +305,7 @@ impl Engine {
                     return Err(Failure::Invalid);
                 }
                 let resume = s.state.playing;
+                let output = s.reset_output();
                 s.stop(monitor);
                 s.state.position = value.clamp(0., s.state.duration);
                 if resume && s.state.position >= s.state.duration {
@@ -283,7 +314,7 @@ impl Engine {
                     return Ok(());
                 }
                 if resume {
-                    s.start(monitor)?;
+                    s.start(monitor, output)?;
                 }
             }
             Command::Volume(value) => {
@@ -291,16 +322,21 @@ impl Engine {
                     return Err(Failure::Invalid);
                 }
                 s.state.volume = value;
+                return Ok(());
             }
             Command::Analyze(enabled) => {
                 if s.analyze != enabled {
                     s.analyze = enabled;
                     s.sync_monitor(monitor);
                 }
+                return Ok(());
             }
             #[cfg(test)]
             Command::ResetDevice => s.reset_device = true,
             Command::Close => {
+                if s.output.is_some() {
+                    self.standby = s.standby();
+                }
                 self.session = None;
                 monitor.clear();
                 return Ok(());
@@ -331,10 +367,34 @@ impl Session {
         monitor.clear();
     }
 
-    fn start(&mut self, monitor: &Monitor) -> Result<()> {
+    fn reset_output(&mut self) -> Option<Output> {
+        self.output.take().filter(|o| o.reset().is_ok())
+    }
+
+    fn standby(&mut self) -> Option<(Instant, u32, Output)> {
+        self.reset_output().map(|o| {
+            (
+                Instant::now() + Duration::from_millis(250),
+                self.state.rate,
+                o,
+            )
+        })
+    }
+
+    fn start(&mut self, monitor: &Monitor, reuse: Option<Output>) -> Result<()> {
+        let position = self.state.position;
+        if let Some(output) = reuse {
+            match self.prime(monitor, output) {
+                Err(Failure::Device) => self.state.position = position,
+                other => return other,
+            }
+        }
+        self.prime(monitor, Output::new(self.state.rate)?)
+    }
+
+    fn prime(&mut self, monitor: &Monitor, output: Output) -> Result<()> {
         self.stream.seek(self.state.position)?;
         self.eof = false;
-        let output = Output::new(self.state.rate)?;
         self.buffer.resize(output.capacity(), [0.; 2]);
         self.output = Some(output);
         self.sync_monitor(monitor);
@@ -362,7 +422,7 @@ impl Session {
         }
         self.last_recovery = Some(Instant::now());
         self.stop(monitor);
-        self.start(monitor)?;
+        self.start(monitor, None)?;
         self.state.recoveries += 1;
         Ok(())
     }
@@ -382,6 +442,9 @@ impl Session {
             .checked_sub(pending)
             .ok_or(Failure::Device)?;
         if self.eof {
+            if self.analyze {
+                monitor.push(&[], pending, self.state.position);
+            }
             return Ok(pending > 0);
         }
         if need == 0 {

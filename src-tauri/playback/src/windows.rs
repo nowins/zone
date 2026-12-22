@@ -167,6 +167,15 @@ impl Output {
         Ok(())
     }
 
+    pub fn reset(&self) -> Result<()> {
+        // SAFETY: only the engine thread calls this, with no outstanding render buffers.
+        unsafe {
+            self.client.Stop()?;
+            self.client.Reset()?;
+        }
+        Ok(())
+    }
+
     pub fn start(&self) -> Result<()> {
         // SAFETY: the client is initialized and primed on this thread.
         unsafe { self.client.Start() }?;

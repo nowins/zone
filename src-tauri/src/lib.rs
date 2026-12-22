@@ -9,6 +9,8 @@ mod lyrics;
 mod lyrics_provider;
 mod metadata;
 mod music;
+#[cfg(windows)]
+mod playback;
 mod podcast;
 mod provider_health;
 mod qrc;
@@ -147,6 +149,10 @@ pub fn run() {
   let initial_window_fitted = std::sync::atomic::AtomicBool::new(false);
   tauri::Builder::default()
     .on_page_load(move |webview, payload| {
+      #[cfg(windows)]
+      if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
+        if let Some(host) = webview.try_state::<playback::Host>() { host.reset(); }
+      }
       if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Finished
         && payload.url().scheme() != "about"
         && !initial_window_fitted.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -225,6 +231,8 @@ pub fn run() {
         }
       };
       app.manage(music_state);
+      #[cfg(windows)]
+      app.manage(playback::Host::default());
       music::start_feature_worker(app.handle().clone(), app.state::<music::MusicState>().inner().clone());
       setup_system_tray(app);
 
@@ -258,6 +266,14 @@ pub fn run() {
       music::music_import_legacy_player_state,
       music::music_scan_library,
       music::music_cancel_scan,
+      #[cfg(windows)]
+      playback::music_transport_load,
+      #[cfg(windows)]
+      playback::music_transport,
+      #[cfg(windows)]
+      playback::music_transport_status,
+      #[cfg(windows)]
+      playback::music_transport_spectrum,
       music::music_decode_beat_window,
       music::music_cancel_beat_window,
       music::music_save_playlists,

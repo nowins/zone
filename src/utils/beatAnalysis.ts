@@ -55,14 +55,14 @@ export class RealtimeBeatAnalyzer {
 
   update(
     frequencyData: Uint8Array,
-    timeData: Uint8Array,
+    timeData: Uint8Array | number,
     currentTime: number,
     sampleRate = DEFAULT_SAMPLE_RATE,
-    fftSize = Math.max(timeData.length, frequencyData.length * 2),
+    fftSize = Math.max(typeof timeData === "number" ? 0 : timeData.length, frequencyData.length * 2),
     offlineGrid: BeatGrid | null = null,
   ): BeatFrame {
     const bands = createLogBands(frequencyData, sampleRate, fftSize, REALTIME_BAND_COUNT);
-    const rms = calculateRms(timeData);
+    const rms = typeof timeData === "number" ? timeData : calculateRms(timeData);
     const flux = this.previousBands
       ? bands.reduce((total, value, index) => total + Math.max(0, value - (this.previousBands?.[index] ?? 0)), 0) / bands.length
       : 0;

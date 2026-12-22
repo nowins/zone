@@ -1,5 +1,6 @@
 import { cancelPodcastNetworkRequest, newPodcastNetworkRequestId, podcastProtocolRequestUrl } from "../utils/podcastNetwork.js";
 import { recordDiagnostic } from "../utils/diagnostics";
+import { NativePlayback, nativeMusicAvailable } from "./nativePlayback";
 import { usePodcastRecovery } from "./usePodcastRecovery";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -206,6 +207,25 @@ export function usePlaybackControls({
   const trackActivityRef = useRef<TrackActivityMap>({});
 
   const analysisSourceRef = useRef<string | null>(null);
+  const nativeRef = useRef<NativePlayback | null>(null);
+  const releaseRef = useRef<Promise<void> | null>(null);
+  const live = useRef({ handleTimeUpdate, onEnded });
+  live.current = { handleTimeUpdate, onEnded };
+
+  function currentMedia() { return nativeRef.current ?? audioRef.current; }
+
+  function retireNative() {
+    const source = nativeRef.current;
+    if (!source) return;
+    nativeRef.current = null;
+    const release = source.close();
+    releaseRef.current = release;
+    void release.then(() => {
+      if (releaseRef.current === release) releaseRef.current = null;
+    }, () => {
+      recordDiagnostic({ domain: "music", event: "native_release", outcome: "error" });
+    });
+  }
 
   useEffect(() => {
     const previous = playbackSessionRef.current;
@@ -221,7 +241,7 @@ export function usePlaybackControls({
       return;
     }
     const sessionId = `music-${trackId}-${now}-${Math.random().toString(36).slice(2, 8)}`;
-    const duration = audioRef.current?.duration;
+    const duration = currentMedia()?.duration;
     const durationHint = duration && Number.isFinite(duration) && duration > 0 ? duration : null;
     playbackSessionRef.current = {
       sessionId, trackId, startedAt: now, startPosition: position, maxProgress: position,
@@ -333,7 +353,7 @@ export function usePlaybackControls({
         : { episodeId: options.episodeId, position: Math.max(0, requested) };
     podcastPlaybackIntentRef.current = true;
     beginPlayAttempt();
-    audioRef.current?.pause();
+    currentMedia()?.pause();
   }
 
   function peekPendingResumePosition(episodeId: string | null) {
@@ -360,7 +380,7 @@ export function usePlaybackControls({
     resumeGraph?: () => void | Promise<void>;
     restart?: boolean;
   }) {
-    const audio = audioRef.current;
+    const audio = currentMedia();
     if (!audio) return;
     const playAttempt = options.playAttempt ?? beginPlayAttempt();
     const { sourceKey, podcastEpisodeId } = options;
@@ -377,8 +397,12 @@ export function usePlaybackControls({
 
     const started = performance.now();
     recordDiagnostic({ domain: podcastEpisodeId ? "podcast" : "music", event: "play_attempt", attempt: playAttempt });
-    void audio
-      .play()
+    const release = audio === audioRef.current && releaseRef.current;
+    const startedPlayback = release ? release.then(() => {
+      if (!isCurrentPlayAttempt({ sourceKey, attempt: playAttempt }, audioPlayAttemptRef.current, activeAudioSourceKeyRef.current)) return;
+      return audio.play();
+    }) : audio.play();
+    void startedPlayback
       .then(() => {
         if (
           !isCurrentPlayAttempt(
@@ -397,7 +421,7 @@ export function usePlaybackControls({
             options.restart ? 0 : getMusicPosition());
         }
         recordDiagnostic({ domain: podcastEpisodeId ? "podcast" : "music", event: "play_result", outcome: "ok", attempt: playAttempt, elapsedMs: performance.now() - started });
-        void resumeGraph();
+        if (audio === audioRef.current) void resumeGraph();
       })
       .catch(() => {
         if (
@@ -432,8 +456,7 @@ export function usePlaybackControls({
     cancelBeatAnalysis();
     analysisSourceRef.current = null;
     const sourceKey = activePlaybackSourceKey;
-    const playAttempt = audioPlayAttemptRef.current + 1;
-    audioPlayAttemptRef.current = playAttempt;
+    const playAttempt = beginPlayAttempt();
     activeAudioSourceKeyRef.current = sourceKey;
     if (!activePlayback) {
       if(activePodcastEpisodeRef.current && podcast.podcastPreferencesReady===false) {
@@ -514,16 +537,50 @@ export function usePlaybackControls({
         ? Math.max(0, activePlayback.episode.durationSeconds ?? 0)
         : 0,
     );
-    audio.crossOrigin = "anonymous";
-    audio.src = sourceUrl;
-    audio.load();
-    audio.playbackRate = activePlayback.kind === "podcast" ? podcastPlaybackRate : 1;
+    const bindElement = () => {
+      audio.crossOrigin = "anonymous";
+      audio.src = sourceUrl;
+      audio.load();
+      audio.playbackRate = activePlayback.kind === "podcast" ? podcastPlaybackRate : 1;
+    };
+    if (activePlayback.kind === "music" && nativeMusicAvailable()) {
+      const source = new NativePlayback(activePlayback.track.id, volume, releaseRef.current, {
+        loaded: nextDuration => {
+          setDuration(nextDuration);
+          return restorePosition(nextDuration) ?? 0;
+        },
+        time: (position, length) => live.current.handleTimeUpdate(position, length),
+        ended: () => live.current.onEnded(),
+        failed: () => {
+          if (source !== nativeRef.current) return;
+          const position = getMusicPosition();
+          const retry = beginPlayAttempt();
+          retireNative();
+          setIsPlaying(false);
+          recordDiagnostic({ domain: "music", event: "native_fallback", outcome: "error" });
+          pendingMusicResumeRef.current = { trackId: activePlayback.track.id, position };
+          bindElement();
+          if (musicPlaybackIntentRef.current) {
+            runPlayAttempt({ sourceKey, podcastEpisodeId: null, playAttempt: retry });
+          }
+        },
+      });
+      nativeRef.current = source;
+      audio.pause();
+      if (audio.hasAttribute("src")) {
+        audio.removeAttribute("src");
+        audio.load();
+      }
+    } else {
+      bindElement();
+    }
+    const releaseSource = () => { retireNative(); cancelSourceRequest(); };
 
     const shouldAutoplay = activePlayback.kind === "music" ? musicPlaybackIntentRef.current : podcastPlaybackIntentRef.current;
     if (!shouldAutoplay) {
       setIsPlaying(false);
       if (activePlayback.kind === "podcast") setPodcastPlaybackStatus("paused");
-      return cancelSourceRequest;
+      return releaseSource;
     }
 
     runPlayAttempt({
@@ -532,7 +589,7 @@ export function usePlaybackControls({
       playAttempt,
       resumeGraph: resumeAudioGraph,
     });
-    return cancelSourceRequest;
+    return releaseSource;
   }, [activePlaybackSourceKey]);
 
   function stopPodcastForMusic() {
@@ -881,7 +938,7 @@ export function usePlaybackControls({
       finalizeSession(session, "replaced");
       return;
     }
-    const trackDuration = audioRef.current?.duration || duration;
+    const trackDuration = currentMedia()?.duration || duration;
     if (trackDuration > 0 && session.maxProgress / trackDuration >= 0.5) {
       finalizeSession(session, "replaced");
       return;
@@ -928,7 +985,7 @@ export function usePlaybackControls({
     if (baseQueueIds.length === 0) return { kind: "empty" };
     if (delta === 1 && reason === "user") recordSkipIfEligible();
     if (delta === -1 && reason === "user") {
-      const currentTime = audioRef.current?.currentTime ?? positionSource.read();
+      const currentTime = currentMedia()?.currentTime ?? positionSource.read();
       if (resolvePreviousAction(currentTime, adaptivePrevious) === "restart" && activeTrackId) {
         restartCurrentPlayback();
         return { kind: "restart", trackId: activeTrackId };
@@ -971,7 +1028,7 @@ export function usePlaybackControls({
       return;
     }
     markCompletedPlayback();
-    if (repeat === "one" && audioRef.current) {
+    if (repeat === "one" && currentMedia()) {
       restartCurrentPlayback();
       return;
     }
@@ -984,8 +1041,9 @@ export function usePlaybackControls({
   }
 
   function seek(value: number) {
-    if (!audioRef.current || !Number.isFinite(value)) return;
-    value = Math.max(0, Number.isFinite(audioRef.current.duration) && audioRef.current.duration > 0 ? Math.min(audioRef.current.duration, value) : value);
+    const media = currentMedia();
+    if (!media || !Number.isFinite(value)) return;
+    value = Math.max(0, Number.isFinite(media.duration) && media.duration > 0 ? Math.min(media.duration, value) : value);
     podcast.cancelPendingPodcastAutofill();
     const podcastEpisode = activePodcastEpisodeRef.current;
     if (!podcastEpisode && activeTrackId) {
@@ -996,11 +1054,21 @@ export function usePlaybackControls({
     if (pendingPodcastResumeRef.current?.episodeId === podcastEpisode?.episodeId) {
       pendingPodcastResumeRef.current = null;
     }
-    audioRef.current.currentTime = value;
+    media.currentTime = value;
     setProgress(value);
     if (activePodcastEpisodeRef.current) {
-      persistPodcastProgress(value, audioRef.current.duration, true);
+      persistPodcastProgress(value, media.duration, true);
     }
+  }
+
+  function restorePosition(nextDuration: number) {
+    if (pendingMusicResumeRef.current?.trackId !== activeTrackId) return null;
+    const resume = pendingMusicResumeRef.current;
+    pendingMusicResumeRef.current = null;
+    const position = nextDuration > 0 && resume.position < nextDuration - 1 ? Math.max(0, resume.position) : 0;
+    if (activeTrackId) musicPositionRef.current = { trackId: activeTrackId, position };
+    setProgress(position);
+    return position;
   }
 
   function handleLoadedMetadata(audio: HTMLAudioElement) {
@@ -1010,13 +1078,9 @@ export function usePlaybackControls({
     audio.playbackRate=activePodcastEpisodeRef.current?podcastPlaybackRate:1;
     const pending = pendingPodcastResumeRef.current;
     const episode = activePodcastEpisodeRef.current;
-    if (!episode && pendingMusicResumeRef.current?.trackId === activeTrackId) {
-      const resume = pendingMusicResumeRef.current;
-      pendingMusicResumeRef.current = null;
-      const position = nextDuration > 0 && resume.position < nextDuration - 1 ? Math.max(0, resume.position) : 0;
-      audio.currentTime = position;
-      if (activeTrackId) musicPositionRef.current = { trackId: activeTrackId, position };
-      setProgress(position);
+    if (!episode) {
+      const position = restorePosition(nextDuration);
+      if (position !== null) audio.currentTime = position;
       return;
     }
     if (!pending || !episode || pending.episodeId !== episode.episodeId) return;
@@ -1028,6 +1092,7 @@ export function usePlaybackControls({
   }
 
   function handleAudioPause() {
+    if (nativeRef.current) return;
     setIsPlaying(false);
     if (activePodcastEpisodeRef.current) {
       setPodcastPlaybackStatus(
@@ -1037,6 +1102,7 @@ export function usePlaybackControls({
   }
 
   function handleAudioError() {
+    if (nativeRef.current) return;
     musicPlaybackIntentRef.current = false;
     recordDiagnostic({ domain: activePodcastEpisodeRef.current ? "podcast" : "music", event: "media_error", outcome: "error", code: audioRef.current?.error?.code });
     if (!activePodcastEpisodeRef.current) showActionNotice("音乐播放失败，请检查文件是否可用后重试");
@@ -1071,7 +1137,7 @@ export function usePlaybackControls({
 
   function togglePlay() {
     podcast.cancelPendingPodcastAutofill();
-    const audio = audioRef.current;
+    const audio = currentMedia();
     if(audio && activePodcastEpisodeRef.current && podcast.podcastPreferencesReady===false) {
       podcastPlaybackIntentRef.current=!podcastPlaybackIntentRef.current;
       beginPlayAttempt();audio.pause();setIsPlaying(false);
@@ -1104,7 +1170,7 @@ export function usePlaybackControls({
     if (musicSession && !musicSession.finalized && musicSession.lastTickAt != null) {
       musicSession.listenedMs += Math.max(0, Date.now() - musicSession.lastTickAt); musicSession.lastTickAt = null;
     }
-    beginPlayAttempt(); audioRef.current?.pause(); setIsPlaying(false);
+    beginPlayAttempt(); currentMedia()?.pause(); setIsPlaying(false);
     if (activePodcastEpisodeRef.current) setPodcastPlaybackStatus("paused");
   }
 
@@ -1148,7 +1214,7 @@ export function usePlaybackControls({
   });
 
   function restartCurrentPlayback() {
-    const audio = audioRef.current;
+    const audio = currentMedia();
     if (!audio || activePodcastEpisode || !activeTrack) return;
     musicPlaybackIntentRef.current = true;
     pendingMusicResumeRef.current = null;
@@ -1171,6 +1237,8 @@ export function usePlaybackControls({
   }
 
   return {
+    nativeRef,
+    currentMedia,
     isPlaying,
     setIsPlaying,
     progress,

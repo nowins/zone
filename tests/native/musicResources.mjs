@@ -19,7 +19,9 @@ export async function checkMusicResources({
   await copyFile(join(root, "app-icon.png"), cover);
   const digest = await writeWave(song, { seconds: 90 });
   await copyFile(song, next);
-  for (let i = 0; i < 427; i++) {
+  const surround = join(folder, "surround.wav");
+  const surroundHash = await writeWave(surround, { seconds: 12, channels: 4 });
+  for (let i = 0; i < 426; i++) {
     await writeWave(join(folder, `track-${i}.wav`), { seconds: 0.25 });
   }
   const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -71,7 +73,9 @@ export async function checkMusicResources({
   const grants = await invoke("music_allow_covers", { trackIds: [first.id, second.id] });
   assert.deepEqual(grants.map(([path]) => path), [cover]);
   assert.ok(await readable(), "the registered cover loads from the real asset protocol");
-  const queue = [first.id, second.id, ...result.tracks.map(t => t.id).filter(id => id !== first.id && id !== second.id)];
+  const fallback = result.tracks.find(track => track.path === surround);
+  const lead = [first.id, second.id, fallback.id];
+  const queue = [...lead, ...result.tracks.map(t => t.id).filter(id => !lead.includes(id))];
   await invoke("music_save_playback_state", { playback: {
     activeTrackId: first.id, positionSeconds: 5, queue, playHistory: [first.id],
     volume: 0.04, shuffle: false, repeat: "off", selectedPlaylistId: "favorites",
@@ -93,55 +97,76 @@ export async function checkMusicResources({
   const metrics = { scans: { full: result.parsed, unchanged: unchanged.parsed, single: changed.parsed } };
   const save = () => writeFile(join(report, "music-resources.json"), JSON.stringify(metrics, null, 2));
   await launch();
-  await until(() => script(() => {
+  const status = () => invoke("music_transport_status");
+  const elementState = () => script(() => {
     const audio = document.querySelector("audio");
-    return audio?.paused && Math.abs(audio.currentTime - 5) < 0.1 && audio.duration > 80;
-  }), "Paused restoration");
+    return {
+      elements: document.querySelectorAll("audio").length, paused: audio.paused, assigned: audio.hasAttribute("src"),
+      lastSource: audio.currentSrc.split("/").at(-1).split("%5C").at(-1),
+      sourceObject: Boolean(audio.srcObject), networkEmpty: audio.networkState === audio.NETWORK_EMPTY,
+      noData: audio.readyState === audio.HAVE_NOTHING, buffered: audio.buffered.length,
+      currentTime: audio.currentTime, hasDuration: Number.isFinite(audio.duration), error: audio.error?.code ?? 0,
+    };
+  });
+  const assertExclusive = async () => {
+    // currentSrc can retain the last selected URL. Verify actual network, decoder,
+    // clock, buffer and source state instead of relying on that string alone.
+    const { lastSource, ...state } = await elementState();
+    assert.deepEqual(state, {
+      elements: 1, paused: true, assigned: false, sourceObject: false, networkEmpty: true,
+      noData: true, buffered: 0, currentTime: 0, hasDuration: false, error: 0,
+    }, "music uses only the native output");
+    if (!metrics.compatibility) assert.equal(lastSource, "");
+  };
+  await until(async () => {
+    const s = await status();
+    return s?.id === first.id && !s.playing && Math.abs(s.position - 5) < 0.1 && s.duration > 80;
+  }, "Paused native restoration");
+  await assertExclusive();
   await delay(900);
   metrics.restore = writes();
   await save();
   assert.deepEqual(metrics.restore, {});
-  // Observe Zone's own analyser without connecting another source or reading
-  // the device output. The generated WAVs contain a continuous 440 Hz tone.
-  await script(() => {
-    const create = BaseAudioContext.prototype.createAnalyser;
-    BaseAudioContext.prototype.createAnalyser = function (...args) {
-      const node = create.apply(this, args);
-      BaseAudioContext.prototype.createAnalyser = create;
-      window.zoneTestAnalyser = node;
-      return node;
-    };
-  });
-  const measureTone = () => script(() => {
-    const analyser = window.zoneTestAnalyser;
-    if (!analyser) return null;
-    const pcm = new Float32Array(analyser.fftSize);
-    analyser.getFloatTimeDomainData(pcm);
-    let peak = 0, rises = 0;
-    for (let i = 1; i < pcm.length; i++) {
-      peak = Math.max(peak, Math.abs(pcm[i]));
-      if (pcm[i - 1] <= 0 && pcm[i] > 0) rises++;
-    }
-    const resolution = analyser.context.sampleRate / pcm.length;
-    return { peak, hz: rises * resolution, resolution };
-  });
+  // Sample the real submitted music signal. For a hidden/reduced-motion probe
+  // subscribe only inside this measurement, after checking normal capture is off.
+  const measureTone = async (hidden = false) => {
+    const { key } = await status();
+    const read = () => asynchronous(async key => {
+      const data = await window.__TAURI_INTERNALS__.invoke("music_transport_spectrum", { key });
+      if (!data.byteLength) return null;
+      const [rate, position, rms] = new Float32Array(data, 0, 5);
+      const bins = new Uint8Array(data, 20, 2048);
+      const peak = Math.max(...bins);
+      return { peak, hz: bins.indexOf(peak) * rate / 4096, resolution: rate / 4096, rms, position };
+    }, key);
+    const initial = await read();
+    if (hidden) assert.equal(initial, null, "hidden playback releases the analyser");
+    if (initial) return initial;
+    const capture = value => invoke("music_transport", { key, action: { kind: "analyze", value } });
+    await capture(true);
+    try { await delay(350); return await read(); }
+    finally { await capture(false); }
+  };
   const assertTone = tone => {
     assert.ok(tone?.peak > 0, "the actual playback graph must receive non-silent samples");
     assert.ok(Math.abs(tone.hz - 440) <= 1.5 * tone.resolution, "the analyser must receive the generated tone");
   };
   const toggle = async playing => {
     await css(".zune-play");
-    await until(() => script(state => !document.querySelector("audio").paused === state, playing), "Transport changed");
+    await until(async () => (await status())?.playing === playing, "Transport changed");
+    await assertExclusive();
   };
   await toggle(true);
-  await until(() => script(() => document.querySelector("audio").currentTime >= 65), "One minute of playback", 80000);
+  await until(async () => (await status())?.position >= 65, "One minute of playback", 80000);
+  metrics.output = await status();
+  assert.equal(metrics.output.underruns, 0);
+  assert.equal(metrics.output.id, first.id);
   metrics.checkpoints = writes();
   metrics.tone = await measureTone();
-  metrics.clock = await script(() => ({
-    audio: document.querySelector("audio").currentTime,
+  metrics.clock = { audio: metrics.output.position, ...await script(() => ({
     bar: Number(document.querySelector(".zune-progress input").value),
     resume: Number(document.querySelector(".quick-resume-progress").getAttribute("aria-valuenow")),
-  }));
+  })) };
   await save();
   assertTone(metrics.tone);
   for (const position of [metrics.clock.bar, metrics.clock.resume]) {
@@ -229,12 +254,13 @@ export async function checkMusicResources({
       return clear.apply(this, args);
     };
   });
-  const sample = () => script(() => ({
-    passes: window.zoneGlowPasses,
-    bar: Number(document.querySelector(".zune-progress input").value),
-    seconds: document.querySelector("audio").currentTime,
-    paused: document.querySelector("audio").paused,
-  }));
+  const sample = async () => {
+    const { position, playing, underruns } = await status();
+    return { seconds: position, paused: !playing, underruns, ...await script(() => ({
+      passes: window.zoneGlowPasses,
+      bar: Number(document.querySelector(".zune-progress input").value),
+    })) };
+  };
   await toggle(true);
   await until(async () => (await sample()).passes > 0, "Active glow canvas before hiding");
   await css('.window-controls button[title="关闭到托盘"]');
@@ -243,7 +269,7 @@ export async function checkMusicResources({
   const hidden = await sample();
   await delay(2400);
   const playing = await sample();
-  const tone = await measureTone();
+  const tone = await measureTone(true);
   await show();
   await until(async () => (await sample()).passes > playing.passes, "Glow canvas resumes when shown");
   metrics.tray = { hidden, playing, tone, shown: await sample() };
@@ -256,10 +282,64 @@ export async function checkMusicResources({
   assert.ok(Math.abs(metrics.tray.shown.bar - metrics.tray.shown.seconds) < 1,
     "showing the window must catch up to the actual audio position");
   await toggle(false);
+  assert.equal(playing.underruns, 0);
   metrics.windowRecovery = true;
+
+  // A real four-channel file exercises the original multichannel path.
+  await script(() => {
+    const create = BaseAudioContext.prototype.createAnalyser;
+    BaseAudioContext.prototype.createAnalyser = function (...args) {
+      const node = create.apply(this, args);
+      window.zoneTestAudioContext = node.context;
+      BaseAudioContext.prototype.createAnalyser = create;
+      window.zoneTestAnalyser = node;
+      return node;
+    };
+  });
+  const measureElement = () => script(() => {
+    const analyser = window.zoneTestAnalyser;
+    if (!analyser) return null;
+    const pcm = new Float32Array(analyser.fftSize);
+    analyser.getFloatTimeDomainData(pcm);
+    let peak = 0, rises = 0;
+    for (let i = 1; i < pcm.length; i++) {
+      peak = Math.max(peak, Math.abs(pcm[i]));
+      if (pcm[i - 1] <= 0 && pcm[i] > 0) rises++;
+    }
+    const resolution = analyser.context.sampleRate / pcm.length;
+    return { peak, hz: rises * resolution, resolution };
+  });
+  const seek = value => script(seconds => {
+    const bar = document.querySelector(".zune-progress input");
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(bar, String(seconds));
+    bar.dispatchEvent(new Event("input", { bubbles: true }));
+  }, value);
+  await seek(1);
+  await until(async () => (await status()).position === 1, "Paused native seek");
+  await toggle(true);
+  await seek(89.5);
+  await until(() => script(() => {
+    const audio = document.querySelector("audio");
+    return !audio.paused && audio.currentSrc.includes("zone-audio") && audio.currentSrc.includes("surround.wav") && audio.currentTime > 0.5;
+  }), "Native end hands off to the four-channel WAV");
+  assert.equal(await status(), null);
+  metrics.compatibility = await measureElement();
+  assertTone(metrics.compatibility);
+  await css('.zune-controls button[title="上一首"]');
+  await until(async () => {
+    const s = await status();
+    return s?.id === second.id && s.playing && s.position > 0.4;
+  }, "Music returns to native playback");
+  metrics.released = await elementState();
+  metrics.legacyGraph = await script(() => window.zoneTestAudioContext?.state);
+  await save();
+  await assertExclusive();
+  assert.equal(metrics.legacyGraph, "suspended");
+  await toggle(false);
   await closeNormally();
   assert.equal(hash(await readFile(song)), digest);
   assert.equal(hash(await readFile(next)), digest);
+  assert.equal(hash(await readFile(surround)), surroundHash);
   await save();
   return metrics;
 }

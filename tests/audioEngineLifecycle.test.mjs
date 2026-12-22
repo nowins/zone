@@ -8,10 +8,11 @@ import { createRoot } from "react-dom/client";
 // Bundle the hook and bus together so assertions read the sampler's actual slot.
 await build({ stdin: { contents: `
   export { useAudioEngine } from "./src/hooks/useAudioEngine";
+  export { openSpectrumDisplay, readSpectrum } from "./src/hooks/nativePlayback";
   export { getVisualizerFrame } from "./src/utils/visualizerBus";
 `, resolveDir: process.cwd(), loader: "ts" }, outfile: ".tmp/audio-engine-tests/runtime.mjs",
   bundle: true, packages: "external", format: "esm", platform: "browser", logLevel: "silent" });
-const { useAudioEngine, getVisualizerFrame } = await import("../.tmp/audio-engine-tests/runtime.mjs");
+const { useAudioEngine, getVisualizerFrame, openSpectrumDisplay, readSpectrum } = await import("../.tmp/audio-engine-tests/runtime.mjs");
 
 test("shared music sampler keeps one loop across browsing and sleeps on mute, hide, compact and reduced motion", async () => {
   const dom = new JSDOM('<div id="root"></div>');
@@ -124,6 +125,44 @@ test("shared music sampler keeps one loop across browsing and sleeps on mute, hi
     assert.ok(getVisualizerFrame().glowBands.some(value => value > 0), "real stereo channels still light the new glow");
     assert.ok(!commands.includes("music_decode_beat_window"), "opening a visual surface does not start offline analysis");
 
+    const subscriptions = [];
+    let resolveFrame;
+    const nativeRef = { current: {
+      setVolume() {},
+      analyze(enable) { subscriptions.push(enable); },
+      spectrum() { return new Promise(resolve => { resolveFrame = resolve; }); },
+    } };
+    const native = { nativeRef, activePlaybackSourceKey: "music:native" };
+    const packet = new ArrayBuffer(4116);
+    new Float32Array(packet, 0, 5).set([48000, 2, 0.3, 0.25, 0]);
+    new Uint8Array(packet, 20, 2048).fill(155);
+    new Uint8Array(packet, 2068).fill(126);
+    const reading = readSpectrum(packet);
+    assert.equal(readSpectrum(packet.slice(0, 4115)), null);
+    await render(native);
+    const pending = resolveFrame;
+    step(); step();
+    assert.equal(resolveFrame, pending, "only one native frame can be in flight");
+    await act(async () => pending(reading));
+    assert.ok(getVisualizerFrame().energy > 0);
+    assert.equal(getVisualizerFrame().glowBands[19], 126 / 255);
+    assert.equal(getVisualizerFrame().glowBands[20], 0, "right PCM silence gates the smoothed tail");
+    step();
+    await render({ ...native, volume: 0 });
+    await act(async () => resolveFrame(reading));
+    assertSilent();
+    assert.deepEqual(subscriptions, [true, false]);
+    assert.equal(frames.size, 0);
+    assert.equal(sourceCount, 1);
+    await render(native);
+    hidden = true;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+    await act(async () => resolveFrame(reading));
+    assert.deepEqual(subscriptions, [true, false, true, false]);
+    assertSilent();
+    hidden = false;
+    await render({ ...native, isPlaying: false });
+
     const payloads = [];
     let workers = 0;
     let revision = 1;
@@ -153,4 +192,36 @@ test("shared music sampler keeps one loop across browsing and sleeps on mute, hi
     assert.equal(listeners.size, 0);
     dom.window.close();
   }
+});
+
+test("display slots validate their source revision, copy before reuse and release exactly once", () => {
+  const dom = new JSDOM("");
+  globalThis.window = dom.window;
+  const released = [];
+  const webview = Object.assign(new window.EventTarget(), { releaseBuffer: value => released.push(value) });
+  window.chrome = { webview };
+  try {
+    const surface = openSpectrumDisplay();
+    const send = (id, value) => webview.dispatchEvent(Object.assign(new window.Event("sharedbufferreceived"), {
+      additionalData: { zoneSpectrum: id }, getBuffer: () => value,
+    }));
+    const buffer = new ArrayBuffer(8244), words = new Uint32Array(buffer);
+    send("stale", buffer);
+    assert.equal(surface.read(5), undefined);
+    send(surface.token, buffer);
+    assert.equal(surface.read(5), null);
+    words[0] = 1;
+    words[1031] = 5;
+    new Uint8Array(buffer, 4128 + 20).fill(7);
+    const first = surface.read(5);
+    assert.equal(first.left[0], 7);
+    assert.equal(surface.read(6), null);
+    words[0] = 2;
+    words[1] = 6;
+    new Uint8Array(buffer, 8 + 20).fill(9);
+    assert.equal(surface.read(6).right[0], 9);
+    assert.equal(first.left[0], 7);
+    surface.close(); surface.close();
+    assert.deepEqual(released, [buffer]);
+  } finally { dom.window.close(); }
 });

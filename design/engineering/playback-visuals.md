@@ -5,8 +5,9 @@
 ## 播放控制边界
 
 - 本地音乐支持 `mp3`、`flac`、`m4a`、`aac`、`wav`、`ogg`，事实源是 `src-tauri/src/library.rs` 的 `is_supported_audio`；增加格式时同步扫描、协议 MIME 与解码验证。
-- M4A 中的 ALAC 经 `audio_transcode.rs` 在后台转换为无损 PCM32 WAV，再由同一 `zone-audio` 协议提供 Range 与 CORS。缓存按原文件路径、长度和修改时间区分，不改写媒体源文件；当前支持最高 192 kHz 的单/双声道，源文件上限 512 MiB、输出上限 1 GiB、转换时限 60 秒，缓存总量上限 2 GiB。超过边界或损坏文件明确失败，不跳过损坏数据生成成功缓存。
-- `src/hooks/usePlaybackControls.ts` 拥有播放尝试与 transport ref；`audioPlayAttemptRef` 仅由 `beginPlayAttempt` 递增，`runPlayAttempt` 统一处理 `audio.play()` 成功/失败，避免旧请求回调覆盖新音源状态。
+- Windows 主窗口的本地音乐优先走 `src-tauri/playback`。宿主通过曲目 ID 查找未标记缺失的登记文件并校验支持的格式。原生只接管支持的单／双声道，无法打开、设备重建失败或播放异常时从最近位置切换到兼容路径。播客和其他平台沿用唯一的主 `<audio>`。切换时必须先停止旧输出，原生关闭命令确认后才允许元素播放，反向切换时清除元素音源并挂起旧 Web Audio 图。
+- 原生路径直接流式解码 ALAC。兼容路径的 M4A 中的 ALAC 经 `audio_transcode.rs` 在后台转换为无损 PCM32 WAV，再由同一 `zone-audio` 协议提供 Range 与 CORS。缓存按原文件路径、长度和修改时间区分，不改写媒体源文件；当前支持最高 192 kHz 的单/双声道，源文件上限 512 MiB、输出上限 1 GiB、转换时限 60 秒，缓存总量上限 2 GiB。超过边界或损坏文件明确失败，不跳过损坏数据生成成功缓存。
+- `src/hooks/usePlaybackControls.ts` 拥有播放尝试与 transport ref；`audioPlayAttemptRef` 仅由 `beginPlayAttempt` 递增，`runPlayAttempt` 统一处理原生和元素播放成功/失败，避免旧请求回调覆盖新音源状态。
 - 音乐启动恢复只选中曲目并保持暂停。显式播放、切歌与自然续播才建立播放意图。仅当前音源、当前代次的播放成功后创建收听会话并更新历史，续播沿用会话，失败或过期请求不得记账。SmartDJ 启动恢复只恢复队列和推荐会话，不抢占播客。音乐位置写入 `zone.sqlite` 已有的 `music_playback_state.position_ms`，播放中每 5 秒及状态变化后保存；元数据就绪后恢复位置，超出实际时长或已接近结尾时从头开始。
 - 主音频的位置经 `usePlaybackPosition` 提供给正在显示的进度条、quickplay 继续播放磁贴及正在播放视图。它只分发真实位置，不另设时钟。普通音乐窗口隐藏时，界面暂停接收位置通知。恢复显示后直接读取最新值，不回放中间事件。播放控制、系统媒体和保存仍使用实时位置。常规音乐窗口不因时间更新重渲染整个 App，播客和迷你播放器保持原订阅。键盘跳转读取最新位置，系统媒体时间线保留一秒节流，暂停时连续跳转合并保存。
 - Rust 后台线程负责启动补偿和扫描后的特征任务。普通播放不向 WebView 传送整库向量。`usePlaybackControls` 在用户启动 SmartDJ 或恢复有效会话时读取向量，读取失败时保留元数据推荐。新播放意图或停止会话使旧读取失效。补队列复用单次评分，逐轮重算近期约束和惩罚，保留完整候选与中文并列排序。
@@ -16,8 +17,11 @@
 ## 可复用播放核心
 
 - `src-tauri/playback` 是可独立依赖的 Rust 库 `zone-playback`，只依赖 Symphonia 和 Windows API。宿主自行授权曲目、管理队列、选择播放策略和存储，按顺序向同一个 `Player` 提交 `Command`，同时核对音源代次 `key` 和命令序号 `revision`。回复与事件回调在音频线程上执行，只能向宿主投递消息，不能等待 UI、访问数据库或计算频谱。
-- `Stream` 按包读取原采样率浮点 PCM，单声道双路复制，多声道留给兼容路径。跳转先回退预解码，再按样本定位。Windows 输出使用共享模式 WASAPI 事件，位置来自已提交帧数扣除尚未消费的帧数。暂停释放输出，换设备从上次播放位置重建，读完后等待设备缓冲排空。输出线程不依赖前端帧率。
+- `Stream` 按包读取原采样率浮点 PCM，单声道双路复制，多声道留给兼容路径。ALAC 以解码器的实际配置为准，避免容器字段截断高采样率。单轨 AAC/M4A 的连续等速编辑按实际起点和有效长度播放，复杂编辑转兼容路径。跳转先回退预解码，再按样本定位。Windows 输出使用共享模式 WASAPI 事件，位置来自已提交帧数扣除尚未消费的帧数。暂停释放输出，换设备从上次播放位置重建，读完后等待设备缓冲排空。输出线程不依赖前端帧率。
+- `src/hooks/nativePlayback.ts` 绑定单个音源，串行提交播放命令，过期音源事件、过期跳转及上一代进度均不能影响新音源。位置通知间隔见 `player.rs`。仅逐帧歌词在相邻通知间短时插值，持久化和统计使用设备时钟。界面切换和窗口隐藏不决定音频输出进度。
 - 只有订阅分析时才保留短时双声道环形缓冲。宿主按需读取 `Player::spectrum`，其计算在调用方执行。仅分析副本匹配设备混音采样率，FFT 窗口排除输出队列中未播放的样本。频谱字节、单声道和左右声道的 PCM 均方根沿用 Web Audio 的 Blackman 窗、平滑系数、分贝刻度和静音门限。
+
+- Windows 宿主在收到新样本通知后按需计算频谱。支持共享缓冲的 WebView2 只读两个交替使用的显示槽，帧包含命令序号、采样率、时间、三路 RMS 和频谱。写完才发布序号，读端复制后复核序号，按当前命令代次使用。无法建立映射时按动画帧请求等价二进制数据，最多一个请求在途。取消显示订阅时两端都释放资源。普通 IPC、共享缓冲和 WASAPI 代码分别由宿主和设备模块负责。
 
 ## 音频分析与 Canvas 生命周期
 
@@ -36,12 +40,12 @@ WebView2 隐藏原生窗口时可能仍报告 `document.visibilityState = visibl
 - `asset` 初始无文件访问范围，原生命令通过 `image_scope.rs` 仅授权返回的封面与艺术家图片；校验扩展名、图片文件头和 8 MiB 上限，不授权目录或数据库文件。CSP 的媒体与连接入口只允许本地应用和受控协议，图片加载仍需原生文件范围校验。
 - dev 下页面源通常是 `http://localhost:5173`（vite 端口 5173，strictPort，host 127.0.0.1）。
 - Web Audio 可以播放跨源媒体，但媒体响应缺少有效 CORS 头时 `createMediaElementSource` 输出全零。
-- 应用使用自定义 Tauri 协议 `zone-audio` 播放音频：
+- 兼容路径使用自定义 Tauri 协议 `zone-audio` 播放音频：
   - `convertFileSrc(activeTrack.path, "zone-audio")`
   - 响应带 `Access-Control-Allow-Origin: *`、字节范围支持、正确的音频 content type
 - 主 `<audio>` 保持 `crossOrigin="anonymous"`（`App.tsx` 中既有属性赋值也有 JSX 属性）。
 - `zone-audio` 路径需要百分号解码与路径/音频格式校验，Range 响应保持分块上限，不能放宽为任意文件读取或无界响应。当前实现按本地路径读取受支持音频，并非数据库 ID 白名单；不要将其误描述为只允许已入库曲目。
-- 除非有充分理由，不要再引入第二个隐藏的分析用 `<audio>`。目标音频图：
+- 除非有充分理由，不要再引入第二个隐藏的分析用 `<audio>`。兼容路径的音频图如下。
 
 ```text
 audioRef -> MediaElementAudioSourceNode -> AnalyserNode -> GainNode -> destination
@@ -116,7 +120,7 @@ Zone 借鉴固定格局、素材池分离与转面／淡入时钟。`UIX.rendera
 
 ## 验证
 
-- `src-tauri/` 下 `cargo test --locked --lib` 同时覆盖应用和独立库。安装含 libmp3lame 和 libvorbis 的 FFmpeg 后，在根目录运行 `node scripts/qa/playback.mjs`，用临时双声道音频验证七种编码、无损逐样本和跳转误差。在允许播放测试音的 Windows 客户端补 `--output`，通过默认设备低音量验证时钟、静音、暂停、恢复、换曲、同设备重建与自然结束。测试不改变系统音量和默认设备，真实热插拔与设备录回单独验证。
+- `src-tauri/` 下 `cargo test --locked --lib` 同时覆盖应用和独立库。安装含 libmp3lame 和 libvorbis 的 FFmpeg 后，在根目录运行 `node scripts/qa/playback.mjs`，用临时双声道音频验证七种编码、96／192 kHz 高采样率 ALAC、无损逐样本及带编辑列表的 AAC 跳转波形。在允许播放测试音的 Windows 客户端补 `--output`，通过默认设备低音量验证时钟、静音、暂停、恢复、换曲、同设备重建与自然结束。测试不改变系统音量和默认设备，真实热插拔与设备录回单独验证。
 
 - `tests/mosaicPixelLighting.test.mjs` 使用已提交的原版 PS 指令、设备常量、混合状态与 CPU 顶点快照夹具，经独立解释器对照生产点光场及 Destination Overlay。夹具保留原始常量，测试仅替换明示的受控路径位置，色板直接对应捕获常量；不要求其他 checkout 具有本地探索文件。原版稳定墙的两束灯和 Primary alpha 为 1、COLOR0 为白色，设备 RGB 使用 SRCALPHA／INVSRCALPHA，独立 alpha 使用 ONE／ONE，纹理及写出 sRGB 转换关闭。GPU 墙面保留这些混合与中间 RGBA8 边界；Canvas Overlay 仅作不透明墙降级，不推广到照片 shader。
 - `tests/mosaicAmbientLighting.test.mjs` 核对不同灯的原生毫秒循环边界、运行时色板锚点、20 秒选色及 4 秒线性 RGBA、照片光路独立初始化和暂停／减少动态效果；实际组件测试同步覆盖固定网格、一像素 padding 和换封面保持色板。

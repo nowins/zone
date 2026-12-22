@@ -261,6 +261,8 @@ export default function App() {
     adaptivePrevious,
     closeToTray,
     updatePlaybackBehavior,
+    nativeRef,
+    currentMedia,
     handleTimeUpdate,
     move,
     onEnded,
@@ -319,6 +321,7 @@ export default function App() {
     podcastAudio: { rate: podcast.podcastPlaybackRate, normalize: podcast.podcastPreferences.normalizeVoice, trim: podcast.podcastPreferences.trimSilence },
     onEnhancementError: () => showActionNotice("语音增强暂不可用，继续原声播放"),
     visualizerVisible: !compactMode.active,
+    nativeRef,
     audioRef,
     volume,
     progress,
@@ -835,7 +838,7 @@ export default function App() {
     position: activePodcastEpisode ? progress : positionSource,
     isFavorite: activePodcastEpisode ? Boolean(activePodcastEpisode.saved) : isActiveTrackFavorite,
     onPlay: () => {
-      if (audioRef.current?.paused) togglePlay();
+      if (currentMedia()?.paused) togglePlay();
     },
     onPause: () => {
       pausePlayback();
@@ -1055,10 +1058,13 @@ export default function App() {
       <audio
         ref={audioRef}
         crossOrigin="anonymous"
-        onTimeUpdate={(event) => handleTimeUpdate(event.currentTarget.currentTime, event.currentTarget.duration || duration)}
-        onLoadedMetadata={(event) => handleLoadedMetadata(event.currentTarget)}
+        onTimeUpdate={(event) => {
+          if (!nativeRef.current) handleTimeUpdate(event.currentTarget.currentTime, event.currentTarget.duration || duration);
+        }}
+        onLoadedMetadata={(event) => { if (!nativeRef.current) handleLoadedMetadata(event.currentTarget); }}
         onLoadStart={handleAudioLoadStart}
         onPlay={() => {
+          if (nativeRef.current) return;
           setIsPlaying(true);
           markPodcastPlaying();
         }}
@@ -1067,7 +1073,7 @@ export default function App() {
         onStalled={handleAudioWaiting}
         onCanPlay={handleAudioCanPlay}
         onError={handleAudioError}
-        onEnded={onEnded}
+        onEnded={() => { if (!nativeRef.current) onEnded(); }}
       />
       <Titlebar
         showSettings={startupReady && !compactMode.active && page !== "nowPlaying"}
@@ -1128,7 +1134,7 @@ export default function App() {
             onOpenNowPlaying={openNowPlaying}
             onOpenCollection={navigateCollection}
             onResumePlayback={() => {
-              if (audioRef.current?.paused) togglePlay();
+              if (currentMedia()?.paused) togglePlay();
             }}
             onMovePin={(sourceId, targetId, placeAfter) => setHomePins((current) => moveHomePin(current, sourceId, targetId, placeAfter))}
             onShiftPin={(pinId, direction) => setHomePins((current) => shiftHomePin(current, pinId, direction))}
@@ -1249,7 +1255,7 @@ export default function App() {
               tracks={tracks}
               queueIds={playbackQueueIds}
               isPlaying={isPlaying}
-              playbackClock={() => audioRef.current?.currentTime ?? positionSource.read()}
+              playbackClock={() => nativeRef.current?.lyricTime() ?? audioRef.current?.currentTime ?? positionSource.read()}
               progress={positionSource}
               duration={duration}
               shuffle={shuffle}
@@ -1357,8 +1363,7 @@ export default function App() {
         onSubmit={event => {
           event.preventDefault();
           setConfirmLibraryRecovery(false);
-          setIsPlaying(false);
-          audioRef.current?.pause();
+          pausePlayback();
           setRestoreAttempt(value => value + 1);
         }}
         actions={<><Button onClick={() => setConfirmLibraryRecovery(false)}>继续临时使用</Button>

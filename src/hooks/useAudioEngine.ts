@@ -11,6 +11,7 @@ import {
 import { AudioVisualizerAnalyzer, createAudioVisualizerFrame, createSilentVisualizerFrame } from "../utils/visualizer";
 import { isDocumentVisible, isVisualizerSurfaceActive, publishVisualizerFrame, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 import { useReducedMotion } from "../motion/useReducedMotion";
+import type { NativePlayback } from "./nativePlayback";
 import type { ActivePlayback } from "./usePlaybackControls";
 import type { Track } from "../types";
 import { createPodcastAudioEnhancement, type PodcastAudioOptions } from "./podcastAudioEnhancement";
@@ -30,6 +31,7 @@ export type AudioEngineHandle = {
 
 type UseAudioEngineParams = {
   audioRef: React.RefObject<HTMLAudioElement | null>;
+  nativeRef?: React.RefObject<NativePlayback | null>;
   volume: number;
   progress: number;
   isPlaying: boolean;
@@ -43,6 +45,7 @@ type UseAudioEngineParams = {
 
 export function useAudioEngine({
   audioRef,
+  nativeRef,
   volume,
   progress,
   isPlaying,
@@ -92,12 +95,24 @@ export function useAudioEngine({
   }, []);
 
   useEffect(() => {
-    if (!audioRef.current) return;
-    audioRef.current.volume = volume;
-  }, [volume]);
+    if (audioRef.current) audioRef.current.volume = volume;
+    nativeRef?.current?.setVolume(volume);
+  }, [volume, nativeRef, activePlaybackSourceKey]);
 
   useEffect(() => {
+    const context = audioContextRef.current;
+    if (!nativeRef?.current || context?.state !== "running" || !context.suspend) return;
+    // A previous podcast/fallback must not leave a second audio device active.
+    void context.suspend().then(() => {
+      if (!nativeRef.current && !audioRef.current?.paused) return context.resume();
+    }).catch(() => {});
+  }, [activePlaybackSourceKey, nativeRef]);
+
+  useEffect(() => {
+    let stopNative: (() => void) | undefined;
     const stopLoop = () => {
+      stopNative?.();
+      stopNative = undefined;
       if (visualizerFrameRef.current) {
         cancelAnimationFrame(visualizerFrameRef.current);
         visualizerFrameRef.current = null;
@@ -114,7 +129,7 @@ export function useAudioEngine({
         else publishIdleBeatFrame();
         return;
       }
-      if (!visualizerFrameRef.current) startVisualizer();
+      if (!visualizerFrameRef.current && !stopNative) stopNative = startVisualizer();
     };
 
     syncLoop();
@@ -304,13 +319,67 @@ export function useAudioEngine({
   }
 
   function startVisualizer() {
+    const visualizer = new AudioVisualizerAnalyzer();
+    function publish(
+      frequency: Uint8Array,
+      pcm: Uint8Array | number,
+      rate: number | undefined,
+      position: number,
+      glowBands: readonly number[],
+    ) {
+      const fftSize = frequency.length * 2;
+      const audioFrame = createAudioVisualizerFrame(frequency, pcm, VISUALIZER_SAMPLE_COUNT, rate, fftSize);
+      const frame = visualizer.update(audioFrame, position);
+      if (!realtimeBeatRef.current) realtimeBeatRef.current = new RealtimeBeatAnalyzer();
+      const beat = realtimeBeatRef.current.update(frequency, pcm, position, rate, fftSize, offlineBeatGridRef.current);
+      beatFrameRef.current = beat;
+      publishVisualizerFrame({
+        glowBands,
+        sourceKey: activePlaybackSourceKey,
+        samples: frame.samples,
+        transients: frame.transients,
+        energy: frame.energy,
+        bass: frame.bass,
+        texture: frame.texture,
+        beatPulse: beat.beatPulse * Math.min(1, frame.onsetStrength * 2),
+        beatPhase: beat.beatPhase,
+        onsetStrength: frame.onsetStrength,
+        beatConfidence: beat.confidence,
+      });
+    }
+
+    const native = nativeRef?.current;
+    if (native) {
+      let stopped = false, pending = false;
+      native.analyze(true);
+      const active = () => !stopped && nativeRef?.current === native && isDocumentVisible();
+      const sample = () => {
+        if (!active()) return;
+        visualizerFrameRef.current = requestAnimationFrame(sample);
+        if (pending) return;
+        pending = true;
+        void native.spectrum().then(data => {
+          if (!active()) return;
+          if (!data) { publishIdleBeatFrame(); return; }
+          const glow = createZuneGlowBands(data.left, data.right, data.leftRms, data.rightRms);
+          publish(data.mono, data.monoRms, data.rate, data.position, glow);
+        }, () => {
+          if (active()) publishIdleBeatFrame();
+        }).finally(() => { pending = false; });
+      };
+      sample();
+      return () => {
+        stopped = true;
+        native.analyze(false);
+      };
+    }
+
     void resumeAudioGraph();
     ensureStereoSpectrum();
     const frequencyData = new Uint8Array(analyserRef.current?.frequencyBinCount ?? 512);
     const timeData = new Uint8Array(analyserRef.current?.fftSize ?? 1024);
     const leftFrequency = new Uint8Array(GLOW_FFT_SIZE / 2), rightFrequency = new Uint8Array(GLOW_FFT_SIZE / 2);
     const leftPcm = new Uint8Array(GLOW_FFT_SIZE), rightPcm = new Uint8Array(GLOW_FFT_SIZE);
-    const visualizer = new AudioVisualizerAnalyzer();
     const sample = () => {
       if (!isDocumentVisible() || !isPlaying) {
         visualizerFrameRef.current = null;
@@ -318,8 +387,7 @@ export function useAudioEngine({
         return;
       }
       const analyser = analyserRef.current;
-      let frame = createSilentVisualizerFrame(VISUALIZER_SAMPLE_COUNT);
-      let beat = createIdleBeatFrame();
+
       let glowBands: readonly number[] = EMPTY_GLOW_BANDS;
 
       if (analyser && !visualizerUnavailableRef.current) {
@@ -334,40 +402,10 @@ export function useAudioEngine({
           // Older/failed audio graphs retain a truthful mono visualization.
           glowBands = createZuneGlowBands(frequencyData, frequencyData, timeData, timeData);
         }
-        const audioFrame = createAudioVisualizerFrame(
-          frequencyData,
-          timeData,
-          VISUALIZER_SAMPLE_COUNT,
-          audioContextRef.current?.sampleRate,
-          analyser.fftSize,
-        );
-        frame = visualizer.update(audioFrame, audioRef.current?.currentTime ?? progress);
-
-        if (!realtimeBeatRef.current) realtimeBeatRef.current = new RealtimeBeatAnalyzer();
-        beat = realtimeBeatRef.current.update(
-          frequencyData,
-          timeData,
-          audioRef.current?.currentTime ?? progress,
-          audioContextRef.current?.sampleRate,
-          analyser.fftSize,
-          offlineBeatGridRef.current,
-        );
-        beatFrameRef.current = beat;
+        publish(frequencyData, timeData, audioContextRef.current?.sampleRate, audioRef.current?.currentTime ?? progress, glowBands);
+      } else {
+        publishIdleBeatFrame();
       }
-
-      publishVisualizerFrame({
-        glowBands,
-        sourceKey: activePlaybackSourceKey,
-        samples: frame.samples,
-        transients: frame.transients,
-        energy: frame.energy,
-        bass: frame.bass,
-        texture: frame.texture,
-        beatPulse: beat.beatPulse * Math.min(1, frame.onsetStrength * 2),
-        beatPhase: beat.beatPhase,
-        onsetStrength: frame.onsetStrength,
-        beatConfidence: beat.confidence,
-      });
       visualizerFrameRef.current = requestAnimationFrame(sample);
     };
 

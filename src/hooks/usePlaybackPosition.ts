@@ -6,7 +6,7 @@ export type PlaybackPosition = {
   subscribe: (notify: () => void) => () => void;
 };
 
-// Only the media element advances the playback clock. Commits are
+// Only the active output advances the playback clock. Commits are
 // confined to subscribers. Explicit seeks and restores use the same publisher.
 export function createPlaybackPosition() {
   let seconds = 0;

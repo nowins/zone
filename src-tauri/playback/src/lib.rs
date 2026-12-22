@@ -1,5 +1,6 @@
 //! One stream, one device clock. This crate has no UI, application storage or IPC dependencies.
 mod decode;
+mod mp4edit;
 pub use decode::Stream;
 
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -63,6 +64,8 @@ pub enum Command {
 pub struct Snapshot {
     pub key: String,
     pub id: String,
+    /// Changes with transport discontinuities. A display or volume update
+    /// must not invalidate an end/error already in flight for this timeline.
     pub revision: u64,
     pub playing: bool,
     pub position: f64,
@@ -75,6 +78,8 @@ pub struct Snapshot {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A new display window can be read on another thread. Coalescing is safe.
+    Samples,
     Position,
     Ended,
     DeviceChanged,

@@ -2,7 +2,7 @@ use crate::{Failure, Result};
 use std::{fs::File, io::ErrorKind, path::Path};
 use symphonia::core::{
     audio::SampleBuffer,
-    codecs::{Decoder, CODEC_TYPE_ALAC},
+    codecs::{Decoder, CODEC_TYPE_AAC, CODEC_TYPE_ALAC},
     errors::Error,
     formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
     io::MediaSourceStream,
@@ -23,6 +23,7 @@ pub struct Stream {
     pcm: Option<SampleBuffer<f32>>,
     offset: usize,
     position: u64,
+    presentation: std::ops::Range<u64>,
     eof: bool,
     sync_vorbis: bool,
 }
@@ -55,18 +56,6 @@ impl Stream {
             .format;
         let track = reader.default_track().ok_or(Failure::Unsupported)?;
         let params = &track.codec_params;
-        let rate = params
-            .sample_rate
-            .filter(|r| (8_000..=192_000).contains(r))
-            .ok_or(Failure::Unsupported)?;
-        let time_base = params.time_base.unwrap_or(TimeBase::new(1, rate));
-        if time_base.numer == 0 || time_base.denom == 0 {
-            return Err(Failure::Corrupt);
-        }
-        let duration = params
-            .n_frames
-            .filter(|v| *v != 0)
-            .map(|n| n as f64 * time_base.numer as f64 / time_base.denom as f64);
         let channels = params.channels.map(|v| v.count()).unwrap_or(0);
         if channels > 2 {
             return Err(Failure::Unsupported);
@@ -81,6 +70,40 @@ impl Stream {
         let decoder = symphonia::default::get_codecs()
             .make(params, &Default::default())
             .map_err(|_| Failure::Unsupported)?;
+        // The M4A sample entry's 16.16 rate cannot represent high-rate ALAC.
+        // Use the decoder's own configuration, as the legacy PCM writer does.
+        let rate = if params.codec == CODEC_TYPE_ALAC {
+            Some(decoder.last_decoded().spec().rate)
+        } else {
+            params.sample_rate
+        }
+        .filter(|r| (8_000..=192_000).contains(r))
+        .ok_or(Failure::Unsupported)?;
+        let time_base = params.time_base.unwrap_or(TimeBase::new(1, rate));
+        if time_base.numer == 0 || time_base.denom == 0 {
+            return Err(Failure::Corrupt);
+        }
+        let mut duration = params
+            .n_frames
+            .filter(|v| *v != 0)
+            .map(|n| n as f64 * time_base.numer as f64 / time_base.denom as f64);
+        let mut presentation = 0..u64::MAX;
+        if params.codec == CODEC_TYPE_AAC
+            && path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a"))
+        {
+            if reader.tracks().len() != 1 || time_base.numer != 1 || time_base.denom != rate {
+                return Err(Failure::Unsupported);
+            }
+            presentation = crate::mp4edit::presentation(
+                &mut File::open(path).map_err(|_| Failure::Io)?,
+                metadata.len(),
+                rate,
+                params.n_frames.ok_or(Failure::Unsupported)?,
+            )?;
+            duration = Some((presentation.end - presentation.start) as f64 / rate as f64);
+        }
         let mut stream = Self {
             track: track.id,
             reader,
@@ -91,6 +114,7 @@ impl Stream {
             duration,
             pcm: None,
             position: 0,
+            presentation,
             offset: 0,
             eof: false,
             sync_vorbis: false,
@@ -98,6 +122,7 @@ impl Stream {
         if !stream.refill()? {
             return Err(Failure::Corrupt);
         }
+        stream.skip_to(stream.presentation.start)?;
         Ok(stream)
     }
 
@@ -108,7 +133,7 @@ impl Stream {
         self.duration
     }
     pub fn position(&self) -> u64 {
-        self.position
+        self.position.saturating_sub(self.presentation.start)
     }
 
     fn refill(&mut self) -> Result<bool> {
@@ -180,8 +205,13 @@ impl Stream {
     /// Returns frames, never samples. The tail of the destination is untouched at EOF.
     pub fn read(&mut self, dst: &mut [[f32; 2]]) -> Result<usize> {
         let mut used = 0;
-        while used < dst.len() {
-            let n = self.available()?.min(dst.len() - used);
+        let limit = self
+            .presentation
+            .end
+            .saturating_sub(self.position)
+            .min(dst.len() as u64) as usize;
+        while used < limit {
+            let n = self.available()?.min(limit - used);
             if n == 0 {
                 break;
             }
@@ -207,7 +237,10 @@ impl Stream {
             return Err(Failure::Invalid);
         }
         let rate = self.rate as f64;
-        let target = (seconds.min(self.duration.unwrap_or(f64::MAX)) * rate).round() as u64;
+        let logical = (seconds.min(self.duration.unwrap_or(f64::MAX)) * rate).round() as u64;
+        let target = logical
+            .saturating_add(self.presentation.start)
+            .min(self.presentation.end);
         if target == self.position {
             return Ok(());
         }
@@ -226,7 +259,7 @@ impl Stream {
             )
             .map_err(|_| Failure::Seek)?;
         // Recreate AAC as reset() does not restore its noise generator and overlap history.
-        if self.decoder.codec_params().codec == symphonia::core::codecs::CODEC_TYPE_AAC {
+        if self.decoder.codec_params().codec == CODEC_TYPE_AAC {
             self.decoder = symphonia::default::get_codecs()
                 .make(self.decoder.codec_params(), &Default::default())
                 .map_err(|_| Failure::Unsupported)?;
@@ -244,6 +277,10 @@ impl Stream {
         if self.sync_vorbis {
             self.refill()?;
         }
+        self.skip_to(target)
+    }
+
+    fn skip_to(&mut self, target: u64) -> Result<()> {
         if self.position > target {
             return Err(Failure::Seek);
         }

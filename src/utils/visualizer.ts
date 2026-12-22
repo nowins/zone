@@ -29,12 +29,12 @@ export function createSilentVisualizerFrame(sampleCount: number): VisualizerFram
 
 export function createAudioVisualizerFrame(
   frequencyData: Uint8Array,
-  timeData: Uint8Array,
+  timeData: Uint8Array | number,
   sampleCount: number,
   sampleRate = DEFAULT_SAMPLE_RATE,
-  fftSize = Math.max(timeData.length, frequencyData.length * 2),
+  fftSize = Math.max(typeof timeData === "number" ? 0 : timeData.length, frequencyData.length * 2),
 ): VisualizerFrame {
-  const rms = calculateRms(timeData);
+  const rms = typeof timeData === "number" ? timeData : calculateRms(timeData);
   // FFT smoothing can leave frequency bins lit after the media becomes silent.
   // Gate against actual PCM, above its byte quantization noise floor.
   const signal = clamp((rms - 0.004) / 0.026, 0, 1);
