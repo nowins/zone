@@ -1,0 +1,411 @@
+use crate::{
+    spectrum::Monitor,
+    windows::{Apartment, Output, Wake},
+    Command, Event, Failure, Result, Snapshot, Spectrum, Stream,
+};
+use std::{
+    sync::{
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+type Reply = Box<dyn FnOnce(Result<Option<Snapshot>>) + Send>;
+type Notify = Box<dyn Fn(Event, &Snapshot) + Send>;
+
+struct Request {
+    key: String,
+    command: Command,
+    reply: Reply,
+}
+
+struct Shared {
+    status: Mutex<Option<Snapshot>>,
+    monitor: Monitor,
+    wake: Arc<Wake>,
+}
+
+/// Only the engine thread touches the decoder and endpoint. Hosts submit commands
+/// in order, discard events from retired keys, and never block the audio thread.
+pub struct Player {
+    sender: Option<SyncSender<Request>>,
+    shared: Arc<Shared>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Player {
+    pub fn new(notify: impl Fn(Event, &Snapshot) + Send + 'static) -> Result<Self> {
+        let shared = Arc::new(Shared {
+            status: Mutex::new(None),
+            monitor: Monitor::default(),
+            wake: Arc::new(Wake::new()?),
+        });
+        let (sender, receiver) = mpsc::sync_channel(32);
+        let state = shared.clone();
+        let worker = thread::Builder::new()
+            .name("zone playback".into())
+            .spawn(move || {
+                let Ok(apartment) = Apartment::new(state.wake.clone()) else {
+                    return;
+                };
+                Engine {
+                    shared: state,
+                    notify: Box::new(notify),
+                    session: None,
+                }
+                .run(receiver, apartment);
+            })
+            .map_err(|_| Failure::Device)?;
+        Ok(Self {
+            sender: Some(sender),
+            shared,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn submit(
+        &self,
+        key: String,
+        command: Command,
+        reply: impl FnOnce(Result<Option<Snapshot>>) + Send + 'static,
+    ) -> Result<()> {
+        self.sender
+            .as_ref()
+            .ok_or(Failure::Closed)?
+            .try_send(Request {
+                key,
+                command,
+                reply: Box::new(reply),
+            })
+            .map_err(|_| Failure::Closed)?;
+        self.shared.wake.signal();
+        Ok(())
+    }
+
+    pub fn snapshot(&self) -> Option<Snapshot> {
+        self.shared.status.lock().ok()?.clone()
+    }
+
+    pub fn spectrum(&self, key: &str) -> Option<Spectrum> {
+        self.shared.monitor.read(key)
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.sender.take();
+        self.shared.wake.signal();
+        if let Some(thread) = self.worker.take() {
+            if thread.thread().id() != thread::current().id() {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+struct Engine {
+    shared: Arc<Shared>,
+    notify: Notify,
+    session: Option<Session>,
+}
+
+struct Session {
+    state: Snapshot,
+    stream: Stream,
+    output: Option<Output>,
+    buffer: Vec<[f32; 2]>,
+    eof: bool,
+    analyze: bool,
+    progress: Instant,
+    last_recovery: Option<Instant>,
+    #[cfg(test)]
+    reset_device: bool,
+}
+
+impl Engine {
+    fn run(mut self, receiver: Receiver<Request>, apartment: Apartment) {
+        let mut device_failed = false;
+        loop {
+            let playing = self.session.as_ref().is_some_and(|s| s.state.playing);
+            let request = if playing {
+                match receiver.try_recv() {
+                    Ok(value) => Some(value),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            } else {
+                match receiver.recv() {
+                    Ok(value) => Some(value),
+                    Err(_) => break,
+                }
+            };
+            let changed = apartment.device_changed() && playing;
+            let had_request = request.is_some();
+            if let Some(req) = request {
+                let result = self.execute(req.key, req.command);
+                self.publish();
+                (req.reply)(result.map(|_| self.session.as_ref().map(|s| s.state.clone())));
+            }
+            let Some(s) = self.session.as_mut().filter(|s| s.state.playing) else {
+                device_failed = false;
+                continue;
+            };
+            #[cfg(test)]
+            let changed = changed || std::mem::take(&mut s.reset_device);
+            let monitor = &self.shared.monitor;
+            let needs_reopen = changed
+                && s.last_recovery
+                    .is_none_or(|at| at.elapsed() > Duration::from_millis(200));
+            let tick = if needs_reopen || device_failed {
+                Err(Failure::Device)
+            } else {
+                s.pump(monitor)
+            };
+            device_failed = false;
+            let event = match tick {
+                Ok(false) => {
+                    s.state.duration = s.state.position;
+                    s.stop(monitor);
+                    Some(Event::Ended)
+                }
+                Ok(true) if s.progress.elapsed() >= Duration::from_millis(240) => {
+                    s.progress = Instant::now();
+                    Some(Event::Position)
+                }
+                Ok(true) => None,
+                Err(Failure::Device) => match s.recover(monitor) {
+                    Ok(()) => Some(Event::DeviceChanged),
+                    Err(error) => {
+                        s.stop(monitor);
+                        Some(Event::Error(error))
+                    }
+                },
+                Err(error) => {
+                    s.stop(monitor);
+                    Some(Event::Error(error))
+                }
+            };
+            if let Ok(mut shared) = self.shared.status.lock() {
+                if let Some(state) = shared.as_mut() {
+                    state.position = s.state.position;
+                    state.duration = s.state.duration;
+                    state.playing = s.state.playing;
+                    state.underruns = s.state.underruns;
+                    state.recoveries = s.state.recoveries;
+                }
+            }
+            if let Some(event) = event {
+                (self.notify)(event, &s.state);
+            }
+            if had_request {
+                continue;
+            }
+            if let Some(output) = s.output.as_ref() {
+                device_failed = self.shared.wake.wait(output).is_err();
+            }
+        }
+        self.session = None;
+    }
+
+    fn publish(&self) {
+        if let Ok(mut latest) = self.shared.status.lock() {
+            *latest = self.session.as_ref().map(|s| s.state.clone());
+        }
+    }
+
+    fn execute(&mut self, key: String, command: Command) -> Result<()> {
+        let monitor = &self.shared.monitor;
+        if let Command::Load { track, volume } = command {
+            if key.is_empty() || !(0.0..=1.0).contains(&volume) {
+                return Err(Failure::Invalid);
+            }
+            self.session = None;
+            monitor.clear();
+            let stream = Stream::open(&track.path)?;
+            let state = Snapshot {
+                key,
+                id: track.id,
+                revision: 0,
+                playing: false,
+                position: 0.0,
+                duration: stream.duration().ok_or(Failure::Unsupported)?,
+                volume,
+                rate: stream.rate(),
+                underruns: 0,
+                recoveries: 0,
+            };
+            self.session = Some(Session {
+                state,
+                stream,
+                output: None,
+                buffer: vec![],
+                eof: false,
+                analyze: false,
+                progress: Instant::now(),
+                last_recovery: None,
+                #[cfg(test)]
+                reset_device: false,
+            });
+            return Ok(());
+        }
+        let s = self
+            .session
+            .as_mut()
+            .filter(|s| s.state.key == key)
+            .ok_or(Failure::Stale)?;
+        if let Some(output) = &s.output {
+            if let Ok(pending) = output.pending() {
+                s.clock(pending);
+            }
+        }
+        match command {
+            Command::Load { .. } => unreachable!(),
+            Command::Play if !s.state.playing => {
+                if s.state.position >= s.state.duration {
+                    s.state.position = 0.0;
+                }
+                s.start(monitor)?;
+            }
+            Command::Play => {}
+            Command::Pause => s.stop(monitor),
+            Command::Seek(value) => {
+                if !value.is_finite() {
+                    return Err(Failure::Invalid);
+                }
+                let resume = s.state.playing;
+                s.stop(monitor);
+                s.state.position = value.clamp(0., s.state.duration);
+                if resume && s.state.position >= s.state.duration {
+                    s.state.revision += 1;
+                    (self.notify)(Event::Ended, &s.state);
+                    return Ok(());
+                }
+                if resume {
+                    s.start(monitor)?;
+                }
+            }
+            Command::Volume(value) => {
+                if !(0.0..=1.0).contains(&value) {
+                    return Err(Failure::Invalid);
+                }
+                s.state.volume = value;
+            }
+            Command::Analyze(enabled) => {
+                if s.analyze != enabled {
+                    s.analyze = enabled;
+                    s.sync_monitor(monitor);
+                }
+            }
+            #[cfg(test)]
+            Command::ResetDevice => s.reset_device = true,
+            Command::Close => {
+                self.session = None;
+                monitor.clear();
+                return Ok(());
+            }
+        }
+        s.state.revision += 1;
+        Ok(())
+    }
+}
+
+impl Session {
+    fn sync_monitor(&self, monitor: &Monitor) {
+        if let Some(out) = self.output.as_ref().filter(|_| self.analyze) {
+            monitor.start(
+                &self.state.key,
+                self.state.rate,
+                out.mix_rate(),
+                out.capacity(),
+            );
+        } else {
+            monitor.clear();
+        }
+    }
+
+    fn stop(&mut self, monitor: &Monitor) {
+        self.output = None;
+        self.state.playing = false;
+        monitor.clear();
+    }
+
+    fn start(&mut self, monitor: &Monitor) -> Result<()> {
+        self.stream.seek(self.state.position)?;
+        self.eof = false;
+        let output = Output::new(self.state.rate)?;
+        self.buffer.resize(output.capacity(), [0.; 2]);
+        self.output = Some(output);
+        self.sync_monitor(monitor);
+        let result = self.pump(monitor).and_then(|has_samples| {
+            if !has_samples {
+                return Err(Failure::Seek);
+            }
+            self.output.as_ref().ok_or(Failure::Device)?.start()
+        });
+        if let Err(error) = result {
+            self.stop(monitor);
+            return Err(error);
+        }
+        self.state.playing = true;
+        self.progress = Instant::now();
+        Ok(())
+    }
+
+    fn recover(&mut self, monitor: &Monitor) -> Result<()> {
+        if self
+            .last_recovery
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(200))
+        {
+            return Err(Failure::Device);
+        }
+        self.last_recovery = Some(Instant::now());
+        self.stop(monitor);
+        self.start(monitor)?;
+        self.state.recoveries += 1;
+        Ok(())
+    }
+
+    fn clock(&mut self, pending: usize) {
+        let played = self.stream.position().saturating_sub(pending as u64);
+        self.state.position = played as f64 / self.state.rate as f64;
+        self.state.duration = self.state.duration.max(self.state.position);
+    }
+
+    fn pump(&mut self, monitor: &Monitor) -> Result<bool> {
+        let pending = self.output.as_ref().ok_or(Failure::Device)?.pending()?;
+        self.clock(pending);
+        let output = self.output.as_ref().ok_or(Failure::Device)?;
+        let need = output
+            .capacity()
+            .checked_sub(pending)
+            .ok_or(Failure::Device)?;
+        if self.eof {
+            return Ok(pending > 0);
+        }
+        if need == 0 {
+            return Ok(true);
+        }
+        let count = self.stream.read(&mut self.buffer[..need])?;
+        self.eof = count < need;
+        if count == 0 {
+            return Ok(pending > 0);
+        }
+        if pending == 0 && self.state.playing {
+            self.state.underruns += 1;
+        }
+        let frames = &mut self.buffer[..count];
+        if self.state.volume != 1.0 {
+            for frame in &mut *frames {
+                frame[0] *= self.state.volume;
+                frame[1] *= self.state.volume;
+            }
+        }
+        output.write(frames)?;
+        if self.analyze {
+            monitor.push(frames, pending, self.state.position);
+        }
+        Ok(true)
+    }
+}

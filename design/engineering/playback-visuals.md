@@ -13,6 +13,12 @@
 - `usePodcastPlayback.ts` 通过 `podcastTransport.ts` 暴露产品状态与语义方法。播客自然结束委托 `handleEpisodeEnded`，待播消费以对应音源实际开始为准；守卫统一复用 `src/utils/playbackTransport.ts`。
 - Web Audio 图由 `useAudioEngine.ts` 持有，通过 `AudioEngineHandle` 接入播放控制。跨 hook 共享 ref/state 只创建一次，沿 App 的单向传参和 late-bound ref 接线；修改组合关系先读 [架构地图](architecture.md)。
 
+## 可复用播放核心
+
+- `src-tauri/playback` 是可独立依赖的 Rust 库 `zone-playback`，只依赖 Symphonia 和 Windows API。宿主自行授权曲目、管理队列、选择播放策略和存储，按顺序向同一个 `Player` 提交 `Command`，同时核对音源代次 `key` 和命令序号 `revision`。回复与事件回调在音频线程上执行，只能向宿主投递消息，不能等待 UI、访问数据库或计算频谱。
+- `Stream` 按包读取原采样率浮点 PCM，单声道双路复制，多声道留给兼容路径。跳转先回退预解码，再按样本定位。Windows 输出使用共享模式 WASAPI 事件，位置来自已提交帧数扣除尚未消费的帧数。暂停释放输出，换设备从上次播放位置重建，读完后等待设备缓冲排空。输出线程不依赖前端帧率。
+- 只有订阅分析时才保留短时双声道环形缓冲。宿主按需读取 `Player::spectrum`，其计算在调用方执行。仅分析副本匹配设备混音采样率，FFT 窗口排除输出队列中未播放的样本。频谱字节、单声道和左右声道的 PCM 均方根沿用 Web Audio 的 Blackman 窗、平滑系数、分贝刻度和静音门限。
+
 ## 音频分析与 Canvas 生命周期
 
 - 音乐节拍预分析在音源第一次收到播放请求时并行进行，不阻塞播放。`music_decode_beat_window` 以数据库曲目 ID 定位已登记文件，按打开的文件身份与变更信息核验缓存版本。命中只返回 24 字节头，版本不可用时跳过缓存。未命中最多解码前 30 秒、22050 Hz 单声道，返回同格式头和二进制 PCM。`music_cancel_beat_window` 取消旧请求。节拍计算在 `src/workers/beatAnalysis.worker.ts` 执行，前端只缓存最多 32 个带版本的结果。失败回退到实时分析，不影响播放。播客不得进入此链路。
@@ -109,6 +115,8 @@ MediaElementAudioSource outputs zeroes due to CORS access restrictions
 Zone 借鉴固定格局、素材池分离与转面／淡入时钟。`UIX.renderapi.dll` 中的 `Dx9PointLight2DElement.Generate`、`Dx9BlendElement.Generate` 补齐点光衰减与 Overlay shader 证据；`NowPlayingClips` 的编译资源证实照片片段的 32 秒线性平移／缩放。原生 `UIXrender.dll` 的 Animation 消息分发表、曲线对象虚表与求值函数确认五次 Bezier、归一化指数及 Ease 的分段拼接；窗口初始化、resize 矩阵更新及 BeginScene 上传确认默认全局透视。实际 DX9 shader 字节码与设备常量回读进一步确认未转置的行矩阵 WorldView×Projection，以及 DPI 根布局的 XY-only 缩放；不同 shader 的最终 WVP 可位于 c0–3 或 c4–7，不能把 preshader 输入参数表当作最终 GPU 寄存器映射。显式 Camera 的托管默认 Eye.z=-4／Zn=2 与窗口默认不同，不用它推断未绑定 Camera 的正在播放。稳定打乱、最多 4 个艺术家照片槽、每次转面及淡入完成后再等待下一间隔、暂停／隐藏停转、Canvas 半像素补偿与共享封面 FLIP 都是 Zone 的适配。历史在线照片／心情／简介／社交统计依赖不复刻，照片层使用本地资料；纹理网格与素材不同，不能宣称逐帧像素等价。探索截图、资源哈希和反编译输出保存在本地 `docs/`，不作为其他 checkout 的验证前提。
 
 ## 验证
+
+- `src-tauri/` 下 `cargo test --locked --lib` 同时覆盖应用和独立库。安装含 libmp3lame 和 libvorbis 的 FFmpeg 后，在根目录运行 `node scripts/qa/playback.mjs`，用临时双声道音频验证七种编码、无损逐样本和跳转误差。在允许播放测试音的 Windows 客户端补 `--output`，通过默认设备低音量验证时钟、静音、暂停、恢复、换曲、同设备重建与自然结束。测试不改变系统音量和默认设备，真实热插拔与设备录回单独验证。
 
 - `tests/mosaicPixelLighting.test.mjs` 使用已提交的原版 PS 指令、设备常量、混合状态与 CPU 顶点快照夹具，经独立解释器对照生产点光场及 Destination Overlay。夹具保留原始常量，测试仅替换明示的受控路径位置，色板直接对应捕获常量；不要求其他 checkout 具有本地探索文件。原版稳定墙的两束灯和 Primary alpha 为 1、COLOR0 为白色，设备 RGB 使用 SRCALPHA／INVSRCALPHA，独立 alpha 使用 ONE／ONE，纹理及写出 sRGB 转换关闭。GPU 墙面保留这些混合与中间 RGBA8 边界；Canvas Overlay 仅作不透明墙降级，不推广到照片 shader。
 - `tests/mosaicAmbientLighting.test.mjs` 核对不同灯的原生毫秒循环边界、运行时色板锚点、20 秒选色及 4 秒线性 RGBA、照片光路独立初始化和暂停／减少动态效果；实际组件测试同步覆盖固定网格、一像素 padding 和换封面保持色板。

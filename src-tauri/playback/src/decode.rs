@@ -1,0 +1,260 @@
+use crate::{Failure, Result};
+use std::{fs::File, io::ErrorKind, path::Path};
+use symphonia::core::{
+    audio::SampleBuffer,
+    codecs::{Decoder, CODEC_TYPE_ALAC},
+    errors::Error,
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo},
+    io::MediaSourceStream,
+    probe::Hint,
+    units::TimeBase,
+};
+
+/// Bounded, interleaved stereo source. A mono channel is copied to both speakers.
+/// Other speaker layouts are left to the host's compatible multichannel player.
+pub struct Stream {
+    reader: Box<dyn FormatReader>,
+    decoder: Box<dyn Decoder>,
+    track: u32,
+    time_base: TimeBase,
+    rate: u32,
+    channels: usize,
+    duration: Option<f64>,
+    pcm: Option<SampleBuffer<f32>>,
+    offset: usize,
+    position: u64,
+    eof: bool,
+    sync_vorbis: bool,
+}
+
+impl Stream {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(|_| Failure::Io)?;
+        let metadata = file.metadata().map_err(|_| Failure::Io)?;
+        if !metadata.is_file() {
+            return Err(Failure::Invalid);
+        }
+        let mut hint = Hint::new();
+        if let Some(ext) = path.extension().and_then(|v| v.to_str()) {
+            hint.with_extension(ext);
+            if ext.eq_ignore_ascii_case("m4a") && metadata.len() > 512 * 1024 * 1024 {
+                return Err(Failure::Unsupported);
+            }
+        }
+        let reader = symphonia::default::get_probe()
+            .format(
+                &hint,
+                MediaSourceStream::new(Box::new(file), Default::default()),
+                &FormatOptions {
+                    enable_gapless: true,
+                    ..Default::default()
+                },
+                &Default::default(),
+            )
+            .map_err(|_| Failure::Unsupported)?
+            .format;
+        let track = reader.default_track().ok_or(Failure::Unsupported)?;
+        let params = &track.codec_params;
+        let rate = params
+            .sample_rate
+            .filter(|r| (8_000..=192_000).contains(r))
+            .ok_or(Failure::Unsupported)?;
+        let time_base = params.time_base.unwrap_or(TimeBase::new(1, rate));
+        if time_base.numer == 0 || time_base.denom == 0 {
+            return Err(Failure::Corrupt);
+        }
+        let duration = params
+            .n_frames
+            .filter(|v| *v != 0)
+            .map(|n| n as f64 * time_base.numer as f64 / time_base.denom as f64);
+        let channels = params.channels.map(|v| v.count()).unwrap_or(0);
+        if channels > 2 {
+            return Err(Failure::Unsupported);
+        }
+        if params.codec == CODEC_TYPE_ALAC
+            && params
+                .n_frames
+                .is_some_and(|n| n.saturating_mul(4 * channels.max(1) as u64) > 1024 * 1024 * 1024)
+        {
+            return Err(Failure::Unsupported);
+        }
+        let decoder = symphonia::default::get_codecs()
+            .make(params, &Default::default())
+            .map_err(|_| Failure::Unsupported)?;
+        let mut stream = Self {
+            track: track.id,
+            reader,
+            decoder,
+            rate,
+            time_base,
+            channels,
+            duration,
+            pcm: None,
+            position: 0,
+            offset: 0,
+            eof: false,
+            sync_vorbis: false,
+        };
+        if !stream.refill()? {
+            return Err(Failure::Corrupt);
+        }
+        Ok(stream)
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+    pub fn duration(&self) -> Option<f64> {
+        self.duration
+    }
+    pub fn position(&self) -> u64 {
+        self.position
+    }
+
+    fn refill(&mut self) -> Result<bool> {
+        if self.eof {
+            return Ok(false);
+        }
+        loop {
+            let packet = match self.reader.next_packet() {
+                Ok(p) => p,
+                Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
+                    self.eof = true;
+                    return Ok(false);
+                }
+                Err(_) => return Err(Failure::Corrupt),
+            };
+            if packet.track_id() != self.track {
+                continue;
+            }
+            let signal = self.decoder.decode(&packet).map_err(|_| Failure::Corrupt)?;
+            let spec = *signal.spec();
+            if self.channels == 0 {
+                self.channels = spec.channels.count();
+            }
+            if !(1..=2).contains(&self.channels)
+                || spec.channels.count() != self.channels
+                || spec.rate != self.rate
+            {
+                return Err(Failure::Unsupported);
+            }
+            if signal.frames() == 0 {
+                continue;
+            }
+            if self.sync_vorbis {
+                // A Vorbis decoder primes overlap on the first packet after a reset.
+                // Use the timestamp of the first packet that actually yielded samples.
+                self.position =
+                    (packet.ts() as f64 * self.time_base.numer as f64 * self.rate as f64
+                        / self.time_base.denom as f64)
+                        .round() as u64;
+                self.sync_vorbis = false;
+            }
+            if signal.capacity() > 1_048_576 {
+                return Err(Failure::Corrupt);
+            }
+            if self
+                .pcm
+                .as_ref()
+                .is_none_or(|b| b.capacity() < signal.capacity() * self.channels)
+            {
+                self.pcm = Some(SampleBuffer::new(signal.capacity() as u64, spec));
+            }
+            let buffer = self.pcm.as_mut().unwrap();
+            buffer.copy_interleaved_ref(signal);
+            if !buffer.samples().iter().all(|s| s.is_finite()) {
+                return Err(Failure::Corrupt);
+            }
+            self.offset = 0;
+            return Ok(true);
+        }
+    }
+
+    fn available(&mut self) -> Result<usize> {
+        if self.pcm.as_ref().is_none_or(|b| self.offset >= b.len()) && !self.refill()? {
+            return Ok(0);
+        }
+        Ok((self.pcm.as_ref().unwrap().len() - self.offset) / self.channels)
+    }
+
+    /// Returns frames, never samples. The tail of the destination is untouched at EOF.
+    pub fn read(&mut self, dst: &mut [[f32; 2]]) -> Result<usize> {
+        let mut used = 0;
+        while used < dst.len() {
+            let n = self.available()?.min(dst.len() - used);
+            if n == 0 {
+                break;
+            }
+            let end = self.offset + self.channels * n;
+            let samples = &self.pcm.as_ref().unwrap().samples()[self.offset..end];
+            for (out, input) in dst[used..used + n]
+                .iter_mut()
+                .zip(samples.chunks_exact(self.channels))
+            {
+                *out = [input[0], input[self.channels - 1]];
+            }
+            self.offset = end;
+            self.position += n as u64;
+            used += n;
+        }
+        Ok(used)
+    }
+
+    /// Seek before the target and warm codec history (MP3 reservoir, overlap-add).
+    /// Discard only decoded frames, preserving the exact requested sample boundary.
+    pub fn seek(&mut self, seconds: f64) -> Result<()> {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return Err(Failure::Invalid);
+        }
+        let rate = self.rate as f64;
+        let target = (seconds.min(self.duration.unwrap_or(f64::MAX)) * rate).round() as u64;
+        if target == self.position {
+            return Ok(());
+        }
+        let preroll = target.saturating_sub(self.rate as u64 / 4);
+        let ts = (preroll as f64 * self.time_base.denom as f64
+            / (rate * self.time_base.numer as f64))
+            .floor() as u64;
+        let at = self
+            .reader
+            .seek(
+                SeekMode::Accurate,
+                SeekTo::TimeStamp {
+                    ts,
+                    track_id: self.track,
+                },
+            )
+            .map_err(|_| Failure::Seek)?;
+        // Recreate AAC as reset() does not restore its noise generator and overlap history.
+        if self.decoder.codec_params().codec == symphonia::core::codecs::CODEC_TYPE_AAC {
+            self.decoder = symphonia::default::get_codecs()
+                .make(self.decoder.codec_params(), &Default::default())
+                .map_err(|_| Failure::Unsupported)?;
+        } else {
+            self.decoder.reset();
+        }
+        self.pcm = None;
+        self.offset = 0;
+        self.eof = false;
+        self.position = (at.actual_ts as f64 * self.time_base.numer as f64 * rate
+            / self.time_base.denom as f64)
+            .round() as u64;
+        self.sync_vorbis =
+            self.decoder.codec_params().codec == symphonia::core::codecs::CODEC_TYPE_VORBIS;
+        if self.sync_vorbis {
+            self.refill()?;
+        }
+        if self.position > target {
+            return Err(Failure::Seek);
+        }
+        while self.position < target {
+            let skip = (self.available()? as u64).min(target - self.position);
+            if skip == 0 {
+                return Err(Failure::Seek);
+            }
+            self.position += skip;
+            self.offset += skip as usize * self.channels;
+        }
+        Ok(())
+    }
+}

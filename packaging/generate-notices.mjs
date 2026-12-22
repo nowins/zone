@@ -36,6 +36,8 @@ for (const [location, item] of Object.entries(lock.packages)) {
 }
 for (const pkg of cargo.packages) {
   if (!included.has(pkg.id) || pkg.id === cargo.resolve.root) continue;
+  // The standalone player is first-party. Its dependencies still pass through visit().
+  if (pkg.name === 'zone-playback' && !pkg.source && resolve(pkg.manifest_path) === join(root, 'src-tauri', 'playback', 'Cargo.toml')) continue;
   let texts = licenses(dirname(pkg.manifest_path), pkg.license_file);
   if (!texts.length) texts = (archived[`${pkg.name}@${pkg.version}`] ?? []).map(item => `${item.file}\n来源：${item.source}\n${readFileSync(join(root, 'packaging/licenses', item.file), 'utf8').trim()}`);
   records.push({ name: `Rust: ${pkg.name} ${pkg.version}`, license: pkg.license, url: `${pkg.repository ?? ''}\n对应版本源码：https://crates.io/crates/${pkg.name}/${pkg.version}`, texts });

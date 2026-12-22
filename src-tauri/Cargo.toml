@@ -5,6 +5,11 @@ description = "A Zune-inspired local music player"
 authors = ["Zone"]
 edition = "2021"
 
+[workspace]
+members = ["playback"]
+default-members = [".", "playback"]
+resolver = "2"
+
 [lib]
 name = "zone_player_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -13,6 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.5.1", features = [] }
 
 [dependencies]
+zone-playback = { path = "playback" }
 base64 = "0.22"
 encoding_rs = "0.8"
 feed-rs = "2.4"

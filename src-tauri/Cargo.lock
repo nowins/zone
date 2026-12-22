@@ -6110,6 +6110,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8848ee67ecc8aedbaf3e4122217aff892639231befc6a1b58d29fff4c2cabaa"
 
 [[package]]
+name = "zone-playback"
+version = "0.1.0"
+dependencies = [
+ "symphonia",
+ "windows",
+]
+
+[[package]]
 name = "zone-player"
 version = "1.0.0"
 dependencies = [
@@ -6136,6 +6144,7 @@ dependencies = [
  "tokio",
  "walkdir",
  "windows",
+ "zone-playback",
 ]
 
 [[package]]

@@ -28,7 +28,7 @@ export function selectLayers(files) {
   if (persistence) { recommended.add('artifact'); recommended.add('faults'); }
   if (paths.some(path => /^src\/(views|components|styles|motion)\//.test(path) || path === 'src/styles.css')) recommended.add('visual');
   if (paths.some(path => /useCollection|collectionEntities|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
-  if (paths.some(path => /useAudioEngine|usePlaybackControls|audio_protocol|audio_transcode|system_media/.test(path))) recommended.add('hardware');
+  if (paths.some(path => /useAudioEngine|usePlaybackControls|nativePlayback|src-tauri\/(playback\/|src\/playback\.rs)|audio_protocol|audio_transcode|system_media/.test(path))) recommended.add('hardware');
   if (paths.some(path => /packaging\/(build-|Package\.appxmanifest|test-msix)|src-tauri\/tauri.*\.conf\.json|webview_runtime/.test(path))) recommended.add('installer');
   return { code, rust: paths.some(path => /^src-tauri\//.test(path)), layers: definitions.map(([id, name, environment]) => ({
     id, name, environment, recommended: recommended.has(id), reason: reasons[id] ?? (recommended.has(id) ? '根据差异建议专用验证。' : '本次差异未建议此层。'),
