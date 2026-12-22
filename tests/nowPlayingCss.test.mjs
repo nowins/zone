@@ -158,8 +158,11 @@ test("queue and shared bottom controls follow the compact Zune layout", () => {
   assert.ok(playbackProgressView.includes("zune-progress-time-start"));
   assert.ok(playbackProgressView.includes("zune-progress-time-end"));
   assert.ok(!nowPlayingView.includes("queueAfterCurrent("), "changing songs must not rotate the displayed queue");
-  assert.ok(nowPlayingView.includes("displayedQueue.map("));
-  assert.ok(nowPlayingView.includes('aria-current={item.id === track?.id'));
+  const queue = readFileSync("src/components/NowPlayingQueue.tsx", "utf8");
+  assert.ok(nowPlayingView.includes("<NowPlayingQueue ids={displayedQueue}"));
+  assert.ok(queue.includes('aria-current={item.id === track?.id'));
+  assert.ok(queue.includes("useCollectionRows("));
+  assert.ok(!nowPlayingView.includes("displayedQueue.map("));
   assert.ok(nowPlayingView.includes("useState(true)"), "queue should be expanded on first entry");
   assert.ok(!nowPlayingView.includes("orderedQueue.slice("), "collapsed queue preserves the same items and order");
   assert.ok(nowPlayingView.includes("<Presence show={queueOpen}"), "queue toggles the entire panel with an exit transition");

@@ -3,7 +3,9 @@ import { flushSync } from "react-dom";
 import { useEntranceCompletion } from "../hooks/useEntranceCompletion";
 import { useNowPlayingFullscreen } from "../hooks/useNowPlayingFullscreen";
 import { useEvent } from "../hooks/useEvent";
-import { ArrowLeft, AudioLines, Heart } from "lucide-react";
+import { NowPlayingQueue } from "../components/NowPlayingQueue";
+import { NOW_PLAYING_WALL_TILE_COUNT } from "../utils/nowPlayingWall";
+import { ArrowLeft, Heart } from "lucide-react";
 import { AudioGlowCanvas } from "../components/AudioGlowCanvas";
 import { Cover } from "../components/Cover";
 import { LyricsStage } from "../components/LyricsStage";
@@ -31,7 +33,7 @@ export function NowPlayingView({
   collectionIndex,
   track,
   tracks,
-  queue,
+  queueIds,
   isPlaying,
   playbackClock,
   progress,
@@ -57,8 +59,8 @@ export function NowPlayingView({
 }: {
   track: Track | null;
   tracks: Track[];
-  collectionIndex?: CollectionIndex;
-  queue: Track[];
+  collectionIndex: CollectionIndex;
+  queueIds: string[];
   isPlaying: boolean;
   playbackClock: () => number;
   progress: number;
@@ -98,18 +100,14 @@ export function NowPlayingView({
   const queuePanelRef = useRef<HTMLElement | null>(null);
   const pointerHeld = useRef(false);
   const previousTrackIdRef = useRef(track?.id ?? null);
-  const displayedQueue = useMemo(() => queue.length ? queue : track ? [track] : [], [queue, track]);
-  const playQueueItem = useEvent((item: Track) => item.id === track?.id ? onPlayPause() : onPlay(item, queue));
-  const queueRows = useMemo(() => displayedQueue.map((item, index) => (
-    <button key={`${item.id}-${index}`} className={item.id === track?.id ? "now-panel-current" : undefined}
-      aria-current={item.id === track?.id ? "true" : undefined} onClick={() => playQueueItem(item)}>
-      <div className="queue-row">
-        <AudioLines size={16} aria-hidden="true" style={{ visibility: item.id === track?.id ? "visible" : "hidden" }} />
-        <strong>{item.title}</strong>
-      </div>
-      <span>{item.artist}</span>
-    </button>
-  )), [displayedQueue, track?.id, playQueueItem]);
+  const { trackById } = collectionIndex;
+  const queue = useMemo(() => queueIds.every(id => trackById.has(id))
+    ? queueIds : queueIds.filter(id => trackById.has(id)), [queueIds, trackById]);
+  const displayedQueue = useMemo(() => queue.length ? queue : track ? [track.id] : [], [queue, track?.id]);
+  const wallQueue = useMemo(() => queue.slice(0, NOW_PLAYING_WALL_TILE_COUNT).map(id => trackById.get(id)!),
+    [queue, trackById]);
+  const playQueueItem = useEvent((item: Track) => item.id === track?.id
+    ? onPlayPause() : onPlay(item, queue.map(id => trackById.get(id)!)));
   const lyricsOpen = surfaceMode === "lyrics" && Boolean(track);
   const queueOpen = !lyricsOpen && queueVisible;
   const lyrics = useLyrics(track, duration);
@@ -257,15 +255,7 @@ export function NowPlayingView({
     queuePanelRef.current = panel;
     if (!panel) return;
     panel.toggleAttribute("inert", !queueOpen || chromeMode === "immersive");
-    const list = panel.querySelector<HTMLElement>(".now-panel-tracks");
-    const current = list?.querySelector<HTMLElement>('[aria-current="true"]');
-    if (!list || !current || !queueOpen) return;
-    const viewport = list.getBoundingClientRect();
-    const row = current.getBoundingClientRect();
-    // Keep the queue order and scroll position; reveal only an offscreen row.
-    if (row.top < viewport.top) list.scrollTop += row.top - viewport.top;
-    else if (row.bottom > viewport.bottom) list.scrollTop += row.bottom - viewport.bottom;
-  }, [track?.id, queueOpen]);
+  }, [queueOpen, chromeMode]);
 
   useLayoutEffect(() => {
     queuePanelRef.current?.toggleAttribute("inert", !queueOpen || chromeMode === "immersive");
@@ -351,7 +341,7 @@ export function NowPlayingView({
         collectionIndex={collectionIndex}
         tracks={tracks}
         activeTrack={track}
-        queue={queue}
+        queue={wallQueue}
         isPlaying={isPlaying && !artistOpaque}
         onInitialRevealStart={handleInitialWallRevealStart}
       />
@@ -398,18 +388,7 @@ export function NowPlayingView({
           aria-label="正在播放列表"
           aria-hidden={!queueOpen || chromeMode === "immersive"}
         >
-          <div className="now-panel-tracks">
-            {displayedQueue.length === 0 ? (
-              <div className="now-panel-empty">
-                <strong>暂无播放</strong>
-                <span>请选择一首歌曲</span>
-              </div>
-            ) : null}
-
-            <div className="now-panel-upcoming">
-              {queueRows}
-            </div>
-          </div>
+          <NowPlayingQueue ids={displayedQueue} tracks={trackById} track={track} open={queueOpen} onPlay={playQueueItem} />
 
           <button className="save-queue" onClick={openSaveDialog} disabled={queue.length === 0}>
             另存为播放列表

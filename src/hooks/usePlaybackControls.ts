@@ -255,7 +255,8 @@ export function usePlaybackControls({
     [baseQueueIds, shuffle, shuffleOrder],
   );
 
-  const activePlaybackIndex = playbackQueueIds.indexOf(activeTrackId ?? "");
+  const activePlaybackIndex = useMemo(() => playbackQueueIds.indexOf(activeTrackId ?? ""),
+    [playbackQueueIds, activeTrackId]);
   const canMovePrevious = !activePodcastEpisode && Boolean(activeTrack) && (
     repeat === "all" ? playbackQueueIds.length > 1 : activePlaybackIndex > 0
   );

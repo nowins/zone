@@ -52,7 +52,16 @@ async function fixture(queue = tracks, { settle = true } = {}) {
     progress: 10, duration: 300, shuffle: false, repeat: "off", isFavorite: false, volume: 0.5,
     onBack: noop, onPlay: track => played.push(track.id), onPlayPause: noop, onToggleFavorite: noop,
     onPrevious: noop, onNext: noop, onSeek: noop, onShuffle: noop, onRepeat: noop, onVolume: noop, onSaveQueueAsPlaylist: noop };
-  const render = async patch => { props = { ...props, ...patch }; await act(() => root.render(React.createElement(React.StrictMode, null, React.createElement(NowPlayingView, props)))); };
+  let source;
+  const render = async patch => {
+    props = { ...props, ...patch };
+    if (source !== props.queue) {
+      source = props.queue;
+      props.collectionIndex = { trackById: new Map(source.map(item => [item.id, item])) };
+      props.queueIds = source.map(item => item.id);
+    }
+    await act(() => root.render(React.createElement(React.StrictMode, null, React.createElement(NowPlayingView, props))));
+  };
   const advance = async ms => act(() => {
     const end = time + ms;
     while (true) {
@@ -126,6 +135,45 @@ test("idle chrome becomes inert, wakes from document keys and preserves the moun
   } finally { await env.close(); }
 });
 
+test("large playback queues preserve position, focus and full ordered actions with bounded DOM", async () => {
+  for (const size of [429, 10000, 100000]) {
+    const queue = Array.from({ length: size }, (_, i) => ({ ...tracks[0], id: String(i), title: "歌曲 " + i }));
+    const start = performance.now();
+    const env = await fixture(queue);
+    try {
+      const list = document.querySelector(".now-panel-tracks");
+      const rows = () => [...list.querySelectorAll("button")];
+      const button = i => list.querySelector(`[aria-posinset="${i + 1}"] button`);
+      const current = Math.floor(size / 2);
+      assert.ok(rows().length <= 20);
+      console.log(`queue ${size}: ${rows().length} buttons, ${list.querySelectorAll("*").length} nodes, ${(performance.now()-start).toFixed(1)}ms including fixture`);
+      assert.equal(button(0).parentElement.getAttribute("aria-setsize"), String(size));
+      const focused = button(4);
+      await act(() => focused.focus());
+      list.scrollTop = current * 56;
+      await env.event(list, "scroll");
+      assert.equal(document.activeElement, focused);
+      assert.ok(button(3) && button(5), "Tab and Shift+Tab can reach adjacent items");
+      assert.equal(button(current).querySelector("strong").textContent, queue[current].title);
+      const scroll = list.scrollTop;
+      await env.render({ track: queue[current] });
+      assert.equal(list.scrollTop, scroll);
+      assert.equal(button(current).getAttribute("aria-current"), "true");
+      await env.render({ track: queue[size - 2] });
+      assert.ok(list.scrollTop > scroll);
+      assert.equal(button(size - 2).getAttribute("aria-current"), "true");
+      assert.equal(document.activeElement, focused, "a source change never steals keyboard focus");
+      assert.ok(rows().length <= 24);
+      const calls = [];
+      await env.render({ onPlay: (item, source) => calls.push([item, source]) });
+      await env.event(button(size - 1), "click");
+      assert.equal(calls[0][0], queue[size - 1]);
+      assert.equal(calls[0][1].length, size);
+      assert.ok(calls[0][1].every((item, i) => item === queue[i]));
+    } finally { await env.close(); }
+  }
+});
+
 test("progress updates reuse long queue elements while handlers keep current playback behavior", async () => {
   let iconRenders = 0;
   const original = AudioLines.render;
@@ -134,6 +182,7 @@ test("progress updates reuse long queue elements while handlers keep current pla
   const env = await fixture(queue);
   try {
     const rows = [...document.querySelectorAll('.now-panel-upcoming button')];
+    assert.ok(rows.length <= 24, `mounted ${rows.length} buttons for a 300-row queue`);
     const calls = [];
     iconRenders = 0;
     for (let progress = 20; progress < 25; progress++) await env.render({ progress,

@@ -310,10 +310,7 @@ export default function App() {
     setPlayHistory,
     podcast: podcastTransport,
   });
-  const playbackQueueTracks = useMemo(() => playbackQueueIds.flatMap(id => {
-    const track = collectionIndex.trackById.get(id);
-    return track ? [track] : [];
-  }), [playbackQueueIds, collectionIndex]);
+
   // Late-bound: podcast domain calls arm/seek/toggle without a circular hook import.
   playbackControlsRef.current = {
     seek,
@@ -1295,7 +1292,7 @@ export default function App() {
               collectionIndex={collectionIndex}
               track={activeTrack}
               tracks={tracks}
-              queue={playbackQueueTracks}
+              queueIds={playbackQueueIds}
               isPlaying={isPlaying}
               playbackClock={() => audioRef.current?.currentTime ?? progress}
               progress={progress}
