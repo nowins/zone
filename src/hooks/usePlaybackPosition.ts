@@ -1,4 +1,5 @@
-import { useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
+import { isDocumentVisible, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 
 export type PlaybackPosition = {
   read: () => number;
@@ -24,9 +25,26 @@ export function createPlaybackPosition() {
   };
 }
 
-const noSubscription = () => () => {};
+export function usePlaybackPosition(
+  position: number | PlaybackPosition,
+  consumer: "display" | "transport" = "display",
+) {
+  const source = typeof position === "number" ? null : position;
+  const subscribe = useCallback((notify: () => void) => {
+    if (!source) return () => {};
+    if (consumer === "transport" || typeof document === "undefined") return source.subscribe(notify);
 
-export function usePlaybackPosition(position: number | PlaybackPosition) {
+    // Only presentation sleeps. On show, read the latest audio position once.
+    const refresh = () => { if (isDocumentVisible()) notify(); };
+    const unsubscribe = source.subscribe(refresh);
+    document.addEventListener("visibilitychange", refresh);
+    document.addEventListener(WINDOW_VISIBILITY_EVENT, refresh);
+    return () => {
+      unsubscribe();
+      document.removeEventListener("visibilitychange", refresh);
+      document.removeEventListener(WINDOW_VISIBILITY_EVENT, refresh);
+    };
+  }, [source, consumer]);
   const read = typeof position === "number" ? () => position : position.read;
-  return useSyncExternalStore(typeof position === "number" ? noSubscription : position.subscribe, read, read);
+  return useSyncExternalStore(subscribe, read, read);
 }

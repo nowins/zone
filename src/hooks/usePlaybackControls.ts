@@ -185,7 +185,7 @@ export function usePlaybackControls({
   const [positionSource] = useState(createPlaybackPosition);
   const setProgress = positionSource.set;
   const observePosition = activePodcastEpisode || subscribeToMusicProgress;
-  const progress = usePlaybackPosition(observePosition ? positionSource : positionSource.read());
+  const progress = usePlaybackPosition(observePosition ? positionSource : positionSource.read(), "transport");
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.8);
   const [shuffle, setShuffle] = useState(false);

@@ -252,6 +252,9 @@ export async function checkMusicResources({
   assert.equal(playing.paused, false);
   assert.ok(playing.seconds - hidden.seconds >= 1.5, "audio advances in the tray");
   assert.equal(playing.passes, hidden.passes, "a hidden window must not redraw the glow canvas");
+  assert.equal(playing.bar, hidden.bar, "hidden playback must not repaint the progress input");
+  assert.ok(Math.abs(metrics.tray.shown.bar - metrics.tray.shown.seconds) < 1,
+    "showing the window must catch up to the actual audio position");
   await toggle(false);
   metrics.windowRecovery = true;
   await closeNormally();

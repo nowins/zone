@@ -340,6 +340,26 @@ test("tray controls stay attached through real progress events and invoke only t
   await settleSaves();
   assert.equal(saved().length, before + 1, "paused seeks are debounced");
   assert.equal(saved().at(-1).args.playback.positionSeconds, 48.75);
+
+  await fire();
+  await act(() => new Promise(resolve => setTimeout(resolve, 1050)));
+  const setVisible = visible => act(async () => {
+    document.documentElement.dataset.zoneWindowVisible = String(visible);
+    document.dispatchEvent(new window.Event("zone-window-visibility"));
+  });
+  await setVisible(false);
+  const old = quick.getAttribute("aria-valuenow");
+  window.zoneCommits = {};
+  for (let i = 0; i < 24; i++) {
+    await act(async () => { audio.currentTime = 55 + i / 4; audio.dispatchEvent(new Event("timeupdate")); });
+  }
+  assert.equal(window.zoneCommits.PlaybackProgress ?? 0, 0, "hidden time updates require no UI commits");
+  assert.equal(quick.getAttribute("aria-valuenow"), old);
+  assert.equal(env.calls.filter(call => call.command === "update_system_media_timeline").at(-1).args.positionSeconds, 55);
+  await setVisible(true);
+  assert.equal(window.zoneCommits.PlaybackProgress, 1);
+  assert.equal(quick.getAttribute("aria-valuenow"), "60.75");
+  assert.equal(document.querySelector(".zune-progress input").value, "60.75");
 });
 
 test("restoration is read-only and a user edit writes only the affected state", async t => {
