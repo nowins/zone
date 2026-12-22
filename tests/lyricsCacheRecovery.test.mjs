@@ -14,11 +14,59 @@ await build({ entryPoints: ["src/hooks/useLyrics.ts"], outfile: ".tmp/lyrics-cac
     builder.onLoad({ filter: /.*/, namespace: "fixture" }, args => ({ loader: "js", contents: args.path === "providers"
       ? "export const searchLyricsProviders = async () => globalThis.lyricsFixture.search(); export const getLyricsCandidateSource = async candidate => globalThis.lyricsFixture.source(candidate);"
       : args.path === "settings" ? "export const useLyricsProviderSettings = () => ({configs:[{id:'qq',enabled:true,priority:10,timeoutMs:8000}]});"
-      : "export const invoke = async () => null;" }));
+      : "export const invoke = async (name, args) => globalThis.lyricsFixture.local?.(name, args) ?? null;" }));
   } }] });
 const { useLyrics } = await import("../.tmp/lyrics-cache-recovery/hook.js");
 const track = { id: "one", title: "曲目", artist: "歌手", album: "专辑", path: "one.mp3", duration_seconds: 120 };
 const candidate = { id: "qq:one", providerId: "qq", providerName: "QQ", title: "曲目", artist: "歌手", score: { total: 100 } };
+
+test("duration changes share only in-flight local lyric reads while retry and track changes replace them", async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: "https://zone.test" });
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.getElementById("root"));
+  const pending = [];
+  let state, searches = 0;
+  globalThis.lyricsFixture = {
+    local: (name, args) => new Promise((resolve, reject) => pending.push({ name, args, resolve, reject })),
+    search: () => { searches++; return { candidates: [], errors: [], outcomes: [] }; },
+  };
+  function Fixture({ item, duration }) { state = useLyrics(item, duration); return null; }
+  const render = (item, duration) => act(async () => root.render(React.createElement(Fixture, { item, duration })));
+  const sidecar = { source_id: "two.lrc", origin: "sidecar", format_hint: "lrc", label: "two.lrc", content: "[00:01.00]第二首", is_manual: false };
+  try {
+    await render(track, 120);
+    await render(track, 120.5);
+    assert.equal(pending.length, 1, "metadata duration update during load");
+    assert.equal(pending[0].name, "load_local_lyrics");
+    assert.deepEqual(pending[0].args, { trackPath: track.path, manualPath: null });
+    await act(async () => state.retry());
+    assert.equal(pending.length, 2);
+    const second = { ...track, id: "two", path: "two.mp3" };
+    await render(second, 121);
+    assert.equal(pending[2].args.trackPath, second.path);
+    await act(async () => pending[0].resolve(null));
+    await render(second, 122);
+    assert.equal(pending.length, 3);
+    await act(async () => pending[2].resolve(sidecar));
+    assert.equal(state.document.sourceId, sidecar.source_id);
+    assert.equal(JSON.parse(localStorage.getItem("zone-local-lyrics-v1")).cache.two.duration, 122);
+    await act(async () => pending[1].resolve({ ...sidecar, source_id: "one.lrc" }));
+    assert.equal(state.document.sourceId, sidecar.source_id);
+    await render(second, 123);
+    assert.equal(pending.length, 4, "completed reads never mask changes on disk");
+    await act(async () => pending[3].reject(new Error("read failed")));
+    assert.equal(state.status, "error");
+    await render(second, 124);
+    assert.equal(pending.length, 5, "failed reads must be released");
+    await act(async () => pending[4].resolve(sidecar));
+    assert.equal(state.status, "ready");
+    assert.equal(searches, 0);
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const key of ["window", "document", "localStorage", "lyricsFixture", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+  }
+});
 
 test("remote cache expires genuine misses and rejects invalid clocks", () => {
   const now = 1000000000;

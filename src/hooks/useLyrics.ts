@@ -110,6 +110,12 @@ export function useLyrics(track: Track | null, duration: number) {
   const [store, setStore] = useState<LyricsStore>(readLyricsStore);
   const [timingStore, setTimingStore] = useState<LyricsTimingStore>(readLyricsTimingStore);
   const [reloadToken, setReloadToken] = useState(0);
+  const pendingLocalRef = useRef<{
+    track: Track;
+    manualPath: string | undefined;
+    reloadToken: number;
+    request: Promise<LocalLyricsSource | null>;
+  } | null>(null);
   const forceRemoteTrackRef = useRef<string | null>(null);
   const manualSearchControllerRef = useRef<AbortController | null>(null);
   const queryRef = useRef<LyricsQuery | null>(null);
@@ -154,6 +160,7 @@ export function useLyrics(track: Track | null, duration: number) {
   activeTrackIdRef.current = track?.id;
 
   useEffect(() => {
+    if (pendingLocalRef.current?.track !== track) pendingLocalRef.current = null;
     if (!track || !query) {
       setState({ status: "idle", document: null, isManual: false, isDemo: false });
       setOnlineSearch({ status: "idle", candidates: [], errors: [], providers: [], attempt: 0 });
@@ -255,10 +262,22 @@ export function useLyrics(track: Track | null, duration: number) {
           setStore((current) => persistLyricsStore(removeProviderBinding(current, track.id)));
         }
 
-        const localSource = await invoke<LocalLyricsSource | null>("load_local_lyrics", {
-          trackPath: track.path,
-          manualPath: manualPath ?? null,
-        });
+        // The audio duration may settle while Rust is still reading the same
+        // file. Share that read, never the parsed document or a completed read.
+        let pending = pendingLocalRef.current;
+        if (!pending || pending.track !== track || pending.manualPath !== manualPath || pending.reloadToken !== reloadToken) {
+          const request = invoke<LocalLyricsSource | null>("load_local_lyrics", {
+            trackPath: track.path,
+            manualPath: manualPath ?? null,
+          });
+          pending = { track, manualPath, reloadToken, request };
+          pendingLocalRef.current = pending;
+          const release = () => {
+            if (pendingLocalRef.current?.request === request) pendingLocalRef.current = null;
+          };
+          void request.then(release, release);
+        }
+        const localSource = await pending.request;
         if (stale) return;
         if (localSource) {
           presentSource(localSource);
