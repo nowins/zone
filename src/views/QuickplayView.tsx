@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import { usePlaybackPosition, type PlaybackPosition } from "../hooks/usePlaybackPosition";
 import type { MouseEvent } from "react";
 import { ChevronLeft, ChevronRight, Play } from "lucide-react";
 import { Button } from "../components/Button";
@@ -31,6 +32,19 @@ import type {
   ViewMode,
 } from "../types";
 
+
+function ResumeProgress({ position, duration }: { position: number | PlaybackPosition; duration: number }) {
+  const value = usePlaybackPosition(position);
+  const progress = Number.isFinite(value) ? Math.max(0, Math.min(value, duration)) : 0;
+  return (
+    <div className="quick-resume-progress"
+      role="progressbar" aria-label="当前歌曲播放进度" aria-valuemin={0} aria-valuemax={duration} aria-valuenow={progress}
+      aria-valuetext={`${formatTime(progress)} / ${formatTime(duration)}`}>
+      <span className="quick-resume-track" aria-hidden="true"><span style={{ width: `${progress / duration * 100}%` }} /></span>
+      <span className="quick-resume-time" aria-hidden="true">{formatTime(progress)} <span>/ {formatTime(duration)}</span></span>
+    </div>
+  );
+}
 
 export function QuickplayView({
   animateEntrance = true,
@@ -67,7 +81,7 @@ export function QuickplayView({
   artists: ArtistGroup[];
   playlists: Playlist[];
   activeTrack: Track | null;
-  progress?: number;
+  progress?: number | PlaybackPosition;
   duration?: number;
   historyIds: string[];
   activity: TrackActivityMap;
@@ -110,7 +124,6 @@ export function QuickplayView({
   const continueTitle = continueTrack?.title ?? continueItem?.title ?? "";
   const continueSubtitle = continueTrack?.artist ?? continueItem?.subtitle ?? "";
   const continueDuration = continueTrack ? (duration > 0 ? duration : continueTrack.duration_seconds ?? 0) : 0;
-  const continueProgress = Number.isFinite(progress) ? Math.max(0, Math.min(progress, continueDuration)) : 0;
   const recentAlbums = useMemo(() => {
     const items = autoBlocks.find((block) => block.id === "recentAdded")?.items ?? [];
     return items.flatMap((item) => {
@@ -413,12 +426,8 @@ export function QuickplayView({
                 <strong>{continueTitle}</strong>
                 <span>{continueSubtitle}</span>
               </button>
-              {continueTrack && Number.isFinite(continueDuration) && continueDuration > 0 && <div className="quick-resume-progress"
-                role="progressbar" aria-label="当前歌曲播放进度" aria-valuemin={0} aria-valuemax={continueDuration} aria-valuenow={continueProgress}
-                aria-valuetext={`${formatTime(continueProgress)} / ${formatTime(continueDuration)}`}>
-                <span className="quick-resume-track" aria-hidden="true"><span style={{ width: `${continueProgress / continueDuration * 100}%` }} /></span>
-                <span className="quick-resume-time" aria-hidden="true">{formatTime(continueProgress)} <span>/ {formatTime(continueDuration)}</span></span>
-              </div>}
+              {continueTrack && Number.isFinite(continueDuration) && continueDuration > 0
+                && <ResumeProgress position={progress} duration={continueDuration} />}
               </div>
             </div>
         </article>

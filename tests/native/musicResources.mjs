@@ -108,7 +108,15 @@ export async function checkMusicResources({
   await toggle(true);
   await until(() => script(() => document.querySelector("audio").currentTime >= 65), "One minute of playback", 80000);
   metrics.checkpoints = writes();
+  metrics.clock = await script(() => ({
+    audio: document.querySelector("audio").currentTime,
+    bar: Number(document.querySelector(".zune-progress input").value),
+    resume: Number(document.querySelector(".quick-resume-progress").getAttribute("aria-valuenow")),
+  }));
   await save();
+  for (const position of [metrics.clock.bar, metrics.clock.resume]) {
+    assert.ok(Math.abs(position - metrics.clock.audio) < 1, "both progress indicators follow the playing audio");
+  }
   const { playback_state: positions, play_sessions: sessions, ...unexpected } = metrics.checkpoints;
   assert.ok(positions >= 11, "five-second checkpoints remain durable");
   assert.equal(sessions, 1);

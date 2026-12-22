@@ -51,6 +51,7 @@ import {
   musicStopRadioSession,
   musicUpsertRadioSession,
 } from "../app/musicLibraryApi";
+import { createPlaybackPosition, usePlaybackPosition } from "./usePlaybackPosition";
 import { scheduleBackgroundTask } from "../utils/backgroundTask";
 import type { AudioEngineHandle } from "./useAudioEngine";
 import type {
@@ -113,6 +114,7 @@ type UsePlaybackControlsParams = {
   tracks: Track[];
   restored: boolean;
   persistenceReady?: boolean;
+  subscribeToMusicProgress?: boolean;
   setTrackActivity: React.Dispatch<React.SetStateAction<TrackActivityMap>>;
   getSmartDjContext?: () => SmartDjContext;
   activeTrackId: string | null;
@@ -132,6 +134,7 @@ export function usePlaybackControls({
   tracks,
   restored,
   persistenceReady = true,
+  subscribeToMusicProgress = true,
   setTrackActivity,
   getSmartDjContext,
   activeTrackId,
@@ -179,7 +182,10 @@ export function usePlaybackControls({
   const activeAudioSourceKeyRef = useRef<string | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
-  const [progress, setProgress] = useState(0);
+  const [positionSource] = useState(createPlaybackPosition);
+  const setProgress = positionSource.set;
+  const observePosition = activePodcastEpisode || subscribeToMusicProgress;
+  const progress = usePlaybackPosition(observePosition ? positionSource : positionSource.read());
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.8);
   const [shuffle, setShuffle] = useState(false);
@@ -922,7 +928,7 @@ export function usePlaybackControls({
     if (baseQueueIds.length === 0) return { kind: "empty" };
     if (delta === 1 && reason === "user") recordSkipIfEligible();
     if (delta === -1 && reason === "user") {
-      const currentTime = audioRef.current?.currentTime ?? progress;
+      const currentTime = audioRef.current?.currentTime ?? positionSource.read();
       if (resolvePreviousAction(currentTime, adaptivePrevious) === "restart" && activeTrackId) {
         restartCurrentPlayback();
         return { kind: "restart", trackId: activeTrackId };
@@ -1110,7 +1116,7 @@ export function usePlaybackControls({
     const currentPosition = Number.isFinite(audio.currentTime)
       ? Math.max(0, audio.currentTime)
       : 0;
-    const resumePosition = currentPosition > 0 ? currentPosition : progress;
+    const resumePosition = currentPosition > 0 ? currentPosition : positionSource.read();
     const sourceKey = activeAudioSourceKeyRef.current;
     const playAttempt = audioPlayAttemptRef.current + 1;
     audioPlayAttemptRef.current = playAttempt;
@@ -1168,6 +1174,7 @@ export function usePlaybackControls({
     isPlaying,
     setIsPlaying,
     progress,
+    positionSource,
     setProgress,
     duration,
     setDuration,

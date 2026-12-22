@@ -11,6 +11,20 @@ await build({ entryPoints: ["src/App.tsx", "src/components/StartupView.tsx", "sr
   bundle: true, packages: "external", format: "esm", platform: "browser", logLevel: "silent",
   define: { "import.meta.env.DEV": "false", __ZONE_BUILD_ID__: '"test"', __ZONE_RELEASE_LINKS__: "{}" },
   plugins: [{ name: "native-host", setup(builder) {
+    // Count committed work, including memoized children, inside the real StrictMode tree.
+    builder.onLoad({ filter: /[\\/](App|Cover|PlayerBar|QuickplayView|PlaybackProgress)\.tsx$/ }, ({ path }) => {
+      const name = path.split(/[\\/]/).at(-1).split(".")[0];
+      const code = readFileSync(path, "utf8");
+      const start = code.indexOf("function " + name + "(");
+      const at = code.indexOf(") {", start) + 3;
+      assert.ok(start >= 0 && at >= 3, "missing test probe for " + name);
+      const probe = `recordCommit(() => {
+        const commits = window.zoneCommits;
+        if (commits) commits.${name} = (commits.${name} ?? 0) + 1;
+      });`;
+      return { loader: "tsx", contents: 'import { useLayoutEffect as recordCommit } from "react";\n'
+        + code.slice(0, at) + probe + code.slice(at) };
+    });
     builder.onResolve({ filter: /^@tauri-apps\/api\// }, args => ({ path: args.path, namespace: "native-host" }));
     builder.onLoad({ filter: /.*/, namespace: "native-host" }, () => ({ contents: `
       export const invoke = (command, args) => window.zoneInvoke(command, args);
@@ -297,13 +311,35 @@ test("tray controls stay attached through real progress events and invoke only t
   await act(async () => audio.dispatchEvent(new Event("loadedmetadata")));
   await fire();
   assert.equal(plays, 1);
+  await act(() => new Promise(resolve => setTimeout(resolve, 1050)));
+  const timelineBefore = env.calls.filter(call => call.command === "update_system_media_timeline").length;
+  window.zoneCommits = {};
   for (let i = 0; i < 24; i++) {
     await act(async () => { audio.currentTime = 43 + i / 4; audio.dispatchEvent(new Event("timeupdate")); });
   }
+  assert.deepEqual(window.zoneCommits, { PlaybackProgress: 24 });
+  const quick = document.querySelector(".quick-resume-progress");
+  assert.equal(quick.getAttribute("aria-valuenow"), "48.75");
+  assert.equal(document.querySelector('.zune-progress input').value, "48.75");
+  const timeline = env.calls.filter(call => call.command === "update_system_media_timeline");
+  assert.ok(timeline.length > timelineBefore);
+  assert.equal(timeline[timelineBefore].args.positionSeconds, 43);
+  await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight" })));
+  assert.equal(audio.currentTime, 53.75);
+  assert.equal(quick.getAttribute("aria-valuenow"), "53.75");
   await fire();
   assert.equal(paused, true);
   assert.equal(plays, 1);
   assert.equal(window.zoneTrayBinds - initial, 0);
+  await settleSaves();
+  const saved = () => env.calls.filter(call => call.command === "music_save_playback_state");
+  const before = saved().length;
+  for (const key of ["ArrowLeft", "ArrowLeft", "ArrowRight"]) {
+    await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", { key })));
+  }
+  await settleSaves();
+  assert.equal(saved().length, before + 1, "paused seeks are debounced");
+  assert.equal(saved().at(-1).args.playback.positionSeconds, 48.75);
 });
 
 test("restoration is read-only and a user edit writes only the affected state", async t => {

@@ -235,6 +235,7 @@ export default function App() {
     isPlaying,
     setIsPlaying,
     progress,
+    positionSource,
     duration,
     volume,
     setVolume,
@@ -281,6 +282,7 @@ export default function App() {
     hasEpisodeStartedOnDevice,
   } = usePlaybackControls({
     persistenceReady: libraryPersistenceReady,
+    subscribeToMusicProgress: compactMode.active,
     audioRef,
     showActionNotice,
     audioEngineRef,
@@ -569,10 +571,18 @@ export default function App() {
         if (import.meta.env.DEV) console.warn("[library] save playback state failed", error);
       });
     };
-    const timer = window.setTimeout(savePlayback, 250);
+    let timer = window.setTimeout(savePlayback, 250);
+    const unsubscribe = !isPlaying && !activePodcastEpisode ? positionSource.subscribe(() => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(savePlayback, 250);
+    }) : undefined;
     const checkpoint = isPlaying && !activePodcastEpisode ? window.setInterval(savePlayback, 5000) : null;
-    return () => { window.clearTimeout(timer); if (checkpoint !== null) window.clearInterval(checkpoint); };
-  }, [restored, libraryPersistenceReady, clearingLibrary, activeTrackId, queue, playHistory, volume, shuffle, repeat, selectedPlaylistId, isPlaying, activePodcastEpisode?.episodeId, isPlaying || activePodcastEpisode ? null : progress]);
+    return () => {
+      unsubscribe?.();
+      window.clearTimeout(timer);
+      if (checkpoint !== null) window.clearInterval(checkpoint);
+    };
+  }, [restored, libraryPersistenceReady, clearingLibrary, activeTrackId, queue, playHistory, volume, shuffle, repeat, selectedPlaylistId, isPlaying, activePodcastEpisode?.episodeId, positionSource]);
 
   useEffect(() => {
     if (!restored || !libraryPersistenceReadyRef.current) return;
@@ -803,10 +813,11 @@ export default function App() {
     },
     onVolumeUp: () => setVolume((value) => Math.min(1, Number((value + 0.05).toFixed(2)))),
     onVolumeDown: () => setVolume((value) => Math.max(0, Number((value - 0.05).toFixed(2)))),
-    onSeekLeft: () => seek(Math.max(0, progress - 5)),
+    onSeekLeft: () => seek(Math.max(0, positionSource.read() - 5)),
     onSeekRight: () => {
-      const total = duration > 0 ? duration : progress + 5;
-      seek(Math.min(total, progress + 5));
+      const current = positionSource.read();
+      const total = duration > 0 ? duration : current + 5;
+      seek(Math.min(total, current + 5));
     },
     onDislikeSmartDj: () => {
       if (!activePodcastEpisode) dislikeSmartDjTrack();
@@ -821,7 +832,7 @@ export default function App() {
       ? podcastQueue.some((item) => item.episode.id !== activePodcastEpisode.episodeId)
       : canMoveNext,
     duration,
-    position: progress,
+    position: activePodcastEpisode ? progress : positionSource,
     isFavorite: activePodcastEpisode ? Boolean(activePodcastEpisode.saved) : isActiveTrackFavorite,
     onPlay: () => {
       if (audioRef.current?.paused) togglePlay();
@@ -884,7 +895,7 @@ export default function App() {
       <PlayerBar
         track={activeTrack}
         isPlaying={isPlaying}
-        progress={progress}
+        progress={positionSource}
         duration={duration}
         volume={volume}
         shuffle={shuffle}
@@ -1107,7 +1118,7 @@ export default function App() {
             playlists={playlists}
             activeTrack={activeTrack}
             historyIds={playHistory}
-            progress={progress}
+            progress={positionSource}
             duration={duration}
             activity={trackActivity}
             favoriteTrackIds={favoriteTrackIds}
@@ -1238,8 +1249,8 @@ export default function App() {
               tracks={tracks}
               queueIds={playbackQueueIds}
               isPlaying={isPlaying}
-              playbackClock={() => audioRef.current?.currentTime ?? progress}
-              progress={progress}
+              playbackClock={() => audioRef.current?.currentTime ?? positionSource.read()}
+              progress={positionSource}
               duration={duration}
               shuffle={shuffle}
               repeat={repeat}

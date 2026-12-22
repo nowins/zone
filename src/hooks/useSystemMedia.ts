@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import type { PlaybackPosition } from "./usePlaybackPosition";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 type SystemMediaCommand = {
@@ -28,7 +29,7 @@ type SystemMediaOptions = SystemMediaCallbacks & {
   canPrevious: boolean;
   canNext: boolean;
   duration: number;
-  position: number;
+  position: number | PlaybackPosition;
   isFavorite: boolean;
 };
 
@@ -140,15 +141,20 @@ export function useSystemMedia({
   }, [media, isPlaying, canPrevious, canNext, isFavorite]);
 
   useEffect(() => {
-    const now = performance.now();
-    const trackChanged = lastTimelineTrackRef.current !== (media?.id ?? null);
-    if (!trackChanged && now - lastTimelineUpdateRef.current < 1_000) return;
-    lastTimelineTrackRef.current = media?.id ?? null;
-    lastTimelineUpdateRef.current = now;
-    if (!media || !Number.isFinite(duration) || duration <= 0) return;
-    void invoke("update_system_media_timeline", {
-      durationSeconds: duration,
-      positionSeconds: Math.min(duration, Math.max(0, Number.isFinite(position) ? position : 0)),
-    }).catch(() => undefined);
+    const update = () => {
+      const now = performance.now();
+      const trackChanged = lastTimelineTrackRef.current !== (media?.id ?? null);
+      if (!trackChanged && now - lastTimelineUpdateRef.current < 1_000) return;
+      lastTimelineTrackRef.current = media?.id ?? null;
+      lastTimelineUpdateRef.current = now;
+      if (!media || !Number.isFinite(duration) || duration <= 0) return;
+      const seconds = typeof position === "number" ? position : position.read();
+      void invoke("update_system_media_timeline", {
+        durationSeconds: duration,
+        positionSeconds: Math.min(duration, Math.max(0, Number.isFinite(seconds) ? seconds : 0)),
+      }).catch(() => undefined);
+    };
+    update();
+    if (typeof position !== "number") return position.subscribe(update);
   }, [media, duration, position]);
 }

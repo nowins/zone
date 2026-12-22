@@ -1,11 +1,12 @@
 import type { CSSProperties } from "react";
 import { Heart } from "lucide-react";
 import { formatTime } from "../utils/music";
+import { usePlaybackPosition, type PlaybackPosition } from "../hooks/usePlaybackPosition";
 import { usePlaybackScrub } from "../hooks/usePlaybackScrub";
 
 export function PlaybackProgress({
   label,
-  progress,
+  progress: position,
   duration,
   mediaKey,
   disabled = false,
@@ -15,7 +16,7 @@ export function PlaybackProgress({
   onToggleFavorite,
 }: {
   label: string;
-  progress: number;
+  progress: number | PlaybackPosition;
   duration: number;
   mediaKey?: string;
   disabled?: boolean;
@@ -24,6 +25,7 @@ export function PlaybackProgress({
   onSeek: (value: number) => void;
   onToggleFavorite?: () => void;
 }) {
+  const progress = usePlaybackPosition(position);
   const safeDuration = Number.isFinite(duration) ? Math.max(0, duration) : 0;
   const playbackProgress = Number.isFinite(progress) ? Math.min(Math.max(0, progress), safeDuration) : 0;
   const { value: safeProgress, inputProps } = usePlaybackScrub({

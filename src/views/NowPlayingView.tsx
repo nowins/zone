@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { flushSync } from "react-dom";
 import { useEntranceCompletion } from "../hooks/useEntranceCompletion";
 import { useNowPlayingFullscreen } from "../hooks/useNowPlayingFullscreen";
+import { usePlaybackPosition, type PlaybackPosition } from "../hooks/usePlaybackPosition";
 import { useEvent } from "../hooks/useEvent";
 import { NowPlayingQueue } from "../components/NowPlayingQueue";
 import { NOW_PLAYING_WALL_TILE_COUNT } from "../utils/nowPlayingWall";
@@ -36,7 +37,7 @@ export function NowPlayingView({
   queueIds,
   isPlaying,
   playbackClock,
-  progress,
+  progress: position,
   duration,
   shuffle,
   repeat,
@@ -63,7 +64,7 @@ export function NowPlayingView({
   queueIds: string[];
   isPlaying: boolean;
   playbackClock: () => number;
-  progress: number;
+  progress: number | PlaybackPosition;
   duration: number;
   shuffle: boolean;
   repeat: RepeatMode;
@@ -84,6 +85,7 @@ export function NowPlayingView({
   onOpenArtist?: () => void;
   onOpenAlbum?: () => void;
 }) {
+  const progress = usePlaybackPosition(position);
   const [chromeMode, setChromeMode] = useState<"active" | "immersive">("active");
   const [surfaceMode, setSurfaceMode] = useState<"ambient" | "lyrics">("ambient");
   const [keyboardSurfaceChange, setKeyboardSurfaceChange] = useState(false);
