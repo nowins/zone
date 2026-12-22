@@ -14,6 +14,10 @@ export async function checkMosaicFrames({ command, report }) {
     const stats = await command('POST', '/execute/sync', { script, args });
     results.push(stats);
     await writeFile(join(report, 'mosaic-frames.json'), JSON.stringify(results, null, 2));
+    assert.equal(stats.calibration.length, 15);
+    assert.ok(stats.calibration.every(c => c.wall === 0), 'Full wall clears must repeat before lighting.');
+    assert.ok(stats.calibration.slice(-4).every(c => c.lit === 0), 'Unstable lighting in the full redraw control.');
+    assert.equal(stats.unlitDifferences, 0, 'The entire wall texture must match before lighting.');
     assert.equal(stats.differences, 0, 'Every output pixel must match an unconditional full redraw.');
     assert.ok(stats.compared > 0 && stats.frames === 26);
     assert.equal(stats.passes[1], 1, 'A light-only update needs just the final shader.');

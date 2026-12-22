@@ -12,13 +12,22 @@ function renderer(version) {
   const gpu = createIrisGpuRenderer({ createElement: () => canvas });
   const gl = get(version === 2 ? "webgl2" : "webgl");
   if (!gl || !gpu) throw Error("WebGL " + version + " unavailable");
-  let draws = 0;
+  let draws = 0, wall = null;
+  const bind = gl.bindFramebuffer.bind(gl);
+  gl.bindFramebuffer = (target, value) => {
+    if (value) wall = value;
+    bind(target, value);
+  };
   const draw = gl.drawElements.bind(gl);
   gl.drawElements = (...args) => { draws++; draw(...args); };
   return {
     gpu, count() { return draws; },
-    pixels(buffer) {
+    pixels(buffer, unlit) {
+      if (!wall) throw Error("Missing wall texture");
       gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, buffer);
+      bind(gl.FRAMEBUFFER, wall);
+      gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, unlit);
+      bind(gl.FRAMEBUFFER, null);
       if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) throw Error("WebGL read failed");
     },
     close() { gpu.dispose(); gl.getExtension("WEBGL_lose_context")?.loseContext(); },
@@ -26,17 +35,22 @@ function renderer(version) {
 }
 
 export function compare(width, height, dpiScale, version) {
-  const work = renderer(version), reference = renderer(version);
+  const work = renderer(version);
+  // Use independent damage histories with the very same context and shaders.
+  // The reference overwrites the texture only after we have read both layers.
+  const reference = Object.create(work.gpu);
   try {
     const size = { width, height, dpiScale, dpr: Math.min(2, dpiScale) };
     const camera = createMosaicCamera(width, height, 1, 0, 0, dpiScale);
     const tiles = buildCanvasMosaicTiles(width, height, []);
-    const images = Array.from({length: 5}, (_, i) => {
+    // Include a wall larger than the settled source cache as well as repeated covers.
+    const images = Array.from({length: version === 1 ? 24 : 5}, (_, index) => {
+      const i = index % 5;
       const canvas = document.createElement("canvas");
       canvas.width = 57 + 17 * i; canvas.height = 91 - 7 * i;
       const g = canvas.getContext("2d");
       const gradient = g.createLinearGradient(0, 0, canvas.width, canvas.height);
-      gradient.addColorStop(0, "rgb(" + (55 * i) + ", 104, 220)");
+      gradient.addColorStop(0, "rgb(" + (55 * i + index) + ", 104, 220)");
       gradient.addColorStop(1, "rgba(201, 243, " + (28 * i) + ", 0.33)");
       g.fillStyle = gradient; g.fillRect(0, 0, canvas.width, canvas.height);
       g.fillStyle = "white"; g.fillRect(i * 8, 8 + i * 2, 15, 11);
@@ -47,24 +61,49 @@ export function compare(width, height, dpiScale, version) {
     const area = Math.floor(width * size.dpr) * Math.floor(height * size.dpr);
     const a = new Uint32Array(area), b = new Uint32Array(area);
     const first = new Uint8Array(a.buffer), second = new Uint8Array(b.buffer);
-    const stats = { width, height, dpiScale, version, frames: 0, compared: 0, differences: 0, passes: [], full: [] };
+    const rawA = new Uint32Array(area), rawB = new Uint32Array(area);
+    const unlitA = new Uint8Array(rawA.buffer), unlitB = new Uint8Array(rawB.buffer);
+    const calibration = [];
+    const stats = { width, height, dpiScale, version, frames: 0, compared: 0, differences: 0,
+      unlitDifferences: 0, calibration, passes: [], full: [] };
     const palette = [{r:210,g:68,b:123}, {r:68,g:196,b:76}, {r:112,g:221,b:252}];
+    // Establish repeatability before comparing two algorithms. On a cold
+    // WebGL device even identical full draws can differ in the lighting pass.
+    // Keep the control samples separate. No measured pair is retried.
+    const fixedLight = { palette, timeSeconds: 6.55, pathIndex: 2, opacity: 1 };
+    for (let i = 0; i < 16; i++) {
+      if (!drawGpuWall(reference, {...size}, camera, cells, fixedLight)) throw Error("Control fallback");
+      work.pixels(second, unlitB);
+      if (i > 0) {
+        let lit = 0, wall = 0;
+        for (let k = 0; k < area; k++) {
+          if (a[k] !== b[k]) lit++;
+          if (rawA[k] !== rawB[k]) wall++;
+        }
+        calibration.push({lit, wall});
+      }
+      a.set(b); rawA.set(rawB);
+    }
     function frame() {
-      const start = work.count(), base = reference.count();
+      const start = work.count();
       const light = { palette, timeSeconds: stats.frames * 1.31, pathIndex: 2, opacity: 1 };
       const next = cells.slice();
-      // A new viewport identity forces full clear and redraw for the oracle.
-      if (!drawGpuWall(work.gpu, size, camera, next, light)
-        || !drawGpuWall(reference.gpu, {...size}, camera, next, light)) throw Error("Renderer fallback");
-      work.pixels(first); reference.pixels(second);
-      let changed = 0, nonBlack = 0;
+      if (!drawGpuWall(work.gpu, size, camera, next, light)) throw Error("Renderer fallback");
+      work.pixels(first, unlitA);
+      const base = work.count();
+      // A fresh viewport forces a full clear and redraw for the reference.
+      if (!drawGpuWall(reference, {...size}, camera, next, light)) throw Error("Reference fallback");
+      work.pixels(second, unlitB);
+      let changed = 0, rawChanged = 0, nonBlack = 0;
       for (let k = 0; k < area; k++) {
         if (a[k] !== b[k]) changed++;
+        if (rawA[k] !== rawB[k]) rawChanged++;
         if ((a[k] & 255) > 16) nonBlack++;
       }
       if (nonBlack < area * .1) throw Error("Blank wall");
       stats.compared += area; stats.differences += changed; stats.frames++;
-      stats.passes.push(work.count() - start); stats.full.push(reference.count() - base);
+      stats.unlitDifferences += rawChanged;
+      stats.passes.push(base - start); stats.full.push(work.count() - base);
     }
     frame(); frame();
     const onScreen = tiles.map((t,i) => ({...t,i})).filter(t=>t.x>=0 && t.y>=0 && t.x+t.width<=width && t.y+t.height<=height);
@@ -82,5 +121,5 @@ export function compare(width, height, dpiScale, version) {
       cells[i] = face; frame(); frame();
     }
     return stats;
-  } finally { work.close(); reference.close(); }
+  } finally { work.close(); }
 }
