@@ -169,7 +169,7 @@ pub(crate) fn music_list_similar_tracks(
 ) -> Result<Vec<SimilarTrackMatch>, String> {
   let connection = open_music_db(state.inner())?;
   // Best-effort: ensure seed has features.
-  if !load_feature_map(&connection)?.contains_key(&track_id) {
+  if !load_feature_map(&connection, Some(std::slice::from_ref(&track_id)))?.contains_key(&track_id) {
     let _ = analyze_and_store_track(&connection, &track_id);
   }
   find_similar_tracks(&connection, &track_id, limit.unwrap_or(24).clamp(1, 100) as usize)
@@ -181,11 +181,7 @@ pub(crate) fn music_list_track_features(
   track_ids: Option<Vec<String>>,
 ) -> Result<HashMap<String, Vec<f32>>, String> {
   let connection = open_music_db(state.inner())?;
-  let mut map = load_feature_map(&connection)?;
-  if let Some(ids) = track_ids {
-    map.retain(|track_id, _| ids.iter().any(|id| id == track_id));
-  }
-  Ok(map)
+  load_feature_map(&connection, track_ids.as_deref())
 }
 
 

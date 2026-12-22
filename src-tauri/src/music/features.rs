@@ -409,25 +409,30 @@ pub(crate) fn feature_status(connection: &Connection) -> Result<FeatureJobStatus
 }
 
 pub(crate) fn load_feature_map(
-  connection: &Connection,
+  connection: &Connection, track_ids: Option<&[String]>,
 ) -> Result<HashMap<String, Vec<f32>>, String> {
+  if track_ids.is_some_and(|ids| ids.is_empty()) { return Ok(HashMap::new()); }
+  let ids = track_ids.map(serde_json::to_string).transpose()
+    .map_err(|error| format!("无法读取特征：{error}"))?;
+  let filter = if ids.is_some() { " AND track_id IN (SELECT value FROM json_each(?2))" } else { "" };
   let mut statement = connection
-    .prepare(
+    .prepare(&format!(
       "
       SELECT track_id, vector_json
       FROM music_track_features
-      WHERE analyzer_version = ?1
-      ",
-    )
+      WHERE analyzer_version = ?1{filter}
+      "
+    ))
     .map_err(|error| format!("无法读取特征：{error}"))?;
-  let rows = statement
-    .query_map(params![FEATURE_ANALYZER_VERSION], |row| {
-      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })
+  let mut rows = match ids {
+    Some(json) => statement.query(params![FEATURE_ANALYZER_VERSION, json]),
+    None => statement.query([FEATURE_ANALYZER_VERSION]),
+  }
     .map_err(|error| format!("无法读取特征：{error}"))?;
   let mut map = HashMap::new();
-  for row in rows {
-    let (track_id, raw) = row.map_err(|error| format!("无法读取特征：{error}"))?;
+  while let Some(row) = rows.next().map_err(|error| format!("无法读取特征：{error}"))? {
+    let track_id = row.get::<_, String>(0).map_err(|error| format!("无法读取特征：{error}"))?;
+    let raw = row.get::<_, String>(1).map_err(|error| format!("无法读取特征：{error}"))?;
     if let Ok(vector) = serde_json::from_str::<Vec<f32>>(&raw) {
       if vector.len() == FEATURE_DIM {
         map.insert(track_id, vector);
@@ -442,7 +447,7 @@ pub(crate) fn find_similar_tracks(
   track_id: &str,
   limit: usize,
 ) -> Result<Vec<SimilarTrackMatch>, String> {
-  let features = load_feature_map(connection)?;
+  let features = load_feature_map(connection, None)?;
   let Some(seed) = features.get(track_id) else {
     return Ok(vec![]);
   };
@@ -590,6 +595,30 @@ fn l2_normalize(values: &mut [f32]) {
 mod tests {
   use super::*;
   use crate::library::Track;
+
+  #[test]
+  fn subset_query_filters_before_decoding_without_changing_full_vector_semantics() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE music_track_features (
+      track_id TEXT PRIMARY KEY, analyzer_version INTEGER, vector_json TEXT)").unwrap();
+    let json = serde_json::to_string(&vec![0.5_f32; FEATURE_DIM]).unwrap();
+    for id in ["one", "two", "一'二"] {
+      db.execute("INSERT INTO music_track_features VALUES(?1, ?2, ?3)",
+        params![id, FEATURE_ANALYZER_VERSION, json]).unwrap();
+    }
+    db.execute("INSERT INTO music_track_features VALUES('old', -1, ?1)", [&json]).unwrap();
+    db.execute("INSERT INTO music_track_features VALUES('bad', ?1, '[]')", [FEATURE_ANALYZER_VERSION]).unwrap();
+    let all = load_feature_map(&db, None).unwrap();
+    assert_eq!(all.len(), 3);
+    // An unrelated non-text value fails if all rows are materialized first.
+    db.execute("INSERT INTO music_track_features VALUES('not-requested', ?1, X'FF')", [FEATURE_ANALYZER_VERSION]).unwrap();
+    let ids = ["one", "一'二", "one", "missing", "old", "bad"].map(str::to_owned);
+    let selected = load_feature_map(&db, Some(&ids)).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected["one"], all["one"]);
+    assert_eq!(selected["一'二"], all["一'二"]);
+    assert!(load_feature_map(&db, Some(&[])).unwrap().is_empty());
+  }
 
   fn sample(id: &str, artist: &str, album: &str, genres: &[&str]) -> Track {
     Track {
