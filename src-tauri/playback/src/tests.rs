@@ -183,6 +183,28 @@ fn formats_match_pcm_and_seek_to_the_same_signal() {
     }
 }
 
+#[test]
+#[ignore = "requires generated audio fixtures"]
+fn variable_bitrate_seek_uses_decoded_frames() {
+    let dir = PathBuf::from(std::env::var_os("ZONE_AUDIO_FIXTURES").unwrap());
+    let mut stream = Stream::open(&dir.join("variable.aac")).unwrap();
+    let rate = stream.rate() as usize;
+    let start = 24 * rate;
+    let estimated = stream.duration().unwrap();
+    stream.seek(24.).unwrap();
+    assert_eq!(stream.position(), start as u64);
+    let tail = all_samples(&mut stream);
+    let length = stream.duration().unwrap();
+    let complete = all_samples(&mut Stream::open(&dir.join("variable.aac")).unwrap());
+    eprintln!(
+        "ADTS start estimate={estimated}, actual={length}, tail={}",
+        tail.len()
+    );
+    assert_eq!(complete.len(), start + tail.len());
+    assert_eq!(length, complete.len() as f64 / rate as f64);
+    assert!((25.0..25.1).contains(&length));
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "Uses the default audio output at low gain and the generated ZONE_AUDIO_FIXTURES files"]
@@ -277,6 +299,34 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
         );
         assert!(state.position > 0.665 && state.position < 1.1);
         assert_eq!(state.underruns, 0);
+    }
+    let key = "vbr";
+    let vbr = |command| request(key, command).unwrap().unwrap();
+    vbr(Command::Load {
+        track: Track {
+            id: key.into(),
+            path: dir.join("variable.aac"),
+        },
+        volume: 0.02,
+    });
+    assert_eq!(vbr(Command::Seek(24.)).position, 24.);
+    let playing = vbr(Command::Play);
+    assert!(playing.playing && playing.position >= 24.);
+    delay(180);
+    let paused = vbr(Command::Pause);
+    assert!(paused.position > 24. && paused.position < paused.duration);
+    let resumed = vbr(Command::Play);
+    assert!((resumed.position - paused.position).abs() < 1. / 44100.);
+    loop {
+        let (event, state) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!matches!(event, Event::Error(_)));
+        if event == Event::Ended {
+            assert_eq!(state.key, key);
+            assert_eq!(state.position, state.duration);
+            assert!((25.0..25.1).contains(&state.duration));
+            assert_eq!(state.underruns, 0);
+            break;
+        }
     }
     let file = wave(1, 9000);
     let load = Command::Load {

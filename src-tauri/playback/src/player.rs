@@ -307,6 +307,7 @@ impl Engine {
                 let resume = s.state.playing;
                 let output = s.reset_output();
                 s.stop(monitor);
+                s.state.duration = s.stream.seek_limit(value, s.state.duration);
                 s.state.position = value.clamp(0., s.state.duration);
                 if resume && s.state.position >= s.state.duration {
                     s.state.revision += 1;
@@ -451,6 +452,7 @@ impl Session {
             return Ok(true);
         }
         let count = self.stream.read(&mut self.buffer[..need])?;
+        self.state.duration = self.stream.duration().unwrap_or(self.state.duration);
         self.eof = count < need;
         if count == 0 {
             return Ok(pending > 0);

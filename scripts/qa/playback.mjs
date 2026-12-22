@@ -22,12 +22,17 @@ for (const rate of [96000, 192000]) {
   run('-f', 'lavfi', '-i', `aevalsrc=0.21*sin(2*PI*t*(230+9700*t))|0.22*cos(2*PI*t*(170+3721*t)):s=${rate}:d=2`, '-c:a', 'pcm_s24le', original);
   run('-i', original, '-c:a', 'alac', join(fixtures, `wide-${rate}.m4a`));
 }
+// Sparse VBR packets make a startup bitrate estimate shorter than the actual recording.
+const sparse = join(fixtures, 'variable.wav');
+run('-f', 'lavfi', '-i', "aevalsrc='0.13*sin(2*PI*440*t)*lt(mod(t,11),0.24)|0.12*sin(2*PI*660*t)*lt(mod(t,11),0.24)':s=44100:d=25",
+  '-c:a', 'pcm_s16le', sparse);
+run('-i', sparse, '-c:a', 'aac', join(fixtures, 'variable.aac'));
 const edited = join(fixtures, 'edit.m4a');
 run('-f', 'lavfi', '-i', 'aevalsrc=0.21*sin(2*PI*t*(240+4200*t))|0.22*cos(2*PI*t*(460+3721*t)):s=44100:d=4', '-c:a', 'aac', edited);
 // Compare both decoders after identical pre-roll, including AAC noise substitution.
 run('-ss', '1.5', '-i', edited, '-ss', '0.25', '-t', '0.5', '-f', 'f32le', join(fixtures, 'seek.f32'));
 const options = { cwd: join(root, 'src-tauri'), stdio: 'inherit', windowsHide: true, env: { ...process.env, ZONE_AUDIO_FIXTURES: fixtures } };
-const filters = ['formats_match_pcm_and_seek_to_the_same_signal', 'high_resolution_and_edited_movies_preserve_the_presentation'];
+const filters = ['variable_bitrate_seek_uses_decoded_frames', 'formats_match_pcm_and_seek_to_the_same_signal', 'high_resolution_and_edited_movies_preserve_the_presentation'];
 if (output) filters.push('output_tracks_the_device_clock_and_owns_only_one_stream');
 execFileSync('cargo', ['test', '--locked', '-p', 'zone-playback', '--lib', '--', '--ignored',
   '--nocapture', '--test-threads=1', ...filters], options);

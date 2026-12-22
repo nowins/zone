@@ -129,11 +129,40 @@ impl Stream {
     pub fn rate(&self) -> u32 {
         self.rate
     }
+    /// Some elementary streams only advertise a bitrate estimate until EOF.
     pub fn duration(&self) -> Option<f64> {
         self.duration
     }
     pub fn position(&self) -> u64 {
         self.position.saturating_sub(self.presentation.start)
+    }
+
+    fn raw_aac(&self) -> bool {
+        self.decoder.codec_params().codec == CODEC_TYPE_AAC && self.presentation.end == u64::MAX
+    }
+
+    // A VBR estimate cannot be a hard stop. Use the decoded lower bound until
+    // EOF establishes the exact length, without scanning the file on load.
+    fn observe_length(&mut self, buffered: usize) {
+        let seconds = (self.position() + buffered as u64) as f64 / self.rate as f64;
+        if self.eof || self.duration.is_some_and(|old| seconds > old) {
+            self.duration = Some(seconds);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn seek_limit(&mut self, seconds: f64, duration: f64) -> f64 {
+        if seconds > duration && self.raw_aac() {
+            // A paused seek beyond an estimate needs proof of a real frame.
+            // Prime at the requested position so Play will reuse the same PCM.
+            if self.seek(seconds).is_ok() {
+                return self.duration.unwrap_or(duration);
+            }
+            // A seek beyond EOF still clamps to the end. The reader may have
+            // moved even on failure, so a subsequent replay must rewind it.
+            self.eof = true;
+        }
+        duration
     }
 
     fn refill(&mut self) -> Result<bool> {
@@ -227,6 +256,7 @@ impl Stream {
             self.position += n as u64;
             used += n;
         }
+        self.observe_length(0);
         Ok(used)
     }
 
@@ -237,11 +267,17 @@ impl Stream {
             return Err(Failure::Invalid);
         }
         let rate = self.rate as f64;
-        let logical = (seconds.min(self.duration.unwrap_or(f64::MAX)) * rate).round() as u64;
+        let beyond_estimate = self.duration.is_some_and(|end| seconds > end) && self.raw_aac();
+        let seconds = if beyond_estimate {
+            seconds
+        } else {
+            seconds.min(self.duration.unwrap_or(f64::MAX))
+        };
+        let logical = (seconds * rate).round() as u64;
         let target = logical
             .saturating_add(self.presentation.start)
             .min(self.presentation.end);
-        if target == self.position {
+        if target == self.position && !self.eof {
             return Ok(());
         }
         let preroll = target.saturating_sub(self.rate as u64 / 4);
@@ -277,7 +313,12 @@ impl Stream {
         if self.sync_vorbis {
             self.refill()?;
         }
-        self.skip_to(target)
+        self.skip_to(target)?;
+        if beyond_estimate {
+            let buffered = self.available()?;
+            self.observe_length(buffered);
+        }
+        Ok(())
     }
 
     fn skip_to(&mut self, target: u64) -> Result<()> {
