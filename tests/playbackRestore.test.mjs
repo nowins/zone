@@ -47,41 +47,41 @@ test("restored music stays paused, restores position and explicit actions still 
   }
   const root = createRoot(document.getElementById("root"));
   try {
-    await act(() => root.render(React.createElement(React.StrictMode, null, React.createElement(Fixture))));
-    await act(() => hydrate());
+    await act(async () => root.render(React.createElement(React.StrictMode, null, React.createElement(Fixture))));
+    await act(async () => hydrate());
     assert.equal(plays, 0); assert.equal(state.progress, 42); assert.equal(state.getMusicPosition(), 42);
-    await act(() => state.handleLoadedMetadata(audio)); assert.equal(audio.currentTime, 42); assert.equal(state.isPlaying, false);
+    await act(async () => state.handleLoadedMetadata(audio)); assert.equal(audio.currentTime, 42); assert.equal(state.isPlaying, false);
     assert.deepEqual({starts:starts.length,analyses,history}, {starts:0,analyses:[],history:[]}, "restoring a selection is not listening");
-    await act(() => state.togglePlay()); assert.equal(plays, 1); assert.equal(state.isPlaying, true);
+    await act(async () => state.togglePlay()); assert.equal(plays, 1); assert.equal(state.isPlaying, true);
     assert.deepEqual(starts.map(s => [s.trackId,s.startPositionMs]), [["one",42000]]);
     assert.deepEqual(history, ["one"]);
     assert.deepEqual(analyses, ["one"]);
-    await act(() => state.togglePlay()); assert.equal(audio.paused, true);
-    await act(() => state.togglePlay());
+    await act(async () => state.togglePlay()); assert.equal(audio.paused, true);
+    await act(async () => state.togglePlay());
     assert.deepEqual([starts.length,analyses.length], [1,1], "resume keeps the same session and analysis");
-    await act(() => state.togglePlay());
-    await act(() => state.playTrack(tracks[1])); assert.equal(plays, 3); assert.equal(state.activeTrack.id, "two"); assert.equal(state.getMusicPosition(), 0);
-    await act(() => state.handleTimeUpdate(25, 120)); assert.equal(state.getMusicPosition(), 25);
-    await act(() => state.playTrack(tracks[1])); assert.equal(plays, 4); assert.equal(state.getMusicPosition(), 0);
+    await act(async () => state.togglePlay());
+    await act(async () => state.playTrack(tracks[1])); assert.equal(plays, 3); assert.equal(state.activeTrack.id, "two"); assert.equal(state.getMusicPosition(), 0);
+    await act(async () => state.handleTimeUpdate(25, 120)); assert.equal(state.getMusicPosition(), 25);
+    await act(async () => state.playTrack(tracks[1])); assert.equal(plays, 4); assert.equal(state.getMusicPosition(), 0);
     assert.deepEqual(starts.map(s => s.source), ["queue","queue","restart"]);
     assert.deepEqual(ends.map(s => s.sessionId), starts.slice(0,2).map(s => s.sessionId));
     assert.deepEqual(analyses, ["one","two"]);
     let release;
     audio.play = () => new Promise(resolve => { release = resolve; });
-    await act(() => state.playTrack(tracks[0]));
+    await act(async () => state.playTrack(tracks[0]));
     assert.equal(starts.length, 3);
     audio.play = async () => { throw Error("device unavailable"); };
-    await act(() => state.playTrack(tracks[1]));
-    await act(() => release());
+    await act(async () => state.playTrack(tracks[1]));
+    await act(async () => release());
     assert.equal(starts.length, 3, "failed and stale plays do not count");
     assert.deepEqual(history, ["two","one"]);
     const seed = { kind: "track", id: "one", label: "一", tracks: [tracks[0]] };
     let finish;
     loadFeatures = () => new Promise(resolve => { finish = resolve; });
-    await act(() => { void state.startSmartDj(seed); });
+    await act(async () => { void state.startSmartDj(seed); });
     assert.equal(typeof finish, "function", "a requested radio session loads acoustic features");
-    await act(() => state.playTrack(tracks[1]));
-    await act(() => finish({ one: [1, 0] }));
+    await act(async () => state.playTrack(tracks[1]));
+    await act(async () => finish({ one: [1, 0] }));
     assert.equal(state.activeTrack.id, "two");
     assert.equal(radio.length, 0, "a late radio response cannot take over a newer play request");
     assert.equal(state.getIsSmartDjActive(), false);
@@ -90,7 +90,7 @@ test("restored music stays paused, restores position and explicit actions still 
     assert.equal(state.getIsSmartDjActive(), true, "metadata-only recommendations survive feature failures");
     assert.equal(radio.length, 1);
   } finally {
-    await act(() => root.unmount()); dom.window.close();
+    await act(async () => root.unmount()); dom.window.close();
     for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
   }
 });
