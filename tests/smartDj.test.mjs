@@ -7,10 +7,48 @@ import {
   fromPersistedSmartDjSession,
   noteSmartDjSkip,
   rankSmartDjCandidates,
+  pickNextSmartDjTrack,
+  refillSmartDjSession,
   seedFromTracks,
   syncSmartDjSessionWithQueue,
   toRadioSessionUpsert,
 } from "../.tmp/visualizer-tests/utils/smartDj.js";
+
+test("one refill scores each eligible recording once and agrees with full Chinese ranking at every step", () => {
+  const tracks = Array.from({ length: 429 }, (_, i) => track(String(i), {
+    artist: i % 7 === 0 ? "" : "歌手" + i % 17,
+    album: i % 11 === 0 ? "" : "专辑" + i % 41,
+    title: ["李", "安", "安", "张", "刘"][i % 5],
+    genres: i % 3 === 0 ? ["Pop", "Jazz"] : ["Pop"],
+  }));
+  const session = createSmartDjSession(seedFromTracks("artist", "zero", "专辑", tracks.slice(0, 4)),
+    { horizon: 16 }, 1000);
+  session.playedIds = ["1", "2", "3", "4", "5"];
+  session.bannedIds = ["6", "9"];
+  const context = { tracks, activity: { 12: { playCount: 1, completedCount: 0, skipCount: 3 } },
+    now: 1000, favoriteTrackIds: new Set(["7", "8", "10"]),
+    featureVectors: { 0: [1, 0], 8: [1, 0], 10: [0.7, 0.1] } };
+  const expected = session.queuedIds.slice();
+  const recent = [...session.playedIds, ...expected].map(id => tracks[Number(id)]);
+  const blocked = new Set([...session.playedIds, ...session.bannedIds, ...expected]);
+  while (expected.length < session.constraints.horizon) {
+    const ranked = rankSmartDjCandidates(session, context, blocked, recent);
+    assert.deepEqual(pickNextSmartDjTrack(session, context, blocked, recent), ranked[0] ?? null);
+    if (!ranked.length) break;
+    const next = ranked[0].track;
+    expected.push(next.id);
+    blocked.add(next.id);
+    recent.push(next);
+    if (recent.length > 8) recent.shift();
+  }
+  let reads = 0;
+  const activity = new Proxy(context.activity, { get(target, key) { reads++; return target[key]; } });
+  assert.deepEqual(refillSmartDjSession(session, { ...context, activity }).queuedIds, expected);
+  assert.ok(reads > 0 && reads <= tracks.length, `scored ${reads} times for ${tracks.length} tracks`);
+  reads = 0;
+  refillSmartDjSession({ ...session, queuedIds: expected }, { ...context, activity });
+  assert.equal(reads, 0, "a full horizon has no scoring work");
+});
 
 function track(id, overrides = {}) {
   return {

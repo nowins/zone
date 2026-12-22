@@ -90,24 +90,7 @@ export function buildSmartDjQueue(
   session: SmartDjSession,
   context: SmartDjContext,
 ): Track[] {
-  const trackMap = new Map(context.tracks.map((track) => [track.id, track]));
-  const seedFirst = session.seed.tracks[0] ?? null;
-  const orderedIds = uniqueIds([
-    ...(seedFirst ? [seedFirst.id] : []),
-    ...session.queuedIds,
-    ...session.playedIds,
-  ]);
-
-  // Ensure horizon by filling from scorer.
-  const filled = refillSmartDjSession(session, context, session.constraints.horizon);
-  const ids = uniqueIds([
-    ...(seedFirst ? [seedFirst.id] : []),
-    ...filled.queuedIds,
-  ]);
-
-  return ids
-    .map((id) => trackMap.get(id))
-    .filter((track): track is Track => Boolean(track));
+  return materializeSmartDjQueue(session, context).tracks;
 }
 
 export function refillSmartDjSession(
@@ -123,17 +106,11 @@ export function refillSmartDjSession(
   ]);
 
   const nextQueued = [...session.queuedIds];
-  const recent = recentTracks(session, context);
+  const needsTracks = nextQueued.length < targetHorizon;
+  const recent = needsTracks ? recentTracks(session, context) : [];
+  const pool = needsTracks ? scoreCandidates(session, context, blocked, now) : [];
   while (nextQueued.length < targetHorizon) {
-    const candidate = pickNextSmartDjTrack(
-      {
-        ...session,
-        queuedIds: nextQueued,
-      },
-      context,
-      blocked,
-      recent,
-    );
+    const candidate = selectCandidate(pool, session.constraints, blocked, recent);
     if (!candidate) break;
     nextQueued.push(candidate.track.id);
     blocked.add(candidate.track.id);
@@ -196,8 +173,8 @@ export function pickNextSmartDjTrack(
   ]),
   recent: Track[] = recentTracks(session, context),
 ): SmartDjCandidate | null {
-  const candidates = rankSmartDjCandidates(session, context, blocked, recent);
-  return candidates[0] ?? null;
+  const pool = scoreCandidates(session, context, blocked, context.now ?? Date.now());
+  return selectCandidate(pool, session.constraints, blocked, recent);
 }
 
 export function rankSmartDjCandidates(
@@ -206,25 +183,37 @@ export function rankSmartDjCandidates(
   blocked: ReadonlySet<string>,
   recent: Track[] = recentTracks(session, context),
 ): SmartDjCandidate[] {
+  const ranked: SmartDjCandidate[] = [];
+  const pool = scoreCandidates(session, context, blocked, context.now ?? Date.now());
+  selectCandidate(pool, session.constraints, blocked, recent, ranked);
+  return ranked.sort((a, b) => b.score - a.score || compareTitles(a.track, b.track));
+}
+
+type ScoredTrack = SmartDjCandidate & { artistKey: string; albumKey: string };
+
+// Stable for one refill. Never cache scores across changes of seed or activity.
+function scoreCandidates(
+  session: SmartDjSession,
+  context: SmartDjContext,
+  blocked: ReadonlySet<string>,
+  now: number,
+): ScoredTrack[] {
   const seedTracks = session.seed.tracks;
   if (seedTracks.length === 0) return [];
 
-  const artistCounts = countBy(recent, (track) => normalize(track.artist));
-  const albumCounts = countBy(recent, (track) => normalize(track.album));
   const seedArtists = new Set(seedTracks.map((track) => normalize(track.artist)).filter(Boolean));
   const seedAlbums = new Set(seedTracks.map((track) => normalize(track.album)).filter(Boolean));
   const seedGenres = new Set(
     seedTracks.flatMap((track) => (track.genres ?? []).map((genre) => normalize(genre))).filter(Boolean),
   );
-  const now = context.now ?? Date.now();
-
-  const scored: SmartDjCandidate[] = [];
+  const seedYears = seedTracks.map((item) => item.year).filter((year): year is number => typeof year === "number");
+  const seedVectors = seedTracks.map((item) => context.featureVectors?.[item.id])
+    .filter((vector): vector is number[] => Array.isArray(vector) && vector.length > 0);
+  const scored: ScoredTrack[] = [];
   for (const track of context.tracks) {
     if (blocked.has(track.id)) continue;
     const artistKey = normalize(track.artist);
     const albumKey = normalize(track.album);
-    if ((artistCounts.get(artistKey) ?? 0) >= session.constraints.maxPerArtist) continue;
-    if ((albumCounts.get(albumKey) ?? 0) >= session.constraints.maxPerAlbum) continue;
 
     const activity = createTrackActivity(context.activity[track.id], now);
     const reasons: string[] = [];
@@ -246,7 +235,6 @@ export function rankSmartDjCandidates(
       reasons.push("风格接近");
     }
 
-    const seedYears = seedTracks.map((item) => item.year).filter((year): year is number => typeof year === "number");
     if (track.year && seedYears.length > 0) {
       const nearest = seedYears.reduce((best, year) => Math.min(best, Math.abs(year - track.year!)), Number.POSITIVE_INFINITY);
       if (nearest <= 3) {
@@ -256,9 +244,6 @@ export function rankSmartDjCandidates(
     }
 
     // True-similarity boost when feature vectors are available.
-    const seedVectors = seedTracks
-      .map((item) => context.featureVectors?.[item.id])
-      .filter((vector): vector is number[] => Array.isArray(vector) && vector.length > 0);
     const trackVector = context.featureVectors?.[track.id];
     if (trackVector && seedVectors.length > 0) {
       let best = 0;
@@ -294,19 +279,45 @@ export function rankSmartDjCandidates(
       score += 6;
     }
 
-    // Keep a little novelty away from the exact recent neighborhood.
-    const recentArtistHits = recent.filter((item) => normalize(item.artist) === artistKey).length;
-    score -= recentArtistHits * 4;
-
-    if (score <= 0 && reasons.length === 0) continue;
-    scored.push({ track, score, reasons });
+    if (score > 0 || reasons.length > 0) scored.push({ track, score, reasons, artistKey, albumKey });
   }
-
-  scored.sort((left, right) => {
-    if (right.score !== left.score) return right.score - left.score;
-    return left.track.title.localeCompare(right.track.title, "zh-Hans");
-  });
   return scored;
+}
+
+let titleOrder: Intl.Collator | undefined;
+function compareTitles(left: Track, right: Track) {
+  titleOrder ??= new Intl.Collator("zh-Hans");
+  return titleOrder.compare(left.title, right.title);
+}
+
+// The recent window can only lower scores. A strict inequality keeps all ties
+// eligible for the same stable title order as the full ranking.
+function selectCandidate(
+  pool: ScoredTrack[],
+  constraints: SmartDjConstraints,
+  blocked: ReadonlySet<string>,
+  recent: Track[],
+  ranked?: SmartDjCandidate[],
+): SmartDjCandidate | null {
+  const artists = countBy(recent, track => normalize(track.artist));
+  const albums = countBy(recent, track => normalize(track.album));
+  const unknownArtists = recent.filter(track => !normalize(track.artist)).length;
+  let best: SmartDjCandidate | null = null;
+  for (const item of pool) {
+    if (best && item.score < best.score) continue;
+    const { track, artistKey, albumKey, reasons } = item;
+    if (blocked.has(track.id)) continue;
+    const artistCount = artists.get(artistKey) ?? 0;
+    if (artistCount >= constraints.maxPerArtist || (albums.get(albumKey) ?? 0) >= constraints.maxPerAlbum) continue;
+    const score = item.score - (artistKey ? artistCount : unknownArtists) * 4;
+    if (score <= 0 && reasons.length === 0) continue;
+    if (ranked) {
+      ranked.push({ track, score, reasons });
+    } else if (!best || score > best.score || (score === best.score && compareTitles(track, best.track) < 0)) {
+      best = { track, score, reasons };
+    }
+  }
+  return best;
 }
 
 export function syncSmartDjSessionWithQueue(
@@ -341,15 +352,12 @@ export function materializeSmartDjQueue(
   context: SmartDjContext,
 ): { session: SmartDjSession; tracks: Track[] } {
   const filled = refillSmartDjSession(session, context, session.constraints.horizon);
-  const trackMap = new Map(context.tracks.map((track) => [track.id, track]));
   const seedFirst = filled.seed.tracks[0]?.id;
   const ids = uniqueIds([
     ...(seedFirst ? [seedFirst] : []),
     ...filled.queuedIds,
   ]);
-  const tracks = ids
-    .map((id) => trackMap.get(id))
-    .filter((track): track is Track => Boolean(track));
+  const tracks = tracksInOrder(ids, context.tracks);
   return {
     session: {
       ...filled,
@@ -398,11 +406,17 @@ export function seedFromTracks(
 }
 
 function recentTracks(session: SmartDjSession, context: SmartDjContext) {
-  const trackMap = new Map(context.tracks.map((track) => [track.id, track]));
   const ids = [...session.playedIds.slice(-5), ...session.queuedIds.slice(0, 3)];
-  return ids
-    .map((id) => trackMap.get(id))
-    .filter((track): track is Track => Boolean(track));
+  return tracksInOrder(ids, context.tracks);
+}
+
+function tracksInOrder(ids: string[], tracks: Track[]) {
+  const wanted = new Set(ids);
+  const byId = new Map<string, Track>();
+  for (const track of tracks) {
+    if (wanted.has(track.id)) byId.set(track.id, track);
+  }
+  return ids.map(id => byId.get(id)).filter((track): track is Track => Boolean(track));
 }
 
 function countBy<T>(items: T[], keyOf: (item: T) => string) {
