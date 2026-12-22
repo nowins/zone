@@ -28,7 +28,6 @@ import { QuickplayView } from "./views/QuickplayView";
 import { NowPlayingView } from "./views/NowPlayingView";
 import { DEFAULT_PLAYLIST_ID, LIBRARY_SCHEMA_VERSION, STORAGE_KEY } from "./constants";
 import { migrateLegacyState } from "./utils/legacyMigration";
-import { useMountedRef } from "./hooks/useMountedRef";
 import {
   musicClearLibrary,
   musicGetLibrarySnapshot,
@@ -373,46 +372,41 @@ export default function App() {
     setSmartPlaylistDialog,
   });
 
-  // quickplay 的播客节目固定项：feed 列表包含未关注的预览节目，固定项在
-  // 取消关注后依然可解析；播客库修订（播放/标记/下载）会刷新未读数。
   const [podcastPinFeeds, setPodcastPinFeeds] = useState<PodcastFeed[]>([]);
-  const podcastPinFeedsLoadedRef = useRef(false);
-  const podcastPinFeedsMountedRef = useMountedRef();
+  const podcastPinRead = useRef(0);
   const libraryPersistenceReadyRef = useRef(false);
   const [podcastFeedRequest, setPodcastFeedRequest] = useState<PodcastFeedRequest | null>(null);
+  // Moving a tile or changing its size does not change the requested feeds.
+  const podcastPinKey = useMemo(() => JSON.stringify(homePins
+    .filter(pin => pin.kind === "podcastFeed").map(pin => pin.targetId).sort()), [homePins]);
+  const pinnedPodcastFeedIds = useMemo(() => new Set<string>(JSON.parse(podcastPinKey)), [podcastPinKey]);
+
   const loadPodcastPinFeeds = useCallback(() => {
-    invoke<PodcastFeed[]>("podcast_list_feeds", { includeUnsubscribed: true })
-      .then((feeds) => {
-        if (!podcastPinFeedsMountedRef.current) return;
-        podcastPinFeedsLoadedRef.current = true;
+    const request = ++podcastPinRead.current;
+    const feedIds = [...pinnedPodcastFeedIds];
+    void invoke<PodcastFeed[]>("podcast_list_feeds", { includeUnsubscribed: true, feedIds })
+      .then(feeds => {
+        // Only the latest successful read is authoritative for the IDs it asked for.
+        if (request !== podcastPinRead.current || !Array.isArray(feeds)) return;
         setPodcastPinFeeds(feeds);
+        const returned = new Set(feeds.map(feed => feed.id));
+        setHomePins(current => {
+          const next = current.filter(pin => pin.kind !== "podcastFeed"
+            || !pinnedPodcastFeedIds.has(pin.targetId) || returned.has(pin.targetId));
+          return next.length === current.length ? current : next;
+        });
       })
       .catch(() => undefined);
-  }, []);
+  }, [pinnedPodcastFeedIds, setHomePins]);
+
   useEffect(() => {
+    if (page !== "quickplay" || pinnedPodcastFeedIds.size === 0) {
+      if (pinnedPodcastFeedIds.size === 0) setPodcastPinFeeds(current => current.length ? [] : current);
+      return;
+    }
     loadPodcastPinFeeds();
-  }, [podcastLibraryRevision, loadPodcastPinFeeds]);
-
-  // 固定项对账只发生在列表成功加载之后：加载失败时不动用户的固定。
-  useEffect(() => {
-    if (!podcastPinFeedsLoadedRef.current) return;
-    const feedIds = new Set(podcastPinFeeds.map((feed) => feed.id));
-    setHomePins((current) => {
-      const next = current.filter(
-        (pin) => pin.kind !== "podcastFeed" || feedIds.has(pin.targetId),
-      );
-      return next.length === current.length ? current : next;
-    });
-  }, [podcastPinFeeds, setHomePins]);
-
-  const pinnedPodcastFeedIds = useMemo(
-    () => new Set(
-      homePins
-        .filter((pin) => pin.kind === "podcastFeed")
-        .map((pin) => pin.targetId),
-    ),
-    [homePins],
-  );
+    return () => { ++podcastPinRead.current; };
+  }, [page, pinnedPodcastFeedIds, podcastLibraryRevision, loadPodcastPinFeeds]);
 
   // Pinned podcast tiles stay live while quickplay is visible: entering the
   // page reloads the local snapshot (picks up podcast-page changes), then a
@@ -421,9 +415,6 @@ export default function App() {
   useEffect(() => {
     if (page !== "quickplay" || pinnedPodcastFeedIds.size === 0) return undefined;
     let disposed = false;
-    // Always reload locally — cheap, and catches feed refreshes that happened
-    // in the podcast view even when the network refresh below is throttled.
-    loadPodcastPinFeeds();
     const refreshFeeds = () => {
       const now = Date.now();
       if (now - lastPodcastTileRefreshAt < PODCAST_TILE_REFRESH_MIN_GAP_MS) return;

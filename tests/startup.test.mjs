@@ -105,6 +105,45 @@ test("startup keeps the empty library and transport hidden until music and podca
   assert.equal(env.commands.filter(command => command === "music_analyze_features").length, 1);
 });
 
+test("no podcast tiles require no feed snapshots on startup", async t => {
+  const env = environment(t);
+  await env.mount();
+  await env.frame(); await env.frame(); await env.idle();
+  assert.deepEqual(env.calls.filter(call => call.command === "podcast_list_feeds"), []);
+});
+
+test("quickplay requests only pinned previews and ignores a stale missing-feed result after RSS refresh", async t => {
+  const old = deferred(), changed = deferred();
+  const preview = { id: "preview", title: "未关注节目", subscribed: false, author: "嘉宾", unplayedCount: 3,
+    latestEpisodeTitle: "最新单集", newEpisodeCount: 1, feedUrl: "https://example.invalid/preview" };
+  let reads = 0;
+  const env = environment(t, {
+    music_get_library_snapshot: () => ({ ...snapshot(), homePins: [{ kind: "podcastFeed", targetId: preview.id, createdAt: 1 }] }),
+    podcast_list_feeds: () => ++reads === 1 ? old.promise : [preview],
+    podcast_refresh_feeds: () => changed.promise,
+  });
+  await env.mount();
+  const requests = () => env.calls.filter(call => call.command === "podcast_list_feeds").map(call => call.args);
+  assert.deepEqual(requests(), [{ includeUnsubscribed: true, feedIds: [preview.id] }]);
+  await act(() => changed.resolve({ inserted: 1, updated: 0 }));
+  assert.equal(requests().length, 2);
+  assert.ok(document.querySelector(".quickplay").textContent.includes(preview.title));
+  await act(() => old.resolve([]));
+  assert.ok(document.querySelector(".quickplay").textContent.includes(preview.title));
+  assert.ok(!env.commands.includes("music_save_home_pins"));
+});
+
+test("a feed read failure never removes a saved podcast tile", async t => {
+  const env = environment(t, {
+    music_get_library_snapshot: () => ({ ...snapshot(), homePins: [{ kind: "podcastFeed", targetId: "offline", createdAt: 1 }] }),
+    podcast_list_feeds: () => { throw Error("offline"); },
+  });
+  await env.mount();
+  await act(() => new Promise(resolve => setTimeout(resolve, 350)));
+  assert.equal(env.commands.filter(command => command === "podcast_list_feeds").length, 1);
+  assert.ok(!env.commands.includes("music_save_home_pins"));
+});
+
 test("a recovered empty library reveals the real empty state only after recovery", async t => {
   const music = deferred(); const env = environment(t, { music_get_library_snapshot: () => music.promise });
   await env.mount(); assert.equal(document.querySelector(".quickplay"), null);

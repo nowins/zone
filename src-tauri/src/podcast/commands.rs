@@ -130,12 +130,15 @@ pub async fn podcast_refresh_feeds(
 pub async fn podcast_list_feeds(
   state: State<'_, PodcastState>,
   include_unsubscribed: Option<bool>,
+  feed_ids: Option<Vec<String>>,
 ) -> Result<Vec<PodcastFeed>, String> {
   state.ensure_ready()?;
   let db_path = state.db_path.clone();
   let include_unsubscribed = include_unsubscribed.unwrap_or(false);
   tauri::async_runtime::spawn_blocking(move || {
-    if include_unsubscribed {
+    if let Some(ids) = feed_ids {
+      list_selected_feeds(&db_path, include_unsubscribed, Some(&ids))
+    } else if include_unsubscribed {
       list_feeds_with_policy(&db_path, true)
     } else {
       list_feeds(&db_path)

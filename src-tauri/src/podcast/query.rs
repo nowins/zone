@@ -86,7 +86,16 @@ pub(crate) fn list_feeds_with_policy(
   db_path: &Path,
   include_unsubscribed: bool,
 ) -> Result<Vec<PodcastFeed>, String> {
+  list_selected_feeds(db_path, include_unsubscribed, None)
+}
+
+pub(crate) fn list_selected_feeds(
+  db_path: &Path, include_unsubscribed: bool, feed_ids: Option<&[String]>,
+) -> Result<Vec<PodcastFeed>, String> {
+  if feed_ids.is_some_and(|ids| ids.is_empty()) { return Ok(vec![]); }
   let connection = open_database(db_path)?;
+  let ids = feed_ids.map(serde_json::to_string).transpose().map_err(|error| error.to_string())?;
+  let by_id = if ids.is_some() { " AND f.id IN (SELECT value FROM json_each(?1))" } else { "" };
   let mut statement = connection
     .prepare(&format!(
       "
@@ -113,9 +122,13 @@ pub(crate) fn list_feeds_with_policy(
           WHERE latest.feed_id = f.id
           ORDER BY COALESCE(latest.published_at, latest.first_seen_at) DESC, latest.id
           LIMIT 1
+        ),
+        (
+          SELECT COUNT(*) FROM podcast_episode_updates u
+          JOIN podcast_episodes e ON e.id = u.episode_id WHERE e.feed_id = f.id
         )
       FROM podcast_feeds f
-      WHERE {subscription_filter}
+      WHERE {subscription_filter}{by_id}
       ORDER BY f.title COLLATE NOCASE, f.id
       ",
       subscription_filter = if include_unsubscribed {
@@ -126,7 +139,7 @@ pub(crate) fn list_feeds_with_policy(
     ))
     .map_err(|error| format!("无法读取播客订阅：{error}"))?;
   let rows = statement
-    .query_map([], |row| {
+    .query_map(rusqlite::params_from_iter(ids.iter()), |row| {
       Ok(PodcastFeed {
         id: row.get(0)?,
         feed_url: row.get(1)?,
@@ -138,20 +151,16 @@ pub(crate) fn list_feeds_with_policy(
         subscribed: row.get::<_, i64>(7)? != 0,
         subscribed_at: row.get(8)?,
         last_checked_at: row.get(9)?,
-          last_refresh_error: row.get(10)?,
-          latest_episode_at: row.get(11)?,
-          unplayed_count: row.get::<_, i64>(12)?.max(0) as u64,
-          latest_episode_title: row.get(13)?,
-          new_episode_count: 0,
-        })
+        last_refresh_error: row.get(10)?,
+        latest_episode_at: row.get(11)?,
+        unplayed_count: row.get::<_, i64>(12)?.max(0) as u64,
+        latest_episode_title: row.get(13)?,
+        new_episode_count: row.get::<_, i64>(14)?.max(0) as u64,
+      })
     })
     .map_err(|error| format!("无法读取播客订阅：{error}"))?;
-  let mut feeds=rows
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(|error| format!("无法读取播客订阅：{error}"))?;
-  let mut counts=connection.prepare("SELECT COUNT(*) FROM podcast_episode_updates u JOIN podcast_episodes e ON e.id=u.episode_id WHERE e.feed_id=?1").map_err(|e|e.to_string())?;
-  for feed in &mut feeds {feed.new_episode_count=counts.query_row([&feed.id],|r|r.get::<_,i64>(0)).map_err(|e|e.to_string())?.max(0) as u64;}
-  Ok(feeds)
+  rows.collect::<Result<Vec<_>, _>>()
+    .map_err(|error| format!("无法读取播客订阅：{error}"))
 }
 
 pub(crate) fn set_following(db_path: &Path, feed_id: &str, following: bool) -> Result<(), String> {
@@ -1138,6 +1147,13 @@ mod tests {
     assert_eq!(all.len(), 2);
     assert!(all.iter().any(|feed| !feed.subscribed));
     assert!(all.iter().all(|feed| !feed.title.is_empty()));
+    let preview = all.iter().find(|feed| !feed.subscribed).unwrap();
+    let ids = [preview.id.clone(), preview.id.clone(), "unknown".into()];
+    let selected = list_selected_feeds(&state.db_path, true, Some(&ids)).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(serde_json::to_value(&selected[0]).unwrap(), serde_json::to_value(preview).unwrap());
+    assert!(list_selected_feeds(&state.db_path, false, Some(&ids)).unwrap().is_empty());
+    assert!(list_selected_feeds(&state.db_path, true, Some(&[])).unwrap().is_empty());
     let followed = all.iter().find(|feed| feed.subscribed).expect("followed feed");
     assert_eq!(followed.latest_episode_title.as_deref(), Some("第一集"));
 

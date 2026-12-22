@@ -76,15 +76,15 @@ test("podcast pins share the home pin pipeline without music payloads", () => {
   );
 });
 
-test("app loads every feed for pins and reconciles only after a successful load", () => {
+test("app loads only requested feeds for pins and reconciles only after a successful load", () => {
   includes(
     appSource,
-    /podcast_list_feeds", \{ includeUnsubscribed: true \}/,
+    /podcast_list_feeds", \{ includeUnsubscribed: true, feedIds \}/,
     "pin resolution must include unsubscribed preview feeds",
   );
   includes(
     appSource,
-    /podcastPinFeedsLoadedRef\.current\) return;[\s\S]{0,400}pin\.kind !== "podcastFeed"/,
+    /request !== podcastPinRead\.current[\s\S]{0,400}pin\.kind !== "podcastFeed"[\s\S]{0,120}!pinnedPodcastFeedIds\.has\(pin\.targetId\) \|\| returned\.has\(pin\.targetId\)/,
     "a failed feed load must never strip pinned shows",
   );
   includes(
