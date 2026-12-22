@@ -19,6 +19,11 @@
   to { opacity: 1; }
 }
 
+.now-mosaic-surface {
+  position: absolute;
+  inset: 0;
+}
+
 .now-mosaic-canvas {
   position: absolute;
   inset: 0;

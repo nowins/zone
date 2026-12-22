@@ -34,7 +34,8 @@ test("actual Canvas effects survive StrictMode, sleep when static and wake for c
   window.cancelAnimationFrame = id => frames.delete(id);
   // Zero-size layout bypasses rasterization, keeping this a lifecycle test.
   let canvasWidth = 0;
-  dom.window.HTMLCanvasElement.prototype.getBoundingClientRect = () => ({ width: canvasWidth, height: 0 });
+  dom.window.HTMLDivElement.prototype.getBoundingClientRect =
+    dom.window.HTMLCanvasElement.prototype.getBoundingClientRect = () => ({ width: canvasWidth, height: 0 });
   dom.window.HTMLCanvasElement.prototype.getContext = () => ({});
   globalThis.ResizeObserver = class { constructor(callback) { resize = callback; } observe() {} disconnect() {} };
   const root = createRoot(document.getElementById("root"));

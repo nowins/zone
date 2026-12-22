@@ -38,8 +38,11 @@ export { buildCanvasMosaicTiles } from './src/utils/nowPlayingCanvas';`, resolve
         const instance = {disposed:false, frame:null};
         fixture.instances.push(instance);
         return {
+          canvas,
           get available() { return !instance.disposed && !fixture.lost; },
           begin(size) {
+            canvas.width = Math.floor(size.width * size.rasterScale);
+            canvas.height = Math.floor(size.height * size.rasterScale);
             fixture.begins++;
             instance.frame = {size:{...size},covers:[]};
             fixture.frames.push(instance.frame);
@@ -334,7 +337,11 @@ test("the GPU wall receives raw covers and matches the settled Canvas tile bound
     await fixture.render({ playing: false });
     assert.deepEqual(fixture.step(2000), [], "successful GPU output replaces individual 2D cover drawing");
     const frame = fixture.gpu.frames.at(-1);
-    assert.equal(fixture.gpu.composites.at(-1), frame);
+    const wall = document.querySelector(".now-mosaic-canvas");
+    assert.equal(wall.frame, frame, "present the completed GPU frame directly");
+    assert.deepEqual([wall.width, wall.height], [2360, 1520]);
+    assert.deepEqual(fixture.gpu.composites, []);
+    assert.equal(fixture.gpu.wallContexts, 0, "no second full-size 2D backing store");
     assert.deepEqual(frame.size, { width: 1180, height: 760, rasterScale: 2, dpiScale: 2 });
     const tiles = buildCanvasMosaicTiles(1180, 760, []);
     assert.equal(frame.covers.length, tiles.length);
@@ -361,6 +368,25 @@ test("the GPU wall receives raw covers and matches the settled Canvas tile bound
   }
 });
 
+test("a paused GPU wall wakes on context loss and presents the complete fallback before sleeping", async () => {
+  const fixture = await createWallFixture({ gpu: true });
+  try {
+    await fixture.render({ playing: false });
+    fixture.step(2000);
+    fixture.step(2000);
+    assert.equal(fixture.frameCount(), 0);
+    const wall = document.querySelector(".now-mosaic-canvas");
+    fixture.gpu.lost = true;
+    wall.dispatchEvent(new window.Event("webglcontextlost"));
+    assert.equal(fixture.frameCount(), 1);
+    assert.equal(fixture.step(16).length, wall.frame.covers.length);
+    assert.ok(!wall.isConnected);
+    assert.equal(document.querySelectorAll(".now-mosaic-canvas").length, 1);
+    fixture.step(2000);
+    assert.equal(fixture.frameCount(), 0);
+  } finally { await fixture.dispose(); }
+});
+
 for (const failure of ["cover", "finish", "begin", "context loss"]) {
   test(`a GPU ${failure} failure redraws the whole current frame once and permanently falls back`, async () => {
     const fixture = await createWallFixture({ gpu: true });
@@ -370,6 +396,7 @@ for (const failure of ["cover", "finish", "begin", "context loss"]) {
       const coverCount = fixture.gpu.frames.at(-1).covers.length;
       const advanceCount = fixture.advanceCount();
       const composites = fixture.gpu.composites.length;
+      const oldWall = document.querySelector(".now-mosaic-canvas");
       if (failure === "cover") fixture.gpu.failCoverAt = 5;
       else if (failure === "finish") fixture.gpu.failFinish = true;
       else if (failure === "begin") fixture.gpu.failBegin = true;
@@ -378,7 +405,9 @@ for (const failure of ["cover", "finish", "begin", "context loss"]) {
       const fallback = fixture.step(16);
       assert.equal(fallback.length, coverCount, "tiles before and after the rejected GPU draw all render this frame");
       assert.equal(fixture.advanceCount() - advanceCount, coverCount, "renderer retry must not advance any artwork twice");
-      assert.equal(fixture.gpu.composites.length, composites, "a partially rendered GPU target is never presented");
+      assert.ok(!oldWall.isConnected, "a partially rendered GPU target is never presented");
+      assert.equal(document.querySelectorAll(".now-mosaic-canvas").length, 1);
+      assert.equal(fixture.gpu.composites.length, composites);
       assert.ok(fallback.every(draw => draw.material && draw.alpha === 1), "the current original cover assignments remain intact");
       assert.equal(fixture.colorFieldComposites().at(-1).mode, "overlay", "the complete fallback includes the light field");
       assert.ok(fixture.gpu.instances.every(instance => instance.disposed));
@@ -499,7 +528,7 @@ async function createWallFixture({ pending = [], dpi = 1, gpu = false, imageSize
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   window.__TAURI_INTERNALS__ = { convertFileSrc: path => path };
   const gpuFixture = { enabled: gpu, failCreate: false, failBegin: false, failFinish: false,
-    failCoverAt: null, lost: false, attempts: 0, begins: 0, finishes: 0, frames: [], instances: [], composites: [] };
+    wallContexts: 0, failCoverAt: null, lost: false, attempts: 0, begins: 0, finishes: 0, frames: [], instances: [], composites: [] };
   window.__mosaicGpuFixture = gpuFixture;
   window.__mosaicAdvanceCalls = 0;
   const frames = new Map();
@@ -546,11 +575,13 @@ async function createWallFixture({ pending = [], dpi = 1, gpu = false, imageSize
     addEventListener() {}
     removeEventListener() {}
   };
-  dom.window.HTMLCanvasElement.prototype.getBoundingClientRect = () => ({ width, height });
+  dom.window.HTMLDivElement.prototype.getBoundingClientRect =
+    dom.window.HTMLCanvasElement.prototype.getBoundingClientRect = () => ({ width, height });
   const contexts = new WeakMap();
   dom.window.HTMLCanvasElement.prototype.getContext = function () {
     if (rasterFailure && this.className !== "now-mosaic-canvas") return null;
     if (contexts.has(this)) return contexts.get(this);
+    if (this.className === "now-mosaic-canvas") gpuFixture.wallContexts++;
     let slot;
     let scaleX = 1;
     let path = [];

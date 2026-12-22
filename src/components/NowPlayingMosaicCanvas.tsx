@@ -89,7 +89,7 @@ export function NowPlayingMosaicCanvas({
   isPlaying: boolean;
   onInitialRevealStart?: () => void;
 }) {
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const sizeRef = useRef({ width: 0, height: 0, dpr: 1, dpiScale: 1 });
   const tilesRef = useRef<MosaicTile[]>([]);
   const artworkRef = useRef<Array<MosaicArtworkState<IrisMediaImage>>>([]);
@@ -161,12 +161,12 @@ export function NowPlayingMosaicCanvas({
   }, [reducedMotion]);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    const surface = surfaceRef.current;
+    if (!surface) return;
 
     let resolutionQuery: MediaQueryList | null = null;
     const resize = () => {
-      const rect = canvas.getBoundingClientRect();
+      const rect = surface.getBoundingClientRect();
       const dpiScale = Math.max(1, window.devicePixelRatio || 1);
       if (!resolutionQuery || sizeRef.current.dpiScale !== dpiScale) {
         resolutionQuery?.removeEventListener("change", resize);
@@ -179,9 +179,6 @@ export function NowPlayingMosaicCanvas({
       if (sizeRef.current.width === width && sizeRef.current.height === height && sizeRef.current.dpiScale === dpiScale) return;
       const geometryChanged = sizeRef.current.width !== width || sizeRef.current.height !== height;
       sizeRef.current = { width, height, dpr, dpiScale };
-      const pixelWidth = Math.floor(width * dpr), pixelHeight = Math.floor(height * dpr);
-      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
       invalidateRef.current();
       if (!geometryChanged) return;
       const previousTiles = tilesRef.current;
@@ -208,7 +205,7 @@ export function NowPlayingMosaicCanvas({
     };
 
     const observer = new ResizeObserver(resize);
-    observer.observe(canvas);
+    observer.observe(surface);
     window.addEventListener("resize", resize);
     resize();
     return () => {
@@ -219,11 +216,26 @@ export function NowPlayingMosaicCanvas({
   }, []);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const context = canvas?.getContext("2d");
-    if (!canvas || !context) return;
+    const surface = surfaceRef.current;
+    if (!surface) return;
     let gpu: IrisGpuRenderer | null = null;
-    try { gpu = createIrisGpuRenderer(canvas.ownerDocument); } catch { /* Keep Canvas available when the GPU driver rejects initialization. */ }
+    let fallback: HTMLCanvasElement | null = null;
+    try { gpu = createIrisGpuRenderer(surface.ownerDocument); } catch { /* The driver rejected initialization. */ }
+    const releaseGpu = () => {
+      gpu?.canvas.removeEventListener("webglcontextlost", invalidate);
+      gpu?.dispose();
+      gpu = null;
+    };
+    const getFallback = () => {
+      const canvas = fallback ??= surface.ownerDocument.createElement("canvas");
+      canvas.className = "now-mosaic-canvas";
+      const { width, height, dpr } = sizeRef.current;
+      const pixelWidth = Math.floor(width * dpr), pixelHeight = Math.floor(height * dpr);
+      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+      const context = canvas.getContext("2d");
+      return context ? { canvas, context } : null;
+    };
 
     const draw = (time: number) => {
       try {
@@ -233,8 +245,8 @@ export function NowPlayingMosaicCanvas({
         const motionEnabled = motionEnabledRef.current;
         sceneTimeRef.current += deltaSeconds * (motionEnabled ? (isPlayingRef.current ? 1 : 0) : 0);
         const palette = advanceMosaicPalette(paletteClockRef.current!, deltaSeconds * 1000, isPlayingRef.current, !motionEnabled);
-        const gpuFailed = drawMosaic(
-          context,
+        const wall = drawMosaic(
+          getFallback,
           sizeRef.current,
           tilesRef.current,
           albumsRef.current,
@@ -252,7 +264,13 @@ export function NowPlayingMosaicCanvas({
           gpu,
           cacheRef.current.images,
         );
-        if (gpuFailed) { gpu?.dispose(); gpu = null; }
+        if (wall) {
+          if (gpu && wall !== gpu.canvas) releaseGpu();
+          if (surface.firstChild !== wall) {
+            wall.className = "now-mosaic-canvas";
+            surface.replaceChildren(wall);
+          }
+        }
         if (flipRef.current.tileIndex < 0 && pendingAlbumsRef.current) {
           albumsRef.current = pendingAlbumsRef.current;
           pendingAlbumsRef.current = null;
@@ -298,6 +316,7 @@ export function NowPlayingMosaicCanvas({
     // make the second setup believe a loop is still alive.
     if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
     frameRef.current = null;
+    gpu?.canvas.addEventListener("webglcontextlost", invalidate);
     imageReadyListeners.add(invalidate);
     invalidate();
     document.addEventListener("visibilitychange", invalidate);
@@ -310,15 +329,17 @@ export function NowPlayingMosaicCanvas({
       if (frameRef.current) window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
       lastTimeRef.current = null;
-      gpu?.dispose();
+      releaseGpu();
+      surface.replaceChildren();
+      fallback = null;
     };
   }, []);
 
-  return <canvas ref={canvasRef} className="now-mosaic-canvas" aria-hidden="true" />;
+  return <div ref={surfaceRef} className="now-mosaic-surface" aria-hidden="true" />;
 }
 
 function drawMosaic(
-  context: CanvasRenderingContext2D,
+  getFallback: () => { canvas: HTMLCanvasElement; context: CanvasRenderingContext2D } | null,
   size: { width: number; height: number; dpr: number; dpiScale: number },
   tiles: MosaicTile[],
   albums: AlbumGroup[],
@@ -337,7 +358,7 @@ function drawMosaic(
   imageCache: Map<string, IrisMediaImage>,
 ) {
   const { width, height, dpr } = size;
-  if (width <= 1 || height <= 1) return false;
+  if (width <= 1 || height <= 1) return null;
 
   const readyAlbums = albums.filter(album => album.coverPath && imageCache.has(album.coverPath));
   const fallbackImages = readyAlbums.map(album => imageCache.get(album.coverPath!)!);
@@ -369,25 +390,10 @@ function drawMosaic(
     const back = path ? imageCache.get(path) : null;
     if (front && back) flipArtworkRef.current = { tileIndex: flipState.tileIndex, startedAt: flipState.startedAt, front, back };
   }
-  context.setTransform(dpr, 0, 0, dpr, 0, 0);
-  context.imageSmoothingEnabled = true;
-  context.imageSmoothingQuality = "high";
-  context.clearRect(0, 0, width, height);
-  context.fillStyle = "#030303";
-  context.fillRect(0, 0, width, height);
-
   const motion = createMosaicMotion(motionEnabled ? sceneSeconds : 0);
   const camera = createMosaicCamera(width, height, motion.scale, motion.driftX, motion.driftY, size.dpiScale);
   const revealElapsed = time - wallRevealStartedAt;
   const wallReveal = mosaicLightRevealAmount(revealElapsed, motionEnabled);
-
-  let gpuFrame: IrisGpuRenderer | null = null;
-  let gpuFailed = false;
-  if (gpu) {
-    try { gpuFrame = gpu.available && gpu.begin({ width, height, rasterScale: dpr, dpiScale: size.dpiScale }) ? gpu : null; }
-    catch { gpuFrame = null; }
-    gpuFailed = gpuFrame === null;
-  }
 
   // Advance artwork once before choosing a renderer. A rejected GPU frame can
   // then redraw every tile without retargeting a dissolve or changing a turn.
@@ -410,41 +416,45 @@ function drawMosaic(
       flip, frame: { image, previous: isFlipping ? null : state.previous, mix } };
   });
 
+  if (gpu) {
+    try {
+      if (gpu.available && gpu.begin({ width, height, rasterScale: dpr, dpiScale: size.dpiScale })) {
+        const complete = prepared.every(({ tile, tileReveal, revealScale, flip, frame }) =>
+          tileReveal <= 0 || drawGpuTile(gpu, tile, camera, flip, frame, tileReveal, revealScale));
+        if (complete) {
+          const wall = gpu.finishWall({ palette, timeSeconds: sceneSeconds, pathIndex: lightPath, opacity: wallReveal });
+          if (wall) return wall;
+        }
+      }
+    } catch { /* Redraw the same prepared frame on a separate surface. */ }
+  }
+  const target = getFallback();
+  if (!target) return null;
+  const { canvas, context } = target;
+  context.setTransform(dpr, 0, 0, dpr, 0, 0);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  context.clearRect(0, 0, width, height);
+  context.fillStyle = "#030303";
+  context.fillRect(0, 0, width, height);
   context.save();
   context.translate(width / 2, height / 2);
   context.scale(motion.scale, motion.scale);
   context.translate(-width / 2 + motion.driftX, -height / 2 + motion.driftY);
-
-  const drawTiles = (renderer: IrisGpuRenderer | null) => {
-    for (const { tile, tileReveal, revealScale, flip, frame } of prepared) {
-      if (tileReveal <= 0) continue;
-      context.save();
-      try {
-        context.globalAlpha *= tileReveal;
-        context.translate(tile.x + tile.width / 2, tile.y + tile.height / 2);
-        context.scale(revealScale, revealScale);
-        context.translate(-tile.x - tile.width / 2, -tile.y - tile.height / 2);
-        if (!drawTile(context, tile, camera, flip, frame, renderer, tileReveal, revealScale)) return false;
-      } finally { context.restore(); }
-    }
-    return true;
-  };
-  let gpuWall: HTMLCanvasElement | null = null;
-  if (gpuFrame) {
+  for (const { tile, tileReveal, revealScale, flip, frame } of prepared) {
+    if (tileReveal <= 0) continue;
+    context.save();
     try {
-      if (drawTiles(gpuFrame)) gpuWall = gpuFrame.finishWall({ palette, timeSeconds: sceneSeconds, pathIndex: lightPath, opacity: wallReveal });
-    } catch { gpuWall = null; }
-    gpuFailed = gpuWall === null;
+      context.globalAlpha *= tileReveal;
+      context.translate(tile.x + tile.width / 2, tile.y + tile.height / 2);
+      context.scale(revealScale, revealScale);
+      context.translate(-tile.x - tile.width / 2, -tile.y - tile.height / 2);
+      drawTile(context, tile, camera, flip, frame);
+    } finally { context.restore(); }
   }
-  if (!gpuWall) drawTiles(null);
   context.setTransform(dpr, 0, 0, dpr, 0, 0);
-
   context.globalAlpha = wallReveal;
-  if (gpuWall) {
-    context.globalAlpha = 1;
-    context.drawImage(gpuWall, 0, 0, width, height);
-    context.globalAlpha = wallReveal;
-  } else drawMosaicColorField(
+  drawMosaicColorField(
     context,
     colorFieldRendererRef,
     palette,
@@ -456,7 +466,7 @@ function drawMosaic(
     time,
   );
   context.restore();
-  return gpuFailed;
+  return canvas;
 }
 
 function drawMosaicColorField(
@@ -531,42 +541,49 @@ function createColorFieldRenderer(aspectRatio: number): MosaicColorFieldRenderer
   };
 }
 
-function drawTile(
-  context: CanvasRenderingContext2D,
+type TileFlip = { progress: number; direction: -1 | 1; artwork: MosaicFlipArtwork } | null;
+
+function drawGpuTile(
+  gpu: IrisGpuRenderer,
   tile: MosaicTile,
   camera: MosaicCamera,
-  flip: {
-    progress: number;
-    direction: -1 | 1;
-    artwork: MosaicFlipArtwork;
-  } | null,
+  flip: TileFlip,
   artwork: MosaicTileArtwork,
-  gpu: IrisGpuRenderer | null,
   tileReveal: number,
   revealScale: number,
 ) {
   const isFlipping = flip !== null && flip.progress >= 0 && flip.progress <= 1;
   const turn = mosaicFlipFrame(isFlipping ? flip.progress * NOW_PLAYING_MOTION.mosaicTurnFade : 0);
   const { image, mix } = artwork;
-  if (gpu) {
-    const width = tile.width - 2, height = tile.height - 2;
-    const face = { x: tile.x + tile.width / 2 * (1 - revealScale) + revealScale,
-      y: tile.y + tile.height / 2 * (1 - revealScale) + revealScale,
-      width: width * revealScale, height: height * revealScale };
-    const angle = isFlipping ? turn.angle * flip.direction : 0;
-    const vertices: IrisQuad<IrisProjectedVertex> = [projectMosaicVertex(face, camera, angle, 0, 0),
-      projectMosaicVertex(face, camera, angle, 1, 0), projectMosaicVertex(face, camera, angle, 1, 1),
-      projectMosaicVertex(face, camera, angle, 0, 1)];
-    if (image) {
-      const size = irisMediaImageSize(image);
-      const previousSize = artwork.previous ? irisMediaImageSize(artwork.previous) : null;
-      return gpu.cover({ image, previous: !isFlipping ? artwork.previous : null, mix,
-        vertices, uv: irisCoverCropUv(size.width, size.height, width, height),
-        previousUv: previousSize ? irisCoverCropUv(previousSize.width, previousSize.height, width, height) : undefined,
-        opacity: mosaicCoverVertexAlpha(isFlipping ? turn.alpha : 1, tileReveal), backingOpacity: tileReveal });
-    }
-    return true;
+  const width = tile.width - 2, height = tile.height - 2;
+  const face = { x: tile.x + tile.width / 2 * (1 - revealScale) + revealScale,
+    y: tile.y + tile.height / 2 * (1 - revealScale) + revealScale,
+    width: width * revealScale, height: height * revealScale };
+  const angle = isFlipping ? turn.angle * flip.direction : 0;
+  const vertices: IrisQuad<IrisProjectedVertex> = [projectMosaicVertex(face, camera, angle, 0, 0),
+    projectMosaicVertex(face, camera, angle, 1, 0), projectMosaicVertex(face, camera, angle, 1, 1),
+    projectMosaicVertex(face, camera, angle, 0, 1)];
+  if (image) {
+    const size = irisMediaImageSize(image);
+    const previousSize = artwork.previous ? irisMediaImageSize(artwork.previous) : null;
+    return gpu.cover({ image, previous: !isFlipping ? artwork.previous : null, mix,
+      vertices, uv: irisCoverCropUv(size.width, size.height, width, height),
+      previousUv: previousSize ? irisCoverCropUv(previousSize.width, previousSize.height, width, height) : undefined,
+      opacity: mosaicCoverVertexAlpha(isFlipping ? turn.alpha : 1, tileReveal), backingOpacity: tileReveal });
   }
+  return true;
+}
+
+function drawTile(
+  context: CanvasRenderingContext2D,
+  tile: MosaicTile,
+  camera: MosaicCamera,
+  flip: TileFlip,
+  artwork: MosaicTileArtwork,
+) {
+  const isFlipping = flip !== null && flip.progress >= 0 && flip.progress <= 1;
+  const turn = mosaicFlipFrame(isFlipping ? flip.progress * NOW_PLAYING_MOTION.mosaicTurnFade : 0);
+  const { image, mix } = artwork;
   context.save();
   context.beginPath();
   context.rect(tile.x + 1, tile.y + 1, tile.width - 2, tile.height - 2);
@@ -590,7 +607,7 @@ function drawTile(
       else drawImageCover(context, getCoverMaterial(image), face.x, face.y, face.width, face.height);
     }
     context.restore();
-    return true;
+    return;
   }
   context.clip();
   context.fillStyle = "#000";
@@ -609,7 +626,6 @@ function drawTile(
   }
 
   context.restore();
-  return true;
 }
 
 function getTurnSurface(image: IrisMediaImage) {
