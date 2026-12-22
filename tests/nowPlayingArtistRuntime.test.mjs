@@ -43,6 +43,7 @@ test("the artist layer needs two decoded photos and reports opacity only at comp
   try {
     env.advance(5200);
     assert.equal(env.opacity(), 0);
+    assert.deepEqual(env.canvasSize(), { width: 0, height: 0 }, "a pending second image needs no surface");
     assert.deepEqual(env.opaqueChanges, []);
     await env.finishImage("photo-b");
     env.advance(2080);
@@ -61,6 +62,12 @@ test("single or failed photos keep the grid visible without a continuous frame l
     try {
       env.step(40);
       assert.equal(env.frameCount(), 0, "a settled insufficient pool needs no waiting loop");
+      assert.deepEqual(env.canvasSize(), { width: 0, height: 0 });
+      assert.equal(env.hasArtistContext(), false);
+      env.resize(920, 620);
+      env.dpi(2);
+      env.step(40);
+      assert.equal(env.hasArtistContext(), false);
       env.advance(6000);
       assert.equal(env.opacity(), 0);
       assert.equal(env.frameCount(), 0);
@@ -189,6 +196,7 @@ test("artist changes reveal the grid before retiring old pixels, and stale decod
     assert.ok(env.opacity() < oldOpacity && env.opacity() > 0.99, "the first 40ms frame advances the fade continuously");
     env.advance(2200);
     assert.equal(env.opacity(), 0);
+    assert.deepEqual(env.canvasSize(), { width: 0, height: 0 }, "retired pixels are released after the dissolve");
     await env.render({ tracks: makeTracks("Third", ["single"]) });
     await env.finishImage("other-a");
     await env.finishImage("other-b");
@@ -660,6 +668,7 @@ async function fixture({ paths = ["photo-a", "photo-b"], pending = [], failed = 
     fallback: () => document.querySelector(".now-artist-canvas").classList.contains("is-fallback"),
     imageRasters: () => imageRasters, imageSources: () => imageSources,
     decodedImages: () => decodedImages,
+    hasArtistContext: () => contexts.has(document.querySelector(".now-artist-canvas")),
     canvasSize: () => { const canvas = document.querySelector(".now-artist-canvas"); return { width: canvas.width, height: canvas.height }; },
     resolutionListeners: () => resolutionQueries.reduce((total, query) => total + query.listeners.size, 0),
     dpi(value) { window.devicePixelRatio = value; [...resolutionQueries].forEach(query => [...query.listeners].forEach(listener => listener())); },
