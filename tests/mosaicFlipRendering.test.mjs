@@ -12,6 +12,13 @@ export { buildCanvasMosaicTiles } from './src/utils/nowPlayingCanvas';`, resolve
   plugins: [{ name: "observed-wall-renderer", setup(build) {
     build.onResolve({ filter: /\.ts$/, namespace: "observed-wall-renderer" }, args => ({ path: args.path, namespace: "file" }));
     build.onResolve({ filter: /\/irisGpuRenderer$/ }, () => ({ path: "wall-gpu", namespace: "observed-wall-renderer" }));
+    build.onResolve({ filter: /\/surfaceSnapshot$/ }, () => ({ path: "departure", namespace: "observed-wall-renderer" }));
+    build.onLoad({ filter: /departure/, namespace: "observed-wall-renderer" }, () => ({ contents: `
+      export function retireAfterDeparture(node, release) {
+        if (window.__pendingWall) window.__pendingWall.push(release);
+        else release(false);
+      }
+    ` }));
     build.onResolve({ filter: /\/nowPlayingCanvas$/ }, () => ({ path: "wall-clock", namespace: "observed-wall-renderer" }));
     build.onLoad({ filter: /wall-clock/, namespace: "observed-wall-renderer" }, () => ({ contents: `
       import * as original from ${JSON.stringify(`${process.cwd().replaceAll("\\", "/")}/src/utils/nowPlayingCanvas.ts`)};
@@ -178,6 +185,45 @@ test("only the first visible wall frame acquires WebGL, including under StrictMo
   } finally { await fixture.dispose(); }
   assert.ok(fixture.gpu.instances[0].disposed);
 });
+
+test("a genuine reversal reuses the canvas without keeping a second draw loop", async () => {
+  const fixture = await createWallFixture({ gpu: true });
+  try {
+    fixture.step(2400);
+    const canvas = document.querySelector(".now-mosaic-canvas");
+    await fixture.depart(true);
+    assert.equal(fixture.frameCount(), 0);
+    await fixture.render();
+    fixture.step();
+    assert.ok(document.querySelector(".now-mosaic-canvas") === canvas);
+    assert.equal(fixture.gpu.attempts, 1);
+    assert.equal(fixture.frameCount(), 1);
+    await fixture.depart(false);
+    assert.ok(fixture.gpu.instances[0].disposed);
+  } finally { await fixture.dispose(); }
+});
+
+for (const mode of ["hidden", "resize", "loss", "timeout"]) {
+  test(`the pending reversed wall is released on ${mode}`, async () => {
+    const fixture = await createWallFixture({ gpu: true });
+    try {
+      fixture.step(2400);
+      const old = document.querySelector(".now-mosaic-canvas");
+      let expire;
+      if (mode === "timeout") window.setTimeout = callback => { expire = callback; return 1; };
+      await fixture.depart(true);
+      assert.equal(fixture.gpu.instances[0].disposed, false);
+      if (mode === "hidden") { fixture.hide(true); fixture.hide(false); }
+      if (mode === "resize") window.dispatchEvent(new window.Event("resize"));
+      if (mode === "loss") old.dispatchEvent(new window.Event("webglcontextlost"));
+      if (mode === "timeout") expire();
+      assert.equal(fixture.gpu.instances[0].disposed, true);
+      await fixture.render();
+      fixture.step();
+      assert.equal(fixture.gpu.attempts, 2);
+    } finally { await fixture.dispose(); }
+  });
+}
 
 test("a rotating album keeps the other nineteen covers warm and releases old albums", async () => {
   const fixture = await createWallFixture({ gpu: true });
@@ -770,6 +816,13 @@ async function createWallFixture({ pending = [], dpi = 1, gpu = false, imageSize
     materialWrites: () => materialWrites,
     decodedImages: () => decodedImages, imageRasters: () => imageRasters,
     gpu: gpuFixture,
+    async depart(reversing) {
+      const pending = window.__pendingWall = [];
+      await act(async () => root.render(null));
+      delete window.__pendingWall;
+      assert.ok(pending.length > 0);
+      for (const release of pending) release(reversing);
+    },
     advanceCount: () => window.__mosaicAdvanceCalls,
     observedFlip: () => ({ ...window.__mosaicObservedFlip }),
     time: () => now,

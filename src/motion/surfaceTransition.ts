@@ -51,7 +51,7 @@ export class SurfaceTransition {
       ? page : undefined;
     const snapshot = source && enabled ? snapshotSurface(source, transfer) : null;
     const sourceBrowse = snapshot && content ? captureBrowseFrames(snapshot.node) : null;
-    this.stop();
+    this.reset(!!(snapshot && returning && to === "nowPlaying"));
     this.returning = returning;
     this.returningBrowse = returningBrowse;
     this.sourceBrowse = sourceBrowse;
@@ -151,19 +151,23 @@ export class SurfaceTransition {
   }
 
   stop(): void {
+    this.reset(false);
+  }
+
+  private reset(reversing: boolean): void {
     this.revealPending?.(); this.revealPending = null;
     this.browsing?.(); this.browsing = null;
     for (const animation of this.incoming) { animation.onfinish = null; animation.cancel(); }
     this.incoming = [];
-    this.clearOutgoing();
+    this.clearOutgoing(reversing);
     this.plan = null; this.source = null; this.returning = null;
     this.returningBrowse = null; this.sourceBrowse = null;
   }
 
-  private clearOutgoing(): void {
+  private clearOutgoing(reversing = false): void {
     this.handoffShell?.removeAttribute("data-surface-handoff"); this.handoffShell = null;
     if (!this.outgoing) return;
     this.outgoing.animation.onfinish = null; this.outgoing.animation.cancel();
-    removeDeparture(this.outgoing.layer); this.outgoing = null;
+    removeDeparture(this.outgoing.layer, reversing); this.outgoing = null;
   }
 }

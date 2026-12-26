@@ -33,6 +33,7 @@ type WallCache = {
   access: CoverAccess;
   images: Map<string, IrisMediaImage>;
   pending: Map<string, Promise<IrisMediaImage | null>>;
+  takeReturning?: () => IrisGpuRenderer | undefined;
 };
 
 const caches = new WeakMap<CoverAccess, WallCache>();
@@ -44,6 +45,29 @@ function wallCacheFor(access: CoverAccess): WallCache {
   }
   return cache;
 }
+// Only a navigation that has already reversed can transfer a renderer. No
+// ordinary exit retains a warm context, and an interrupted mount has a deadline.
+function returnWall(cache: WallCache, renderer: IrisGpuRenderer) {
+  cache.takeReturning?.()?.dispose();
+  const take = () => {
+    if (cache.takeReturning !== take) return;
+    delete cache.takeReturning;
+    window.clearTimeout(deadline);
+    window.removeEventListener("resize", discard);
+    document.removeEventListener("visibilitychange", discard);
+    document.removeEventListener(WINDOW_VISIBILITY_EVENT, discard);
+    renderer.canvas.removeEventListener("webglcontextlost", discard);
+    return renderer;
+  };
+  const discard = () => take()?.dispose();
+  const deadline = window.setTimeout(discard, NOW_PLAYING_MOTION.coverExit);
+  cache.takeReturning = take;
+  window.addEventListener("resize", discard);
+  document.addEventListener("visibilitychange", discard);
+  document.addEventListener(WINDOW_VISIBILITY_EVENT, discard);
+  renderer.canvas.addEventListener("webglcontextlost", discard);
+}
+
 const turnSurfaces = new WeakMap<IrisMediaImage, HTMLCanvasElement>();
 const coverMaterials = new WeakMap<IrisMediaImage, HTMLCanvasElement>();
 const MAX_WALL_IMAGE_EDGE = 384;
@@ -241,8 +265,13 @@ export function NowPlayingMosaicCanvas({
     const draw = (time: number) => {
       try {
         if (gpu === undefined) {
-          try { gpu = createIrisGpuRenderer(surface.ownerDocument, WALL_MAX_IMAGE_CACHE, "wall"); }
-          catch { gpu = null; }
+          const returning = cacheRef.current.takeReturning?.();
+          if (returning?.available && returning.canvas.ownerDocument === surface.ownerDocument) gpu = returning;
+          else {
+            returning?.dispose();
+            try { gpu = createIrisGpuRenderer(surface.ownerDocument, WALL_MAX_IMAGE_CACHE, "wall"); }
+            catch { gpu = null; }
+          }
           gpu?.canvas.addEventListener("webglcontextlost", invalidate);
         }
         const previousTime = lastTimeRef.current ?? time;
@@ -335,8 +364,11 @@ export function NowPlayingMosaicCanvas({
       frameRef.current = null;
       lastTimeRef.current = null;
       gpu?.canvas.removeEventListener("webglcontextlost", invalidate);
-      retireAfterDeparture(surface, () => {
-        releaseGpu();
+      retireAfterDeparture(surface, reversing => {
+        if (reversing && gpu?.available && isDocumentVisible()) {
+          returnWall(cacheRef.current, gpu);
+          gpu = null;
+        } else releaseGpu();
         surface.replaceChildren();
         fallback = null;
       });

@@ -24,21 +24,22 @@ export function surfaceOffset(node: HTMLElement): { x: number; y: number } {
   return { x: matrix.m41, y: matrix.m42 };
 }
 
-const retirements = new WeakMap<Element, (() => void)[]>();
+type Retirement = (reversing: boolean) => void;
+const retirements = new WeakMap<Element, Retirement[]>();
 
 /** Stop all effects on unmount. Only keep the already painted pixels until the fade ends. */
-export function retireAfterDeparture(node: HTMLElement, release: () => void): void {
+export function retireAfterDeparture(node: HTMLElement, release: Retirement): void {
   const layer = node.closest(".motion-departure");
   const pending = layer && retirements.get(layer);
   if (pending) pending.push(release);
-  else release();
+  else release(false);
 }
 
-export function removeDeparture(layer: HTMLElement) {
+export function removeDeparture(layer: HTMLElement, reversing = false) {
   layer.remove();
   const pending = retirements.get(layer);
   retirements.delete(layer);
-  pending?.forEach(release => release());
+  pending?.forEach(release => release(reversing));
 }
 
 function removeLiveAttributes(node: Element) {

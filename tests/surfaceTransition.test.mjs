@@ -125,6 +125,23 @@ test("a managed stage hands off its actual pixels only after React detaches it",
   assert.equal(canvas.isConnected, false);
 });
 
+test("only an immediate return to the departing stage offers its rendering resources", async t => {
+  const { retireAfterDeparture } = await import("../.tmp/visualizer-tests/motion/surfaceSnapshot.js");
+  for (const [target, enabled] of [["nowPlaying", true], ["nowPlaying", false], ["collection", true]]) {
+    const { host, motion, mount } = setup(t);
+    host.closest(".shell").dataset.pageMotion = "managed";
+    const page = mount("now-playing-stage");
+    motion.prepare("nowPlaying", "quickplay", resolvePageTransition("nowPlaying", "quickplay"), true);
+    mount("quickplay");
+    motion.enter();
+    const released = [];
+    retireAfterDeparture(page, reversing => released.push(reversing));
+    motion.prepare("quickplay", target, resolvePageTransition("quickplay", target), enabled);
+    motion.stop();
+    assert.deepEqual(released, [target === "nowPlaying" && enabled]);
+  }
+});
+
 test("immersive arrival keeps the detached panorama and glow, including interruption", t => {
   const { document, host, motion, mount } = setup(t);
   const shell = host.closest(".shell");
