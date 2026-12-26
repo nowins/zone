@@ -1210,16 +1210,7 @@ pub(crate) fn start_play_session(
         id, track_id, started_at, ended_at, start_position_ms, end_position_ms,
         duration_ms, listened_ms, outcome, source, session_kind
       ) VALUES (?1, ?2, ?3, NULL, ?4, NULL, ?5, 0, 'playing', ?6, 'music')
-      ON CONFLICT(id) DO UPDATE SET
-        track_id = excluded.track_id,
-        started_at = excluded.started_at,
-        start_position_ms = excluded.start_position_ms,
-        duration_ms = excluded.duration_ms,
-        outcome = 'playing',
-        source = excluded.source,
-        ended_at = NULL,
-        end_position_ms = NULL,
-        listened_ms = 0
+      ON CONFLICT(id) DO NOTHING
       ",
       params![
         input.session_id,
@@ -1274,8 +1265,9 @@ pub(crate) fn end_play_session(
     input.duration_ms,
   );
 
-  // Ensure a start row exists even if start event was missed.
-  transaction
+  // The terminal write is the receipt. A repeated end or a delayed start
+  // cannot reopen it, even if the success reply was lost on page teardown.
+  let applied = transaction
     .execute(
       "
       INSERT INTO music_play_sessions (
@@ -1289,6 +1281,8 @@ pub(crate) fn end_play_session(
         listened_ms = excluded.listened_ms,
         outcome = excluded.outcome,
         source = COALESCE(excluded.source, music_play_sessions.source)
+      WHERE music_play_sessions.ended_at IS NULL
+        AND music_play_sessions.track_id = excluded.track_id
       ",
       params![
         input.session_id,
@@ -1350,6 +1344,20 @@ pub(crate) fn end_play_session(
     mut last_skipped_at,
     mut total_listen_ms,
   ) = current;
+
+  if applied == 0 {
+    let outcome = transaction.query_row(
+      "SELECT outcome FROM music_play_sessions WHERE id = ?1 AND track_id = ?2 AND ended_at IS NOT NULL",
+      params![input.session_id, input.track_id], |row| row.get::<_,String>(0)
+    ).map_err(|_| "收听会话与曲目不匹配")?;
+    return Ok(MusicPlaySessionEndResult {
+      track_id: input.track_id,
+      activity: TrackActivityRecord {
+        added_at, play_count, completed_count: complete_count, skip_count, last_played_at, last_skipped_at,
+      },
+      outcome, counted_play: false, counted_complete: false, counted_skip: false,
+    });
+  }
 
   if counted_play {
     play_count += 1;
@@ -1762,6 +1770,31 @@ mod tests {
     assert_eq!(read_playback_snapshot(&connection).unwrap().position_seconds, 0.0);
     upsert_playback_state(&connection, Some("two"), 0.7, false, "off", Some(-30.0)).unwrap();
     assert_eq!(read_playback_snapshot(&connection).unwrap().position_seconds, 0.0);
+  }
+
+  #[test]
+  fn late_start_and_duplicate_end_never_reopen_or_double_count_a_session() {
+    let root = test_root("session-replay");
+    let state = MusicState::initialize_at(&root).unwrap();
+    let path = root.join("track.mp3");
+    fs::write(&path, b"id3").unwrap();
+    let legacy = serde_json::json!({"tracks": [sample_track("one", &path.to_string_lossy())]});
+    import_legacy_player_state(&state, serde_json::from_value(legacy).unwrap()).unwrap();
+    let end = || end_play_session(&state, serde_json::from_value(serde_json::json!({
+      "sessionId":"replay", "trackId":"one", "durationMs":120000, "listenedMs":120000,
+      "endPositionMs":120000, "outcome":"completed"
+    })).unwrap()).unwrap();
+    assert!(end().counted_complete);
+    assert_eq!(end().activity.completed_count, 1);
+    start_play_session(&state, serde_json::from_value(serde_json::json!({
+      "sessionId":"replay", "trackId":"one"
+    })).unwrap()).unwrap();
+    let db = open_music_db(&state).unwrap();
+    let result: (String, i64, i64, i64) = db.query_row(
+      "SELECT outcome,play_count,complete_count,total_listen_ms FROM music_play_sessions
+       JOIN music_track_stats USING(track_id) WHERE id='replay' AND ended_at IS NOT NULL", [],
+      |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
+    assert_eq!(result, ("completed".into(), 1, 1, 120000));
   }
 
   #[test]
