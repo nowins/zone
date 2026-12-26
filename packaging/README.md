@@ -92,6 +92,26 @@ CI 的产物 smoke 同时传入 `--baselines`：固定两首 WAV、浅色暂停�
 
 独立入口为 `npm run test:ci:baselines`，参考比较为 `npm run qa:compare-baselines`。批准流程、退出码、截图排除区域与测量边界见 [原生基线说明](../tests/baselines/README.md)。不自动接受新图，不以小夹具观测替代大库性能、正常动效、音频硬件或 MSIX 验收。
 
+### Windows 无窗口验收
+
+`node scripts/qa/background.mjs --build` 需要先运行 `npm run build`。只在 `.tmp/background-qa` 生成独立入口，按路径编译生产模块，使用随机测试身份、隔离曲库和生成的低电平测试音。测试入口通过进程管道观测，不占用调试端口，不向正式程序增加命令。只在允许实际播放的 Windows 主机串行运行。每个场景独立验证正式数据库、Shell 快照、夹具哈希、进程树和 SQLite 记录，保留 `report.json` 及失败现场。独立入口不注册正式快捷方式，不能替代原生产物验收。
+
+```powershell
+node scripts/qa/background.mjs --case listener
+node scripts/qa/background.mjs --case keep --seconds 60 --resources --passive --prime --tracks 429 --settled
+node scripts/qa/background.mjs --case background --seconds 60 --resources --passive --prime --tracks 429 --settled
+node scripts/qa/background.mjs --case locked
+node scripts/qa/background.mjs --case repeat --cycles 100 --cold --idle 650 --passive
+node scripts/qa/background.mjs --case repeat --cycles 10 --cold --idle 650 --passive --prime --tracks 429 --slow-lyrics
+node scripts/qa/background.mjs --case repeat --cycles 100 --cold --idle 650 --passive --prime --tracks 429 --index-reuse
+node scripts/qa/background.mjs --case queue --seconds 900
+```
+
+- 默认按正式 30 秒释放。传 `--idle` 只在测试文档替换关闭后的计时，适合放大连接竞态。保留至少一轮真实计时。`--cold` 每次重建前等待 WebView2 进程退出，`--passive` 让测试窗口在后台显示并检查前台归属，`--prime` 会先显示播放页。首帧以控件可用后的两次动画帧作为近似，不能证明屏幕实际呈现时刻。
+- 隔离入口将在线歌词中转替换为本地测试响应。`--slow-lyrics` 模拟迟到的大索引和解析失败，检查断开时没有未返回的数据。`--index-reuse` 加入可解析的元数据，验证同一查询只读取一次索引。两者都使用真实 IPC，均不请求在线歌词。
+- `--resources` 配合至少 30 秒的 `keep`、`background` 或 `exit`。记录同一进程集合的单核 CPU 时间比、Windows 私有工作集、私有提交和 GPU 专用内存。观察端不计入播放器。私有工作集与逐页计算的独占驻留分列，不混为同一指标。CPU 需分开看稳定段和重建成本。
+- 补充 `--case system` 通过系统媒体会话接口仅操作本次 AppUserModelID。另有 `activation`、`stage`、`collection`、`fallback`、`fallback-skip`、`exit` 分别覆盖二次启动、播放页、收藏焦点与文件重放、提前兼容接管、手动跳转和无窗口退出。二次启动默认会聚焦，使用 `--passive` 时仅替换最后的显示动作。真机媒体键、拔插设备、睡眠唤醒和任务栏原始鼠标交互仍需单独检查。
+
 ## NSIS 独立分发
 
 `npm run tauri:build` 生成当前用户 NSIS 包，WebView2 使用在线引导。保留的 `npm run tauri:build:store` 是旧 EXE 商店路线：自包含 WebView2、用户/全机安装、静默参数 `/S`。其预检改用 `npm run release:check:nsis`。

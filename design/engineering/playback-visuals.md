@@ -136,6 +136,8 @@ Zone 借鉴固定格局、素材池分离与转面／淡入时钟。`UIX.rendera
 ## 验证
 
 - `src-tauri/` 下 `cargo test --locked --lib` 同时覆盖应用和独立库。安装含 libmp3lame 和 libvorbis 的 FFmpeg 后，在根目录运行 `node scripts/qa/playback.mjs`，用临时双声道音频验证七种编码、96／192 kHz 高采样率 ALAC、无损逐样本、变码率裸 AAC 尾段定位及带编辑列表的 AAC 跳转波形。在允许播放测试音的 Windows 客户端补 `--output`，通过默认设备低音量验证时钟、静音、暂停、恢复、换曲、同设备重建与自然结束。测试不改变系统音量和默认设备，真实热插拔与设备录回单独验证。
+- `node scripts/qa/session.mjs` 同时检查 `zone-playback` 启用 `transport` 时的依赖树。`node scripts/qa/playback.mjs --output` 还用内存存储和静音的真实设备，在独立库内验证拒绝脏写交接、订阅断开、设备重开、迟到结束事件、过期连接和重复退出。
+- 无窗口播放的真实前后对照、系统媒体与百轮回连见[Windows 无窗口验收](../../packaging/README.md#windows-无窗口验收)。
 
 - `tests/mosaicPixelLighting.test.mjs` 使用已提交的原版 PS 指令、设备常量、混合状态与 CPU 顶点快照夹具，经独立解释器对照生产点光场及 Destination Overlay。夹具保留原始常量，测试仅替换明示的受控路径位置，色板直接对应捕获常量；不要求其他 checkout 具有本地探索文件。原版稳定墙的两束灯和 Primary alpha 为 1、COLOR0 为白色，设备 RGB 使用 SRCALPHA／INVSRCALPHA，独立 alpha 使用 ONE／ONE，纹理及写出 sRGB 转换关闭。GPU 墙面保留这些混合与中间 RGBA8 边界；Canvas Overlay 仅作不透明墙降级，不推广到照片 shader。
 - `tests/mosaicAmbientLighting.test.mjs` 核对不同灯的原生毫秒循环边界、运行时色板锚点、20 秒选色及 4 秒线性 RGBA、照片光路独立初始化和暂停／减少动态效果；实际组件测试同步覆盖固定网格、一像素 padding 和换封面保持色板。

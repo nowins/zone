@@ -29,8 +29,10 @@ export function selectLayers(files) {
   const mosaic = paths.some(path => /^src\/utils\/(irisGpuRenderer|mosaicGpuWall|nowPlayingWall)\.ts$/.test(path)
     || path === 'src/components/NowPlayingMosaicCanvas.tsx' || /^tests\/native\/mosaicFrame(s|Fixture)\.mjs$/.test(path));
   if (mosaic || paths.some(path => /^src\/(views|components|styles|motion)\//.test(path) || path === 'src/styles.css')) recommended.add('visual');
-  if (mosaic || paths.some(path => /useCollection|collectionEntities|useNativeWindowVisibility|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
-  if (paths.some(path => /useAudioEngine|usePlaybackControls|nativePlayback|audio_protocol|audio_transcode|system_media/.test(path)
+  const background = paths.some(path => /^src-tauri\/src\/tray(\.rs|\/)|^src\/(hooks\/useTrayRelease|app\/(nativeEvents|viewRequests)|lyrics\/amllResume)\.ts$|^tests\/native\/background/.test(path)
+    || path === 'scripts/qa/background.mjs');
+  if (mosaic || background || paths.some(path => /useCollection|collectionEntities|useNativeWindowVisibility|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
+  if (background || paths.some(path => /useAudioEngine|usePlaybackControls|nativePlayback|audio_protocol|audio_transcode|system_media/.test(path)
     || /^src-tauri\/(playback\/|src\/playback(\.rs|\/))/.test(path)
     || path === 'scripts/qa/playback.mjs' || path === 'tests/native/musicResources.mjs')) recommended.add('hardware');
   if (paths.some(path => /packaging\/(build-|Package\.appxmanifest|test-msix)|src-tauri\/tauri.*\.conf\.json|webview_runtime/.test(path))) recommended.add('installer');
