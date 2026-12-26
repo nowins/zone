@@ -52,10 +52,12 @@ pub(crate) enum ScanReply {
 pub(crate) async fn music_scan_library(
   progress: tauri::ipc::Channel<usize>,
   state: State<'_, MusicState>,
+  watcher: State<'_, crate::library::LibraryWatcherState>,
   folders: Vec<MusicFolder>,
   changed_paths: Option<Vec<String>>,
   known_revision: Option<i64>,
 ) -> Result<ScanReply, String> {
+  watcher.scanning(changed_paths.as_deref());
   let state = state.inner().clone();
   let generation = SCAN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
   tauri::async_runtime::spawn_blocking(move || {

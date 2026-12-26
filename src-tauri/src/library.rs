@@ -7,14 +7,15 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 use tauri::{Emitter, Manager, State};
 use walkdir::WalkDir;
 
 #[derive(Default)]
 pub(crate) struct LibraryWatcherState {
-  watcher: Mutex<Option<RecommendedWatcher>>,
+  watcher: Mutex<Option<(Vec<String>, RecommendedWatcher)>>,
+  pending: Arc<Mutex<LibraryFilesChanged>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,11 +50,48 @@ pub(crate) struct ScanResult {
   pub skipped: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LibraryFilesChanged {
   paths: Vec<String>,
   full_scan: bool,
+}
+
+// A file can change while there is no JS listener, including during the
+// debounce before a view closes. Bound the hints until a scan accepts them.
+impl LibraryFilesChanged {
+  fn record(&mut self, change: &Self) {
+    if self.full_scan { return; }
+    if !change.full_scan {
+      self.paths.extend(change.paths.iter().cloned());
+      self.paths.sort();
+      self.paths.dedup();
+      if self.paths.len() <= 256 { return; }
+    }
+    self.full_scan = true;
+    self.paths.clear();
+  }
+
+  fn acknowledge(&mut self, paths: Option<&[String]>) {
+    if let Some(paths) = paths {
+      self.paths.retain(|path| !paths.contains(path));
+    } else {
+      *self = Self::default();
+    }
+  }
+}
+
+impl LibraryWatcherState {
+  pub(crate) fn scanning(&self, paths: Option<&[String]>) {
+    self.pending.lock().unwrap_or_else(|e| e.into_inner()).acknowledge(paths);
+  }
+
+  pub(crate) fn replay(&self, app: &tauri::AppHandle) {
+    let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if pending.full_scan || !pending.paths.is_empty() {
+      let _ = app.emit("library-files-changed", pending);
+    }
+  }
 }
 
 #[tauri::command]
@@ -141,13 +179,26 @@ pub(crate) fn watch_music_folders(
     .watcher
     .lock()
     .map_err(|_| "无法更新曲库目录监听".to_string())?;
+  if watcher_slot.as_ref().is_some_and(|(active, _)| active == &folders) {
+    drop(watcher_slot);
+    state.replay(&app);
+    return Ok(());
+  }
   *watcher_slot = None;
+  state.scanning(None);
 
   if folders.is_empty() {
     return Ok(());
   }
 
   let app_handle = app.clone();
+  let pending = state.pending.clone();
+  let publish = move |change: LibraryFilesChanged| {
+    pending.lock().unwrap_or_else(|e| e.into_inner()).record(&change);
+    if let Err(error) = app_handle.emit("library-files-changed", change) {
+      eprintln!("[library] unable to notify frontend: {error}");
+    }
+  };
   let mut watcher = notify::recommended_watcher(move |result: notify::Result<Event>| match result {
     Ok(event) if event.need_rescan() || should_refresh_library(&event) => {
       let mut paths = event
@@ -160,24 +211,22 @@ pub(crate) fn watch_music_folders(
       let full_scan = event.need_rescan() || paths.is_empty() || paths.len() > 256;
       if full_scan { paths.clear(); }
       eprintln!("[library] filesystem change kind={:?} paths={}", event.kind, paths.len());
-      if let Err(error) = app_handle.emit("library-files-changed", LibraryFilesChanged { paths, full_scan }) {
-        eprintln!("[library] unable to notify frontend: {error}");
-      }
+      publish(LibraryFilesChanged { paths, full_scan });
     }
     Ok(_) => {}
     Err(error) => {
       eprintln!("[library] filesystem watcher error: {error}");
-      let _ = app_handle.emit("library-files-changed", LibraryFilesChanged { paths: vec![], full_scan: true });
+      publish(LibraryFilesChanged { paths: vec![], full_scan: true });
     }
   })
   .map_err(|error| format!("无法初始化曲库目录监听：{error}"))?;
 
   let mut watched_count = 0usize;
   let mut failures = Vec::new();
-  for folder in folders {
+  for folder in &folders {
     let path = PathBuf::from(&folder);
     if !path.is_dir() {
-      failures.push(folder);
+      failures.push(folder.clone());
       continue;
     }
     match watcher.watch(&path, RecursiveMode::Recursive) {
@@ -198,7 +247,7 @@ pub(crate) fn watch_music_folders(
       failures.len(),
     );
   }
-  *watcher_slot = Some(watcher);
+  *watcher_slot = Some((folders, watcher));
   Ok(())
 }
 
@@ -506,6 +555,23 @@ pub(crate) fn path_hash(path: &Path) -> u64 {
 #[cfg(test)]
 mod library_tests {
   use super::*;
+
+  #[test]
+  fn dormant_view_replays_only_unacknowledged_changes_with_a_bounded_backlog() {
+    let mut pending = LibraryFilesChanged::default();
+    let change = |paths| LibraryFilesChanged { paths, full_scan: false };
+    pending.record(&change(vec!["b".into(), "a".into()]));
+    pending.record(&change(vec!["b".into()]));
+    assert_eq!(pending.paths, ["a", "b"]);
+    pending.acknowledge(Some(&["b".into()]));
+    assert_eq!(pending.paths, ["a"]);
+    pending.record(&change((0..256).map(|i| i.to_string()).collect()));
+    assert!(pending.full_scan && pending.paths.is_empty());
+    pending.acknowledge(Some(&["a".into()]));
+    assert!(pending.full_scan);
+    pending.acknowledge(None);
+    assert!(!pending.full_scan && pending.paths.is_empty());
+  }
 
   #[test]
   fn untagged_files_use_chinese_fallbacks_without_losing_the_file_title() {
