@@ -185,6 +185,30 @@ test("shared music sampler keeps one loop across browsing and sleeps on mute, hi
     await engine.preAnalyzeBeatGrid({ id: "a" });
     assert.deepEqual(payloads, [["a",128], ["b",128], ["a",24], ["a",128]]);
     assert.equal(workers, 3, "cache a completed null result, invalidate it on file change");
+
+    const reconnect = async (id, value) => {
+      await render({ ...native, key: ++nextId, isPlaying: false });
+      assert.equal(engine.beatCache.snapshot(id), undefined);
+      engine.beatCache.restore(id, JSON.parse(JSON.stringify(value)));
+      assert.equal(engine.offlineBeatGridRef.current, null, "do not publish before native version validation");
+      await engine.preAnalyzeBeatGrid({ id });
+      return payloads.at(-1)[1];
+    };
+    const saved = engine.beatCache.snapshot("a");
+    assert.deepEqual(Object.keys(saved).sort(), ["grid","trackId","version"]);
+    assert.equal(await reconnect("a", saved), 24);
+    assert.equal(workers, 3, "a completed negative result survives a new engine");
+    const grid = { bpm:120, interval:.5, firstBeatTime:.1, confidence:.9, source:"offline" };
+    assert.equal(await reconnect("a", { ...saved, grid }), 24);
+    assert.deepEqual(engine.offlineBeatGridRef.current, grid);
+    for (const value of [{...saved,trackId:"b"}, {...saved,version:[]}, {...saved,version:new Array(16).fill(0)},
+      {...saved,grid:{...grid,interval:0}}, {...saved,version:new Array(16).fill(256)}]) {
+      assert.equal(await reconnect("a", value), 128);
+    }
+    revision++;
+    assert.equal(await reconnect("a", { ...saved, grid }), 128);
+    assert.equal(engine.offlineBeatGridRef.current, null, "a replacement file never inherits the old grid");
+    assert.equal(workers, 9);
   } finally {
     delete globalThis.Worker;
     await act(() => root.unmount());

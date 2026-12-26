@@ -59,6 +59,7 @@ async function build() {
   let entry = banner + source.slice(boundary);
   entry = inject(entry, "pub fn run() {", "fn main() {");
   entry = inject(entry, "lyrics_provider::request_lyrics_provider,", "fixture_lyrics_provider,");
+  entry = inject(entry, "music::music_decode_beat_window,", "measure_beat_window,");
   const start = entry.indexOf("  let context = tauri::generate_context!();");
   const end = entry.indexOf("  let initial_window_fitted",start);
   assert.ok(start>0 && end>start && entry.slice(start,end).includes("set_process_app_id"));
@@ -133,6 +134,8 @@ async function exercise(mode) {
   if (burst) assert.ok(mode==="repeat" && passive && prime && !coldStart && idle===30000 && cycles===4 && seconds<=10,
     "Use --case repeat --cycles 4 --prime --passive with real tray timers");
   const indexReuse = process.argv.includes("--index-reuse");
+  const beatReuse = process.argv.includes("--beat-reuse");
+  if (beatReuse) assert.ok(mode==="repeat" && coldStart && settled);
   const slowLyrics = indexReuse || process.argv.includes("--slow-lyrics");
   if (indexReuse) assert.ok(["repeat","keep"].includes(mode) && prime && cycles>1);
   const counters = process.argv.includes("--resources");
@@ -209,6 +212,7 @@ async function exercise(mode) {
   lines.on("line",line => {
     if (!line.startsWith("@@zone ")) {void appendFile(out,line+"\n");return;}
     const row = JSON.parse(line.slice(7));
+    if (row.beatBytes) trace("beat-window",row.beatBytes);
     if (row.fixture) {
       if (row.fixture==="pending") { pendingReplies++; startedReplies++; }
       if (row.fixture==="reply") pendingReplies--;
@@ -660,6 +664,11 @@ async function exercise(mode) {
     }
     await quit();
     obs.final = snapshot();
+    if (beatReuse) {
+      const sizes = obs.transitions.filter(item=>item.event==="beat-window").map(item=>item.data);
+      assert.equal(sizes.length,cycles+1,"Expect one verified analysis per live view");
+      assert.ok(sizes[0]>24 && sizes.slice(1).every(n=>n===24),"Unchanged file must only return the version header after reconnect");
+    }
     if (slowLyrics) {
       obs.provider = { startedReplies, abandonedReplies };
       assert.ok(startedReplies, "Slow index fixture never started");

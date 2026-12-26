@@ -6,6 +6,7 @@ import { SurfaceTransition } from "../motion/surfaceTransition";
 import { resolveSearchSurface } from "../utils/collectionSearch";
 import { useCollectionNavigation } from "./useCollectionNavigation";
 import { resumeAmllLookup, snapshotAmllLookup } from "../lyrics/amllResume";
+import type { BeatSnapshot } from "../utils/beatCache";
 import type { CollectionEntityRef } from "../utils/collectionEntities";
 import type { CollectionHistory, CollectionLocation } from "../utils/collectionNavigation";
 import type { PlaylistDialogState } from "../components/PlaylistDialog";
@@ -27,6 +28,7 @@ export type NowPlayingTargets = {
 type NowPlayingFocus = { attribute: string; value: string; keyboard: boolean };
 
 type TrayScene = {
+  beat?: BeatSnapshot;
   releasedAt: number;
   amll?: ReturnType<typeof snapshotAmllLookup>;
   page: "quickplay" | "collection" | "nowPlaying";
@@ -286,11 +288,12 @@ export function useNavigation({
   }
 
   // In-process view state only. No track objects, paths or rendered media.
-  function snapshotScene() {
+  function snapshotScene(beat?: BeatSnapshot) {
     const page = pageRef.current;
     if (page !== "quickplay" && page !== "collection" && page !== "nowPlaying") return null;
     const stage = document.querySelector<HTMLElement>(".now-playing-stage");
     const scene: TrayScene = {
+      beat,
       releasedAt: Date.now(),
       amll: snapshotAmllLookup(),
       page, previous: previousPageRef.current, origin: nowPlayingFocus.current,
@@ -320,6 +323,7 @@ export function useNavigation({
       setQuickplayEntrance(false);
       setNavigationRevision(revision => revision + 1);
       requestNavigation(scene.page, false, false);
+      return scene.beat;
     } catch {
       // A view that cannot be restored must never interrupt the live device.
     }

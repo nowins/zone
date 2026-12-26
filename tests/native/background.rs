@@ -1,3 +1,19 @@
+// Count the real response bytes without copying PCM or exposing a new command.
+#[tauri::command(rename = "music_decode_beat_window")]
+async fn measure_beat_window(
+    state: tauri::State<'_, music::MusicState>,
+    track_id: String,
+    known_version: Option<[u8; 16]>,
+) -> Result<tauri::ipc::Response, String> {
+    use tauri::ipc::{InvokeResponseBody, IpcResponse, Response};
+    let reply = music::music_decode_beat_window(state, track_id, known_version).await?;
+    let body = reply.body().map_err(|error| error.to_string())?;
+    if let InvokeResponseBody::Raw(bytes) = &body {
+        println!("@@zone {{\"beatBytes\":{}}}", bytes.len());
+    }
+    Ok(Response::new(body))
+}
+
 // Offline provider for the generated tracks. The slow variant exercises a
 // real large Tauri reply racing destruction, without fetching a remote index.
 #[tauri::command(rename = "request_lyrics_provider")]

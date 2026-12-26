@@ -530,7 +530,10 @@ export default function App() {
         setTrackActivity(snapshot.trackActivity ?? {});
         setPlaylists(playlists);
         setSelectedPlaylistId(selectedPlaylistId);
-        if (live) resumeScene(live.scene);
+        if (live) {
+          const beat = resumeScene(live.scene);
+          audioEngineRef.current?.beatCache.restore(live.source.state.id, beat);
+        }
         setHomePins(pins);
         setNeedsMetadataRefresh(false);
       } catch (error) {
@@ -599,7 +602,7 @@ export default function App() {
         compactMode.active || compactMode.pending || getIsSmartDjActive() ||
         !["quickplay", "collection", "nowPlaying"].includes(page)) return null;
     return {
-      source, snapshot: snapshotScene,
+      source, snapshot: () => snapshotScene(audioEngineRef.current?.beatCache.snapshot(source.id)),
       flush: async () => {
         try {
           await trackMusicWrite(Promise.all([

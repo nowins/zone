@@ -2,6 +2,7 @@ import { recordDiagnostic } from "../utils/diagnostics";
 import { useEffect, useRef } from "react";
 import { invoke } from "../app/viewRequests.js";
 import { VISUALIZER_SAMPLE_COUNT } from "../constants";
+import { BeatGridCache } from "../utils/beatCache";
 import {
   createIdleBeatFrame,
   RealtimeBeatAnalyzer,
@@ -18,6 +19,7 @@ import { createPodcastAudioEnhancement, type PodcastAudioOptions } from "./podca
 import { createZuneGlowBands, EMPTY_GLOW_BANDS, GLOW_FFT_SIZE } from "../utils/zuneSpectrumGlow";
 
 export type AudioEngineHandle = {
+  beatCache: Pick<BeatGridCache, "snapshot" | "restore">;
   resumeAudioGraph: () => Promise<void>;
   preAnalyzeBeatGrid: (track: Track) => Promise<void>;
   publishIdleBeatFrame: () => void;
@@ -69,7 +71,8 @@ export function useAudioEngine({
   const beatFrameRef = useRef<BeatFrame>(createIdleBeatFrame());
   const realtimeBeatRef = useRef<RealtimeBeatAnalyzer | null>(null);
   const offlineBeatGridRef = useRef<BeatGrid | null>(null);
-  const beatGridCacheRef = useRef(new Map<string, { version: number[]; grid: BeatGrid | null }>());
+  const beatGridCacheRef = useRef<BeatGridCache | null>(null);
+  const beatCache = beatGridCacheRef.current ??= new BeatGridCache();
   const beatAnalysisRequestRef = useRef(0);
   const beatWorkerRef = useRef<Worker | null>(null);
   const finishWorkerRef = useRef<(() => void) | null>(null);
@@ -250,8 +253,7 @@ export function useAudioEngine({
     try {
       await nativeCancellationRef.current;
       if (requestId !== beatAnalysisRequestRef.current) return;
-      const cache = beatGridCacheRef.current;
-      const cached = cache.get(track.id);
+      const cached = beatCache.get(track.id);
       const bytes = await invoke<ArrayBuffer>("music_decode_beat_window", {
         trackId: track.id, knownVersion: cached?.version,
       });
@@ -275,11 +277,7 @@ export function useAudioEngine({
         beatWorkerRef.current = null;
         finishWorkerRef.current = null;
       }
-      cache.delete(track.id);
-      if (version.some(Boolean)) {
-        if (cache.size >= 32) cache.delete(cache.keys().next().value!);
-        cache.set(track.id, { version, grid });
-      }
+      beatCache.remember(track.id, { version, grid });
       if (activeTrackRef.current === track.id) offlineBeatGridRef.current = grid;
       recordDiagnostic({ domain: "visualizer", event: "beat_analysis", outcome: "ok", elapsedMs: performance.now() - started });
     } catch {
@@ -413,6 +411,7 @@ export function useAudioEngine({
   }
 
   return {
+    beatCache,
     resumeAudioGraph,
     preAnalyzeBeatGrid,
     publishIdleBeatFrame,
