@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../app/viewRequests.js";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { bindNative } from "../app/nativeEvents";
 import type { MusicFolder } from "../types";

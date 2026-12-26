@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../app/viewRequests.js";
 import { musicScanLibrary } from "../app/musicLibraryApi";
 import { mergeScanPaths, useLibraryWatcher } from "./useLibraryWatcher";
 import { buildCollectionIndex } from "../utils/collectionEntities";

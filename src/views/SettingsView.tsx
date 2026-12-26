@@ -6,7 +6,7 @@ import type { QueueInsertMode } from "../app/playbackSettings";
 import { musicAnalyzeFeatures, musicFeatureStatus, type FeatureJobStatus } from "../app/musicLibraryApi";
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../app/viewRequests.js";
 import { exportDiagnostics } from "../utils/diagnostics";
 import { Dialog } from "../components/Dialog";
 import { Presence } from "../motion/presence";

@@ -4,7 +4,7 @@ import { Button } from "./components/Button";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { MetroLoader } from "./components/MetroLoader";
 import { StartupView } from "./components/StartupView";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "./app/viewRequests.js";
 import { emit } from "@tauri-apps/api/event";
 import { bindNative, listen } from "./app/nativeEvents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -12,7 +12,7 @@ import { Titlebar } from "./components/Titlebar";
 import { useCompactMode } from "./hooks/useCompactMode";
 import { useSurfaceTheme } from "./hooks/useSurfaceTheme";
 import { useEvent } from "./hooks/useEvent";
-import { refreshWindowVisibility, useNativeWindowVisibility } from "./hooks/useNativeWindowVisibility";
+import { closedToTray, useNativeWindowVisibility } from "./hooks/useNativeWindowVisibility";
 import { useTouchInteractions } from "./hooks/useTouchInteractions";
 import { AppHeader } from "./components/AppHeader";
 import { PlayerBar } from "./components/PlayerBar";
@@ -41,6 +41,7 @@ import { seedFromTracks } from "./utils/smartDj";
 import { customizeHomePin, homePinStateForPayload, moveHomePin, normalizeHomePins, setHomePinSize, shiftHomePin } from "./utils/homePins";
 import { useSystemMedia } from "./hooks/useSystemMedia";
 import { reconnectNative } from "./hooks/nativePlayback";
+import { useTrayRelease } from "./hooks/useTrayRelease";
 import { useAppHotkeys } from "./hooks/useAppHotkeys";
 import { referenceForPayload, albumReference, artistReference, sameCollectionEntity, type CollectionEntityRef } from "./utils/collectionEntities";
 import { useNavigation, type NowPlayingTargets } from "./hooks/useNavigation";
@@ -149,6 +150,7 @@ export default function App() {
     nowPlayingBackLabel,
     returnFromNowPlaying,
     requestNavigation,
+    snapshotScene,
     resumeScene,
     resumedStage,
     clearCollectionSearch,
@@ -262,6 +264,7 @@ export default function App() {
     restoreMusicPosition,
     restoreNative,
     finishWindowPlayback,
+    getIsSmartDjActive,
     getMusicPosition,
     dislikeSmartDjTrack,
     queueInsertMode,
@@ -584,6 +587,31 @@ export default function App() {
     return { activeTrackId, positionSeconds: getMusicPosition(), queue, playHistory, volume, shuffle, repeat, selectedPlaylistId };
   }
 
+  useTrayRelease(() => {
+    const source = nativeRef.current;
+    const persistence = musicPersistence.current;
+    if (!source?.managed || source.id !== activeTrackId || !isPlaying || !closeToTray ||
+        !startupReady || !libraryPersistenceReadyRef.current || !persistence || persistenceFailed ||
+        libraryDegraded || retryingPersistence || pendingMusicWritesRef.current.size ||
+        clearingLibraryRef.current || isScanning || needsMetadataRefresh || activePodcastEpisode ||
+        contextMenu || infoTarget || addToPlaylistTarget || playlistDialog || smartPlaylistDialog ||
+        compactMode.active || compactMode.pending || getIsSmartDjActive() ||
+        !["quickplay", "collection", "nowPlaying"].includes(page)) return null;
+    return {
+      source, snapshot: snapshotScene,
+      flush: async () => {
+        try {
+          await trackMusicWrite(Promise.all([
+            persistence.playback(playbackSnapshot()), persistence.playlists(playlists), persistence.pins(homePins),
+          ]));
+        } catch (error) {
+          setPersistenceFailed(true);
+          throw error;
+        }
+      },
+    };
+  });
+
   useEffect(() => {
     let disposed = false;
     const listeners = [
@@ -838,7 +866,7 @@ export default function App() {
         event.preventDefault();
         try {
           await appWindow.hide();
-          refreshWindowVisibility();
+          closedToTray();
         } catch (error) {
           if (import.meta.env.DEV) console.warn("[window] hide on close failed", error);
           try {

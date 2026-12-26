@@ -1,5 +1,6 @@
 import { createContext } from "react";
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { convertFileSrc } from "@tauri-apps/api/core";
+import { invoke } from "./viewRequests.js";
 import type { Track } from "../types";
 
 type Grant = [path: string, version: number[] | null];

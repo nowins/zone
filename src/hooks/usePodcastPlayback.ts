@@ -4,7 +4,7 @@ import { recordEpisodeBookmark, downloadPodcastEpisode, getPodcastPreferences, s
 import { formatTime } from "../utils/music";
 import { DEFAULT_PODCAST_PREFERENCES, effectivePodcastPreferences, podcastIntroPosition, podcastOutroReached, type PodcastPreferences } from "../utils/podcastPreferences.js";
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../app/viewRequests.js";
 import { listen } from "../app/nativeEvents";
 import { movePodcastQueueItem, podcastPlaybackForEpisode } from "../utils/podcastPlayback";
 import { shouldConsumePendingQueueEpisode } from "../utils/playbackTransport";

@@ -1,6 +1,6 @@
 import { recordDiagnostic } from "../utils/diagnostics";
 import { useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../app/viewRequests.js";
 import { VISUALIZER_SAMPLE_COUNT } from "../constants";
 import {
   createIdleBeatFrame,

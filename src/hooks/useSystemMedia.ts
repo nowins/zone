@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { PlaybackPosition } from "./usePlaybackPosition";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../app/viewRequests.js";
 import { listen } from "../app/nativeEvents";
 type SystemMediaCommand = {
   action: "play" | "pause" | "toggle" | "previous" | "next" | "seek" | "favorite";

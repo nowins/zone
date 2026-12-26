@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../../app/viewRequests.js";
 import { cancelPodcastNetworkRequest, newPodcastNetworkRequestId } from "../../utils/podcastNetwork.js";
 export type { PodcastPreferences } from "../../utils/podcastPreferences.js";
 import type { PodcastPreferences } from "../../utils/podcastPreferences.js";

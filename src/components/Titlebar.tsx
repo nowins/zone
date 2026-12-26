@@ -1,4 +1,4 @@
-import { refreshWindowVisibility } from "../hooks/useNativeWindowVisibility";
+import { closedToTray, refreshWindowVisibility } from "../hooks/useNativeWindowVisibility";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Maximize2, Minus, Pin, Settings2, Smartphone, Square, X } from "lucide-react";
 
@@ -70,7 +70,7 @@ export function Titlebar({
               try {
                 if (closeToTray) {
                   await appWindow.hide();
-                  refreshWindowVisibility();
+                  closedToTray();
                 }
                 else {
                   // Prefer destroy so a lingering closeRequested interceptor
