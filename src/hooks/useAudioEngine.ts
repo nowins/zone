@@ -9,7 +9,7 @@ import {
   type BeatFrame,
   type BeatGrid,
 } from "../utils/beatAnalysis";
-import { AudioVisualizerAnalyzer, createAudioVisualizerFrame, createSilentVisualizerFrame } from "../utils/visualizer";
+import { AudioVisualizerAnalyzer, createSilentVisualizerFrame } from "../utils/visualizer";
 import { isDocumentVisible, isVisualizerSurfaceActive, publishVisualizerFrame, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 import { useReducedMotion } from "../motion/useReducedMotion";
 import type { NativePlayback } from "./nativePlayback";
@@ -326,16 +326,15 @@ export function useAudioEngine({
       glowBands: readonly number[],
     ) {
       const fftSize = frequency.length * 2;
-      const audioFrame = createAudioVisualizerFrame(frequency, pcm, VISUALIZER_SAMPLE_COUNT, rate, fftSize);
-      const frame = visualizer.update(audioFrame, position);
+      const frame = visualizer.sample(position, frequency, pcm, VISUALIZER_SAMPLE_COUNT, rate, fftSize);
       if (!realtimeBeatRef.current) realtimeBeatRef.current = new RealtimeBeatAnalyzer();
       const beat = realtimeBeatRef.current.update(frequency, pcm, position, rate, fftSize, offlineBeatGridRef.current);
       beatFrameRef.current = beat;
       publishVisualizerFrame({
         glowBands,
         sourceKey: activePlaybackSourceKey,
-        samples: frame.samples,
-        transients: frame.transients,
+        get samples() { return frame.samples; },
+        get transients() { return frame.transients; },
         energy: frame.energy,
         bass: frame.bass,
         texture: frame.texture,

@@ -27,13 +27,14 @@ export function createSilentVisualizerFrame(sampleCount: number): VisualizerFram
   };
 }
 
-export function createAudioVisualizerFrame(
+type Levels = Omit<VisualizerFrame, "samples" | "transients">;
+
+function measureLevels(
   frequencyData: Uint8Array,
   timeData: Uint8Array | number,
-  sampleCount: number,
   sampleRate = DEFAULT_SAMPLE_RATE,
   fftSize = Math.max(typeof timeData === "number" ? 0 : timeData.length, frequencyData.length * 2),
-): VisualizerFrame {
+): Levels {
   const rms = typeof timeData === "number" ? timeData : calculateRms(timeData);
   // FFT smoothing can leave frequency bins lit after the media becomes silent.
   // Gate against actual PCM, above its byte quantization noise floor.
@@ -48,8 +49,18 @@ export function createAudioVisualizerFrame(
   const ambient = average(bands.slice(3, 8));
   const texture = average(bands.slice(8));
   const energy = clamp((rms * 1.4 + bass * 0.24 + ambient * 0.16) ** 0.85 * signal, 0, 1);
-  const { samples, transients } = createSpectralContour(bands, [], sampleCount);
-  return { samples, transients, bands, energy, bass, ambient, texture, onsetStrength: 0, active: energy > 0.006 };
+  return { bands, energy, bass, ambient, texture, onsetStrength: 0, active: energy > 0.006 };
+}
+
+export function createAudioVisualizerFrame(
+  frequencyData: Uint8Array,
+  timeData: Uint8Array | number,
+  sampleCount: number,
+  sampleRate?: number,
+  fftSize?: number,
+): VisualizerFrame {
+  const levels = measureLevels(frequencyData, timeData, sampleRate, fftSize);
+  return { ...levels, ...createSpectralContour(levels.bands, [], sampleCount) };
 }
 
 // State belongs to one running music sampler. Restarting the sampler or seeking
@@ -60,7 +71,15 @@ export class AudioVisualizerAnalyzer {
   private attacks: number[] = [];
   private lastTime: number | null = null;
 
+  sample(mediaTime: number, frequency: Uint8Array, pcm: Uint8Array | number, count: number, rate?: number, fftSize?: number) {
+    return this.advance(measureLevels(frequency, pcm, rate, fftSize), mediaTime, count);
+  }
+
   update(frame: VisualizerFrame, mediaTime: number): VisualizerFrame {
+    return this.advance(frame, mediaTime, frame.samples.length);
+  }
+
+  private advance(frame: Levels, mediaTime: number, count: number): VisualizerFrame {
     const elapsed = this.lastTime === null ? 0 : mediaTime - this.lastTime;
     const reset = this.lastTime === null || elapsed < 0 || elapsed > 0.25;
     this.lastTime = mediaTime;
@@ -79,8 +98,16 @@ export class AudioVisualizerAnalyzer {
     // A beat grid provides timing, not evidence of a hit. Only live spectral
     // changes can excite geometry, including late sections of a song.
     const onsetStrength = frame.active ? Math.max(...this.attacks) : 0;
-    const { samples, transients } = createSpectralContour(this.envelopes, frame.active ? this.attacks : [], frame.samples.length);
-    return { ...frame, samples, transients, onsetStrength };
+    // Both arrays are replaced on the next update. A delayed reader must
+    // project this frame once, even if the playback clock has advanced.
+    const levels = this.envelopes, attacks = frame.active ? this.attacks : [];
+    let contour: ReturnType<typeof createSpectralContour> | undefined;
+    const project = () => contour ??= createSpectralContour(levels, attacks, count);
+    return {
+      ...frame, onsetStrength,
+      get samples() { return project().samples; },
+      get transients() { return project().transients; },
+    };
   }
 }
 

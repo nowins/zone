@@ -12,6 +12,39 @@ const SAMPLE_COUNT = 180;
 const SAMPLE_RATE = 44_100;
 const FFT_SIZE = 2048;
 
+test("live analysis defers both contours until requested and snapshots the exact signal for delayed readers", () => {
+  const reference = new AudioVisualizerAnalyzer(), sampler = new AudioVisualizerAnalyzer();
+  const frequency = new Uint8Array(1024), delayed = [], expected = [];
+  const exp = Math.exp;
+  let calls = 0;
+  try {
+    Math.exp = value => { calls++; return exp(value); };
+    for (const [i, at] of [0, .017, .034, .051, .051, .068, 2, .5, .517].entries()) {
+      frequency.fill(i % 2 ? 200 : 50);
+      const pcm = i === 2 ? 0 : i % 3 ? .15 : createWaveform(36);
+      const raw = createAudioVisualizerFrame(frequency, pcm, SAMPLE_COUNT, SAMPLE_RATE, FFT_SIZE);
+      const full = { ...reference.update(raw, at) };
+      expected.push(full);
+      calls = 0;
+      const frame = sampler.sample(at, frequency, pcm, SAMPLE_COUNT, SAMPLE_RATE, FFT_SIZE);
+      assert.equal(frame.onsetStrength, full.onsetStrength);
+      assert.equal(frame.energy, full.energy);
+      assert.ok(calls < SAMPLE_COUNT, "the level-only reader should not build a contour");
+      delayed.push(frame);
+    }
+    frequency.fill(0);
+    for (const [i, frame] of delayed.entries()) {
+      calls = 0;
+      assert.deepEqual(frame.transients, expected[i].transients);
+      const cost = calls;
+      assert.ok(cost > SAMPLE_COUNT);
+      assert.deepEqual({ ...frame }, expected[i]);
+      assert.equal(frame.samples, frame.samples);
+      assert.equal(calls, cost, "the second contour and repeat reads use the same projection");
+    }
+  } finally { Math.exp = exp; }
+});
+
 test("idle visualizer stays low and inactive", () => {
   const frame = createIdleVisualizerFrame(SAMPLE_COUNT, 18, 42);
   const maximum = Math.max(...frame.samples);
