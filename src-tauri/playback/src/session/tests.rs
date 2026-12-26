@@ -1,6 +1,21 @@
 use super::*;
 use crate::Snapshot;
 
+#[test]
+fn radio_refill_bans_only_an_explicit_skip_and_never_an_adaptive_restart() {
+    let mut q = Queue::new(vec!["a".into(), "b".into()], None, Repeat::Off, true).unwrap();
+    for (id, seconds, reason, expected) in [
+        ("a", 2., Advance::Next, Some(Refill::UserSkip("a"))),
+        ("a", 2., Advance::Ended, Some(Refill::Completed("a"))),
+        ("b", 2., Advance::Ended, Some(Refill::Completed("b"))),
+        ("b", 2., Advance::Previous, Some(Refill::Previous)),
+        ("b", 3.1, Advance::Previous, None),
+    ] {
+        let step = q.advance(id, seconds, reason);
+        assert_eq!(step.refill(id, reason), expected);
+    }
+}
+
 fn state(key: &str, revision: u64, position: f64) -> Snapshot {
     Snapshot {
         id: "song".into(),

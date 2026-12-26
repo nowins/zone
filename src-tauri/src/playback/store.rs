@@ -6,9 +6,11 @@ use crate::music::{
 };
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
-use zone_playback::session::{Listen, Outcome};
+use zone_playback::session::{Listen, Outcome, Repeat};
 
 pub(super) type Settlement = Arc<dyn Fn(Result<MusicPlaySessionEndResult, ()>) + Send + Sync>;
+
+use zone_playback::transport::{Checkpoint, Storage};
 
 enum Write {
   Start(Listen),
@@ -65,17 +67,23 @@ fn apply(state: &MusicState, write: &Write) -> Result<Option<MusicPlaySessionEnd
 }
 
 #[derive(Clone)]
-pub(super) struct Writer(mpsc::Sender<Write>);
+pub(super) struct Writer {
+  queue: mpsc::Sender<Write>,
+  catalog: MusicState,
+}
 
 impl Writer {
   pub(super) fn new(state: MusicState, settled: Settlement) -> Self {
+    let catalog = state.clone();
     let (tx, mut rx) = mpsc::channel(64);
     tokio::spawn(async move {
       let mut success = true;
       while let Some(write) = rx.recv().await {
         if let Write::Flush(done) = write {
-          let _ = done.send(success);
-          success = true;
+          // A cancelled view release must not acknowledge a failed write.
+          if done.send(success).is_ok() {
+            success = true;
+          }
           continue;
         }
         let state = state.clone();
@@ -95,24 +103,52 @@ impl Writer {
         }
       }
     });
-    Self(tx)
+    Self { queue: tx, catalog }
   }
 
-  pub(super) async fn start(&self, listen: &Listen) {
-    let _ = self.0.send(Write::Start(listen.clone())).await;
+  async fn save(&self, value: MusicPlaybackStateInput) {
+    let _ = self.queue.send(Write::Save(value)).await;
+  }
+}
+
+impl Storage for Writer {
+  fn resolve(&self, id: String) -> Result<zone_playback::Track, String> {
+    super::registered_track(&crate::music::open_music_db(&self.catalog)?, id)
   }
 
-  pub(super) async fn finish(&self, listen: Listen, outcome: Outcome) {
-    let _ = self.0.send(Write::Finish(listen, outcome)).await;
+  async fn checkpoint(&self, value: Checkpoint) {
+    self
+      .save(MusicPlaybackStateInput {
+        active_track_id: Some(value.id),
+        position_seconds: Some(value.position),
+        position_only: value.history.is_none(),
+        play_history: value.history,
+        volume: Some(value.volume as f64),
+        shuffle: Some(value.shuffle),
+        repeat: Some(
+          match value.repeat {
+            Repeat::One => "one",
+            Repeat::All => "all",
+            Repeat::Off => "off",
+          }
+          .into(),
+        ),
+        ..Default::default()
+      })
+      .await;
   }
 
-  pub(super) async fn save(&self, value: MusicPlaybackStateInput) {
-    let _ = self.0.send(Write::Save(value)).await;
+  async fn start(&self, listen: &Listen) {
+    let _ = self.queue.send(Write::Start(listen.clone())).await;
   }
 
-  pub(super) async fn flush(&self) -> bool {
+  async fn finish(&self, listen: Listen, outcome: Outcome) {
+    let _ = self.queue.send(Write::Finish(listen, outcome)).await;
+  }
+
+  async fn flush(&self) -> bool {
     let (tx, rx) = oneshot::channel();
-    self.0.send(Write::Flush(tx)).await.is_ok() && rx.await.unwrap_or(false)
+    self.queue.send(Write::Flush(tx)).await.is_ok() && rx.await.unwrap_or(false)
   }
 }
 

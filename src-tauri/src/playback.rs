@@ -3,7 +3,6 @@ use crate::{
   library::is_supported_audio,
   music::{open_music_db, MusicState},
 };
-use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, Weak};
 use tauri::{
   ipc::{Channel, Response},
@@ -12,10 +11,11 @@ use tauri::{
 use tokio::sync::{oneshot, watch};
 use zone_playback::{Command, Event, Player, Snapshot, Spectrum, Track};
 
-mod session;
 mod spectrum;
 mod store;
-use session::{Controller, Program, SharedSession};
+use zone_playback::transport::{execute, update, Action, Controller, Program, Storage};
+pub(crate) use zone_playback::transport::{Attachment, Background, Update};
+type SharedSession = Arc<tokio::sync::Mutex<Controller<store::Writer>>>;
 const FRAME_BYTES: usize = 20 + 4096;
 
 #[derive(Default)]
@@ -36,7 +36,7 @@ struct Slot {
 struct PendingLoad;
 
 struct Engine {
-  player: Player,
+  player: Arc<Player>,
   updates: watch::Receiver<Option<(Event, Snapshot)>>,
   samples: watch::Receiver<u64>,
 }
@@ -55,7 +55,7 @@ impl Engine {
     })
     .map_err(|_| "原生播放不可用")?;
     Ok(Self {
-      player,
+      player: Arc::new(player),
       updates,
       samples,
     })
@@ -93,6 +93,63 @@ impl Slot {
 }
 
 impl Host {
+  pub(crate) async fn transport(&self, action: &str, position: Option<f64>) -> bool {
+    let Some(session) = self.session() else {
+      return false;
+    };
+    let mut service = session.lock().await;
+    service.transport(action, position).await
+  }
+
+  pub(crate) async fn detach(
+    &self,
+    key: &str,
+    lease: &str,
+    revision: u64,
+    commit: impl FnOnce() -> Result<(), String>,
+  ) -> Result<watch::Receiver<Option<Background>>, String> {
+    let session = self.session().ok_or("未加载音乐")?;
+    let mut service = session.lock().await;
+    // Releasing a view is optional. Do not hold the transport lock for
+    // SQLite's busy timeout. Queued writes continue on the same writer.
+    let events = tokio::time::timeout(
+      std::time::Duration::from_millis(350),
+      service.detach(key, lease, revision, commit),
+    )
+    .await
+    .map_err(|_| "仍在保存音乐状态")??;
+    if let Some(task) = self.0.lock().map_err(|_| "播放器暂不可用")?.display.take() {
+      task.abort();
+    }
+    Ok(events)
+  }
+
+  pub(crate) async fn attach(
+    &self,
+    events: Channel<Update>,
+    valid: impl FnOnce() -> bool,
+  ) -> Option<Attachment> {
+    let session = self.session()?;
+    let mut service = session.lock().await;
+    if !valid() {
+      return None;
+    }
+    service.attach(Box::new(move |value| {
+      let _ = events.send(value);
+    }))
+  }
+
+  pub(crate) async fn shutdown(&self) -> bool {
+    if let Some(session) = self.session() {
+      return session.lock().await.shutdown().await;
+    }
+    let writer = self.0.lock().ok().and_then(|slot| slot.writer.clone());
+    if let Some(writer) = writer {
+      return writer.flush().await;
+    }
+    true
+  }
+
   fn session(&self) -> Option<SharedSession> {
     self.0.lock().ok()?.session.clone()
   }
@@ -132,61 +189,6 @@ impl Host {
   }
 }
 
-#[derive(Clone, Serialize)]
-pub(crate) struct Update {
-  key: String,
-  id: String,
-  revision: u64,
-  playing: bool,
-  position: f64,
-  duration: f64,
-  volume: f32,
-  rate: u32,
-  underruns: u32,
-  recoveries: u32,
-  event: &'static str,
-  managed: bool,
-  #[serde(skip_serializing_if = "Option::is_none")]
-  change: Option<session::Change>,
-}
-
-fn update(state: Snapshot, event: Event) -> Update {
-  let event = match event {
-    Event::Position | Event::Samples => "position",
-    Event::Ended => "ended",
-    Event::DeviceChanged => "device",
-    Event::Error(_) => "error",
-  };
-  let Snapshot {
-    key,
-    id,
-    revision,
-    playing,
-    position,
-    duration,
-    volume,
-    rate,
-    underruns,
-    recoveries,
-    ..
-  } = state;
-  Update {
-    key,
-    id,
-    revision,
-    playing,
-    position,
-    duration,
-    volume,
-    rate,
-    underruns,
-    recoveries,
-    event,
-    managed: false,
-    change: None,
-  }
-}
-
 fn registered_track(db: &rusqlite::Connection, id: String) -> Result<Track, String> {
   let path: String = db
     .query_row(
@@ -202,18 +204,13 @@ fn registered_track(db: &rusqlite::Connection, id: String) -> Result<Track, Stri
   Ok(Track { id, path })
 }
 
-async fn execute(player: &Player, key: String, command: Command) -> Result<Option<Snapshot>, String> {
-  let (send, receive) = oneshot::channel();
-  player
-    .submit(key, command, move |result| {
-      let _ = send.send(result);
-    })
-    .map_err(|_| "播放命令未提交")?;
-  let snapshot = receive
-    .await
-    .map_err(|_| "播放已停止")?
-    .map_err(|_| "无法执行播放命令")?;
-  Ok(snapshot)
+pub(crate) fn supported(music: &MusicState, id: String) -> bool {
+  open_music_db(music)
+    .and_then(|db| registered_track(&db, id))
+    .ok()
+    .and_then(|track| zone_playback::Stream::open(&track.path).ok())
+    .and_then(|stream| stream.duration())
+    .is_some()
 }
 
 #[tauri::command]
@@ -279,16 +276,15 @@ pub(crate) async fn music_transport_load(
       )
     });
     let listener = events.clone();
-    Some(Controller::new(
-      engine.clone(),
-      catalog,
+    Some(Arc::new(tokio::sync::Mutex::new(Controller::new(
+      engine.player.clone(),
       writer.clone(),
       loaded.clone(),
       program,
       Box::new(move |value| {
         let _ = listener.send(value);
       }),
-    )?)
+    )?)))
   } else {
     None
   };
@@ -315,21 +311,6 @@ pub(crate) async fn music_transport_load(
     managed,
     ..update(loaded, Event::Position)
   })
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
-pub(crate) enum Action {
-  Play,
-  Pause,
-  Seek(f64),
-  Volume(f32),
-  Analyze(bool),
-  Next,
-  Previous,
-  Restart,
-  Configure(Program),
-  Close,
 }
 
 #[tauri::command]
@@ -395,10 +376,9 @@ pub(crate) async fn music_transport(
 
 #[tauri::command]
 pub(crate) fn music_transport_status(host: State<'_, Host>) -> Option<Update> {
-  let slot = host.0.lock().ok()?;
-  let state = slot.engine.as_ref()?.player.snapshot()?;
+  let state = host.snapshot()?;
   Some(Update {
-    managed: slot.session.is_some(),
+    managed: host.session().is_some(),
     ..update(state, Event::Position)
   })
 }

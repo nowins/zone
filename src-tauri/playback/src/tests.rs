@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(all(windows, feature = "transport"))]
+mod transport;
 use std::{
     fs,
     path::PathBuf,

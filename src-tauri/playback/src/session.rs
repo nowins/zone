@@ -25,6 +25,28 @@ pub enum Step {
     Move(String),
 }
 
+/// A recommendation provider owns ranking. Only the session that advanced
+/// the cursor can classify a departure as a skip or a natural completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refill<'a> {
+    UserSkip(&'a str),
+    Completed(&'a str),
+    Previous,
+}
+
+impl Step {
+    pub fn refill<'a>(&self, current: &'a str, reason: Advance) -> Option<Refill<'a>> {
+        if matches!(self, Step::Restart) {
+            return None;
+        }
+        Some(match reason {
+            Advance::Next => Refill::UserSkip(current),
+            Advance::Ended => Refill::Completed(current),
+            Advance::Previous => Refill::Previous,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Queue {
     ids: Vec<String>,

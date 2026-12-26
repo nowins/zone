@@ -31,8 +31,13 @@ const edited = join(fixtures, 'edit.m4a');
 run('-f', 'lavfi', '-i', 'aevalsrc=0.21*sin(2*PI*t*(240+4200*t))|0.22*cos(2*PI*t*(460+3721*t)):s=44100:d=4', '-c:a', 'aac', edited);
 // Compare both decoders after identical pre-roll, including AAC noise substitution.
 run('-ss', '1.5', '-i', edited, '-ss', '0.25', '-t', '0.5', '-f', 'f32le', join(fixtures, 'seek.f32'));
-const options = { cwd: join(root, 'src-tauri'), stdio: 'inherit', windowsHide: true, env: { ...process.env, ZONE_AUDIO_FIXTURES: fixtures } };
+const options = { cwd: join(root, 'src-tauri'), stdio: ['ignore','pipe','inherit'], encoding: 'utf8', windowsHide: true,
+  env: { ...process.env, ZONE_AUDIO_FIXTURES: fixtures } };
 const filters = ['variable_bitrate_seek_uses_decoded_frames', 'formats_match_pcm_and_seek_to_the_same_signal', 'high_resolution_and_edited_movies_preserve_the_presentation'];
-if (output) filters.push('output_tracks_the_device_clock_and_owns_only_one_stream');
-execFileSync('cargo', ['test', '--locked', '-p', 'zone-playback', '--lib', '--', '--ignored',
+if (output) filters.push('output_tracks_the_device_clock_and_owns_only_one_stream',
+  'device_notifications_survive_recreating_the_last_player',
+  'standalone_transport_survives_unsubscribe_device_reset_and_late_events');
+const report = execFileSync('cargo', ['test', '--locked', '-p', 'zone-playback', ...(output ? ['--features','transport'] : []), '--lib', '--', '--ignored',
   '--nocapture', '--test-threads=1', ...filters], options);
+process.stdout.write(report);
+if (!report.includes(`test result: ok. ${filters.length} passed;`)) throw Error('Incomplete native playback test set');

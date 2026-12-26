@@ -1,11 +1,16 @@
 // Use the compatibility player's real policy as an independent oracle.
 // No player is launched and no audio device or user database is needed.
 import { execFileSync } from 'node:child_process';
+import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import ts from 'typescript';
 
 const root = resolve(import.meta.dirname, '../..');
+const tree = execFileSync('cargo', ['tree', '--locked', '-p', 'zone-playback', '--features', 'transport',
+  '--edges', 'normal', '--prefix', 'none'], { cwd: join(root, 'src-tauri'), windowsHide: true, encoding: 'utf8' });
+assert.doesNotMatch(tree, /^(?:tauri(?:-[^ ]+)?|wry|webview2-com|rusqlite|libsqlite3-sys|sqlx) /m,
+  'The standalone transport must not depend on a window runtime or application database');
 const parent = join(root, '.tmp', 'playback-tests');
 await mkdir(parent, { recursive: true });
 const traces = join(await mkdtemp(join(parent, 'session-')), 'actions.json');
@@ -45,7 +50,9 @@ for (const queue of [[], ['a'], ['a', 'b'], ['a', 'b', 'c', 'd', 'e'], ['a', 'a'
 }
 await writeFile(traces, JSON.stringify(rows));
 console.log(`Comparing ${rows.length} transport decisions in ${traces}`);
-execFileSync('cargo', ['test', '--locked', '-p', 'zone-player', '--lib', 'replay_compatibility_queue', '--', '--ignored'], {
-  cwd: join(root, 'src-tauri'), stdio: 'inherit', windowsHide: true,
+const run = execFileSync('cargo', ['test', '--locked', '-p', 'zone-player', '--lib', 'replay_compatibility_queue', '--', '--ignored'], {
+  cwd: join(root, 'src-tauri'), stdio: ['ignore','pipe','inherit'], encoding: 'utf8', windowsHide: true,
   env: { ...process.env, ZONE_SESSION_TRACES: traces },
 });
+process.stdout.write(run);
+assert.match(run, /test result: ok\. 1 passed;/, 'No queue policy was compared');
