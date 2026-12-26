@@ -33,7 +33,7 @@ function renderer(version) {
       }
       if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) throw Error("WebGL read failed");
     },
-    close() { gpu.dispose(); gl.getExtension("WEBGL_lose_context")?.loseContext(); },
+    close() { gpu.dispose(); },
   };
 }
 

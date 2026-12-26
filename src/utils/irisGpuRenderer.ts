@@ -245,8 +245,32 @@ export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX
     version2 = Boolean(gl);
     if (!gl) gl = canvas.getContext("webgl", attributes);
   } catch { return null; }
-  if (!gl || typeof gl.getShaderPrecisionFormat !== "function") return null;
-  const context = gl;
+  if (!gl) return null;
+  let renderer: IrisGpuRenderer | null = null;
+  try {
+    renderer = initializeRenderer(canvas, gl, version2, sourceLimit);
+    return renderer;
+  } finally {
+    if (!renderer) retireContext(canvas, gl);
+  }
+}
+
+// The renderer owns a private canvas. Deleting its textures alone leaves
+// the drawing buffer and the context alive until the browser collects it.
+function retireContext(canvas: HTMLCanvasElement, gl: Gl) {
+  try {
+    if (gl.isContextLost()) return;
+    const extension = gl.getExtension("WEBGL_lose_context");
+    if (extension) {
+      extension.loseContext();
+      return;
+    }
+  } catch { /* Extension access can be restricted by the driver. */ }
+  canvas.width = canvas.height = 1;
+}
+
+function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: boolean, sourceLimit: number): IrisGpuRenderer | null {
+  if (typeof context.getShaderPrecisionFormat !== "function") return null;
   const highp = context.getShaderPrecisionFormat(context.FRAGMENT_SHADER, context.HIGH_FLOAT);
   if (!highp || highp.precision === 0) return null;
   let disposed = false, lost = false, started = false;
@@ -504,6 +528,7 @@ export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX
       programs.forEach(program => context.deleteProgram(program.program));
       context.deleteBuffer(vertexBuffer); context.deleteBuffer(indexBuffer);
       context.deleteTexture(targetTexture); context.deleteFramebuffer(framebuffer);
+      retireContext(canvas, context);
     },
   };
 }

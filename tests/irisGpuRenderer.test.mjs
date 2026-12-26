@@ -104,6 +104,40 @@ test("an unavailable or rejected browser context returns null for the existing C
   assert.equal(createIrisGpuRenderer({ createElement() { return { getContext() { throw new Error("GPU policy disabled"); } }; } }), null);
 });
 
+test("only permanently retired renderers relinquish their GL context, after removing listeners", () => {
+  for (const webgl2 of [true,false]) {
+    const env = recordingGpu(webgl2);
+    const released = [];
+    env.gl.getExtension = name => name === "WEBGL_lose_context"
+      ? { loseContext() { released.push([env.listeners.size, env.calls.at(-1).name]); } } : null;
+    const renderer = createIrisGpuRenderer(env.document);
+    assert.ok(renderer.begin({width:640,height:480,rasterScale:2,dpiScale:2}));
+    assert.equal(released.length, 0);
+    renderer.dispose();
+    renderer.dispose();
+    assert.deepEqual(released, [[0,"deleteFramebuffer"]]);
+    assert.equal(renderer.available, false);
+    assert.equal(renderer.begin({width:1,height:1,rasterScale:1,dpiScale:1}), false);
+  }
+});
+
+test("failed initialization and unavailable loss extensions cannot strand a full-size backing buffer", () => {
+  for (const reject of [false,true]) {
+    const env = recordingGpu(true);
+    env.gl.getExtension = () => { if (reject) throw new Error("unsupported"); return null; };
+    const renderer = createIrisGpuRenderer(env.document);
+    assert.ok(renderer.begin({width:640,height:480,rasterScale:2,dpiScale:2}));
+    renderer.dispose();
+    assert.deepEqual([renderer.canvas.width, renderer.canvas.height], [1,1]);
+  }
+  const env = recordingGpu(false);
+  let released = 0;
+  env.gl.getExtension = () => ({loseContext() { released++; }});
+  env.gl.getProgramParameter = () => false;
+  assert.equal(createIrisGpuRenderer(env.document), null);
+  assert.equal(released, 1);
+});
+
 test("decoded image dimensions are independent of its display size and Canvas keeps its raster size", () => {
   assert.deepEqual(irisMediaImageSize({ naturalWidth: 384, naturalHeight: 192, width: 1, height: 1 }), { width: 384, height: 192 });
   assert.deepEqual(irisMediaImageSize({ width: 1600, height: 900 }), { width: 1600, height: 900 });

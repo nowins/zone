@@ -218,9 +218,9 @@ export function NowPlayingMosaicCanvas({
   useEffect(() => {
     const surface = surfaceRef.current;
     if (!surface) return;
-    let gpu: IrisGpuRenderer | null = null;
+    // Undefined until the first visible frame, null after a rejected context.
+    let gpu: IrisGpuRenderer | null | undefined;
     let fallback: HTMLCanvasElement | null = null;
-    try { gpu = createIrisGpuRenderer(surface.ownerDocument, WALL_MAX_IMAGE_CACHE); } catch { /* The driver rejected initialization. */ }
     const releaseGpu = () => {
       gpu?.canvas.removeEventListener("webglcontextlost", invalidate);
       gpu?.dispose();
@@ -239,6 +239,11 @@ export function NowPlayingMosaicCanvas({
 
     const draw = (time: number) => {
       try {
+        if (gpu === undefined) {
+          try { gpu = createIrisGpuRenderer(surface.ownerDocument, WALL_MAX_IMAGE_CACHE); }
+          catch { gpu = null; }
+          gpu?.canvas.addEventListener("webglcontextlost", invalidate);
+        }
         const previousTime = lastTimeRef.current ?? time;
         const deltaSeconds = Math.min(0.08, Math.max(0, (time - previousTime) / 1000));
         lastTimeRef.current = time;
@@ -316,7 +321,6 @@ export function NowPlayingMosaicCanvas({
     // make the second setup believe a loop is still alive.
     if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
     frameRef.current = null;
-    gpu?.canvas.addEventListener("webglcontextlost", invalidate);
     imageReadyListeners.add(invalidate);
     invalidate();
     document.addEventListener("visibilitychange", invalidate);

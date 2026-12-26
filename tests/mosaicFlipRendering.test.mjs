@@ -162,9 +162,27 @@ for (const mode of ["pause", "reduce", "resize", "hide"]) {
   });
 }
 
+test("only the first visible wall frame acquires WebGL, including under StrictMode", async () => {
+  const fixture = await createWallFixture({ gpu: true });
+  try {
+    assert.equal(fixture.gpu.instances.length, 0);
+    fixture.hide(true);
+    fixture.step();
+    assert.equal(fixture.gpu.instances.length, 0);
+    fixture.hide(false);
+    fixture.step();
+    assert.equal(fixture.gpu.instances.length, 1);
+    assert.equal(fixture.gpu.frames.length, 1);
+    fixture.step();
+    assert.equal(fixture.gpu.instances.length, 1);
+  } finally { await fixture.dispose(); }
+  assert.ok(fixture.gpu.instances[0].disposed);
+});
+
 test("a rotating album keeps the other nineteen covers warm and releases old albums", async () => {
   const fixture = await createWallFixture({ gpu: true });
   try {
+    fixture.step();
     assert.equal(fixture.gpu.instances.at(-1).sourceLimit, 40);
     const prefix = `cycle-${++fixtureId}-`;
     const tracks = Array.from({ length: 126 }, (_, i) => ({ id: prefix + i, title: "Track",

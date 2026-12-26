@@ -4,7 +4,7 @@ async ({ nonce }) => {
   const emit = result => api.invoke("plugin:event|emit", { event: "zone-qa", payload: { nonce, result } });
   try {
     if (!window.__zoneProfile) {
-      const totals = { raf: 0, frames: 0, gaps: 0, gl: 0, lost: 0, draws: 0, uploads: 0, pixels: 0 };
+      const totals = { raf: 0, frames: 0, gaps: 0, gl: 0, disposable: 0, lost: 0, draws: 0, uploads: 0, pixels: 0 };
       const raf = window.requestAnimationFrame.bind(window);
       let last = -Infinity;
       window.requestAnimationFrame = callback => raf(time => {
@@ -23,6 +23,7 @@ async ({ nonce }) => {
         if (result && args[0]?.includes("webgl") && !contexts.has(result)) {
           contexts.add(result);
           totals.gl++;
+          if (result.getSupportedExtensions()?.includes("WEBGL_lose_context")) totals.disposable++;
           this.addEventListener("webglcontextlost", () => { totals.lost++; });
           this.addEventListener("webglcontextrestored", () => { totals.gl++; });
         }

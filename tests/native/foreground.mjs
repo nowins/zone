@@ -141,4 +141,6 @@ export async function exerciseForeground({send, status, initial, cycles, seconds
   }
   await hold("homeReturn","quickplay");
   assert.ok(frames.at(-1).playing);
+  const { disposable, lost } = frames.at(-1).totals;
+  if (disposable) assert.ok(lost >= disposable, "A WebGL drawing buffer survived the return to quickplay");
 }
