@@ -26,9 +26,11 @@ function renderer(version) {
     pixels(buffer, unlit) {
       if (!wall) throw Error("Missing wall texture");
       gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, buffer);
-      bind(gl.FRAMEBUFFER, wall);
-      gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, unlit);
-      bind(gl.FRAMEBUFFER, null);
+      if (unlit) {
+        bind(gl.FRAMEBUFFER, wall);
+        gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, unlit);
+        bind(gl.FRAMEBUFFER, null);
+      }
       if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) throw Error("WebGL read failed");
     },
     close() { gpu.dispose(); gl.getExtension("WEBGL_lose_context")?.loseContext(); },
@@ -64,9 +66,24 @@ export function compare(width, height, dpiScale, version) {
     const first = new Uint8Array(a.buffer), second = new Uint8Array(b.buffer);
     const rawA = new Uint32Array(area), rawB = new Uint32Array(area);
     const unlitA = new Uint8Array(rawA.buffer), unlitB = new Uint8Array(rawB.buffer);
-    const calibration = [];
+    const calibration = [], movingLights = [];
     const stats = { width, height, dpiScale, version, frames: 0, compared: 0, differences: 0,
-      unlitDifferences: 0, calibration, passes: [], full: [] };
+      unlitDifferences: 0, calibration, movingLights, passes: [], full: [], relit: [], mismatches: [] };
+    // Keep one exact RGBA sample per failed pass and frame. WebGL reads bottom-up.
+    function differences(pass, frame, actual, expected) {
+      let changed = 0;
+      for (let k = 0; k < area; k++) {
+        if (actual[k] === expected[k]) continue;
+        if (!changed) {
+          const stride = work.gpu.canvas.width;
+          const rgba = pixels => Array.from(new Uint8Array(pixels.buffer, k * 4, 4));
+          stats.mismatches.push({ pass, frame, x: k % stride, yFromBottom: Math.floor(k / stride),
+            actual: rgba(actual), expected: rgba(expected) });
+        }
+        changed++;
+      }
+      return changed;
+    }
     const palette = [{r:210,g:68,b:123}, {r:68,g:196,b:76}, {r:112,g:221,b:252}];
     // Establish repeatability before comparing two algorithms. On a cold
     // WebGL device even identical full draws can differ in the lighting pass.
@@ -76,14 +93,25 @@ export function compare(width, height, dpiScale, version) {
       if (!drawGpuWall(reference, {...size}, camera, cells, fixedLight)) throw Error("Control fallback");
       work.pixels(second, unlitB);
       if (i > 0) {
-        let lit = 0, wall = 0;
-        for (let k = 0; k < area; k++) {
-          if (a[k] !== b[k]) lit++;
-          if (rawA[k] !== rawB[k]) wall++;
-        }
-        calibration.push({lit, wall});
+        calibration.push({
+          lit: differences("control-light", i, a, b),
+          wall: differences("control-wall", i, rawA, rawB),
+        });
       }
       a.set(b); rawA.set(rawB);
+    }
+    // Also exercise changing uniforms before testing damage. A stable fixed
+    // light alone does not prove that two identical moving lights agree.
+    for (let i = 0; i < 6; i++) {
+      const light = { ...fixedLight, timeSeconds: (i + 1) * .73 };
+      if (!drawGpuWall(reference, {...size}, camera, cells, light)) throw Error("Motion control fallback");
+      work.pixels(first, unlitA);
+      if (!drawGpuWall(reference, {...size}, camera, cells, light)) throw Error("Motion control fallback");
+      work.pixels(second, unlitB);
+      movingLights.push({
+        lit: differences("motion-light", i, a, b),
+        wall: differences("motion-wall", i, rawA, rawB),
+      });
     }
     function frame() {
       const start = work.count();
@@ -95,16 +123,21 @@ export function compare(width, height, dpiScale, version) {
       // A fresh viewport forces a full clear and redraw for the reference.
       if (!drawGpuWall(reference, {...size}, camera, next, light)) throw Error("Reference fallback");
       work.pixels(second, unlitB);
-      let changed = 0, rawChanged = 0, nonBlack = 0;
-      for (let k = 0; k < area; k++) {
-        if (a[k] !== b[k]) changed++;
-        if (rawA[k] !== rawB[k]) rawChanged++;
-        if ((a[k] & 255) > 16) nonBlack++;
-      }
+      let nonBlack = 0;
+      for (let k = 0; k < area; k++) if ((a[k] & 255) > 16) nonBlack++;
       if (nonBlack < area * .1) throw Error("Blank wall");
-      stats.compared += area; stats.differences += changed; stats.frames++;
-      stats.unlitDifferences += rawChanged;
-      stats.passes.push(base - start); stats.full.push(work.count() - base);
+      stats.compared += area;
+      stats.differences += differences("light", stats.frames, a, b);
+      stats.unlitDifferences += differences("wall", stats.frames, rawA, rawB);
+      const end = work.count();
+      stats.passes.push(base - start); stats.full.push(end - base);
+
+      // Isolate lighting repeatability at this exact animation time. Reuse the
+      // reference texture and the first readback buffer, never replace the pair.
+      if (!reference.finishWall(light) || work.count() !== end + 1) throw Error("Lighting control fallback");
+      work.pixels(first);
+      stats.relit.push(differences("relight", stats.frames, a, b));
+      stats.frames++;
     }
     frame(); frame();
     const onScreen = tiles.map((t,i) => ({...t,i})).filter(t=>t.x>=0 && t.y>=0 && t.x+t.width<=width && t.y+t.height<=height);

@@ -17,9 +17,13 @@ export async function checkMosaicFrames({ command, report }) {
     assert.equal(stats.calibration.length, 15);
     assert.ok(stats.calibration.every(c => c.wall === 0), 'Full wall clears must repeat before lighting.');
     assert.ok(stats.calibration.slice(-4).every(c => c.lit === 0), 'Unstable lighting in the full redraw control.');
+    assert.equal(stats.movingLights.length, 6);
+    assert.ok(stats.movingLights.every(c => c.wall === 0 && c.lit === 0), 'Moving light controls must match on full redraws.');
     assert.equal(stats.unlitDifferences, 0, 'The entire wall texture must match before lighting.');
     assert.equal(stats.differences, 0, 'Every output pixel must match an unconditional full redraw.');
     assert.ok(stats.compared > 0 && stats.frames === 26);
+    assert.equal(stats.relit.length, stats.frames);
+    assert.ok(stats.relit.every(changed => changed === 0), 'Lighting the same reference texture twice changed a pixel.');
     assert.equal(stats.passes[1], 1, 'A light-only update needs just the final shader.');
     assert.ok(stats.full.every(draws => draws > 1));
     assert.ok(stats.passes.some((draws, i) => draws > 1 && draws < stats.full[i]), 'A turn must repaint a subset of the wall.');
