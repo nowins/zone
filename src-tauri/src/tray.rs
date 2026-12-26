@@ -1,4 +1,5 @@
 //! The tray is an application lifetime, never a second audio engine.
+mod idle_memory;
 mod lifecycle;
 mod media;
 
@@ -254,8 +255,19 @@ pub(crate) fn on_event(app: &AppHandle, event: &RunEvent) {
       ..
     } if label == "main" => {
       system_media::detach_window();
-      let action = tray.edit(|s| s.view.released());
+      let (action, detached) = tray.edit(|s| (s.view.released(), s.view.phase == Phase::Detached));
       perform(app, action);
+      if detached {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+          // Let window teardown finish. Never hold the lifecycle lock during
+          // heap maintenance or run it in an audio or window callback.
+          tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+          if app.state::<Tray>().edit(|s| s.view.phase == Phase::Detached) {
+            let _ = idle_memory::release_unused_pages();
+          }
+        });
+      }
     }
     RunEvent::ExitRequested { code: None, api, .. } => {
       // Only automatic last-window exits can be deferred. Explicit exit
