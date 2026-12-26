@@ -28,14 +28,14 @@ export { buildCanvasMosaicTiles } from './src/utils/nowPlayingCanvas';`, resolve
     ` }));
     build.onLoad({ filter: /wall-gpu/, namespace: "observed-wall-renderer" }, () => ({ contents: `
       export { irisCoverCropUv, irisMediaImageSize } from ${JSON.stringify(`${process.cwd().replaceAll("\\", "/")}/src/utils/irisGpuRenderer.ts`)};
-      export function createIrisGpuRenderer(document) {
+      export function createIrisGpuRenderer(document, sourceLimit) {
         const fixture = window.__mosaicGpuFixture;
         fixture.attempts++;
         if (fixture.failCreate) throw new Error('GPU context rejected');
         if (!fixture.enabled) return null;
         const canvas = document.createElement('canvas');
         canvas.gpuWall = true;
-        const instance = {disposed:false, frame:null};
+        const instance = {disposed:false, frame:null, sourceLimit};
         fixture.instances.push(instance);
         return {
           canvas,
@@ -162,6 +162,23 @@ for (const mode of ["pause", "reduce", "resize", "hide"]) {
   });
 }
 
+test("a rotating album keeps the other nineteen covers warm and releases old albums", async () => {
+  const fixture = await createWallFixture({ gpu: true });
+  try {
+    assert.equal(fixture.gpu.instances.at(-1).sourceLimit, 40);
+    const prefix = `cycle-${++fixtureId}-`;
+    const tracks = Array.from({ length: 126 }, (_, i) => ({ id: prefix + i, title: "Track",
+      album: prefix + i, artist: "Rotation", cover_path: `${prefix}${i}.jpg` }));
+    const decodes = () => fixture.decodedImages().filter(image => image.src.startsWith(prefix)).length;
+    for (let active = 19; active < tracks.length; active++) await fixture.render({ tracks, active });
+    assert.equal(decodes(), tracks.length, "overlapping walls must not decode shared covers again");
+    await fixture.render({ active: 124 });
+    assert.equal(decodes(), tracks.length, "the previous wall remains warm");
+    await fixture.render({ active: 50 });
+    assert.equal(decodes(), tracks.length + 1, "only the older rotating album needs to be read again");
+  } finally { await fixture.dispose(); }
+});
+
 test("new pools evicting the image cache cannot replace the captured flip surfaces", async () => {
   const fixture = await createWallFixture();
   try {
@@ -170,7 +187,7 @@ test("new pools evicting the image cache cannot replace the captured flip surfac
     const retainedFront = fixture.decodedImages().find(image => image.src === turn.images[0].cover);
     const retainedBack = fixture.decodedImages().find(image => image.src === back);
     assert.ok(retainedFront && retainedBack, "both flip faces retain the decoded DOM image");
-    // Six bounded pools load more surfaces than the 96-entry image cache.
+    // Six distinct pools must exceed the image cache, even with a turn still active.
     for (const batch of [1, 2, 3, 4, 5, 6]) {
       const tracks = Array.from({ length: 200 }, (_, index) => ({ id: `${batch}-${index}`, title: "Next", album: `${batch}-${index}`,
         artist: "Next artist", cover_path: `cache-replacement-${batch}-${index}.jpg` }));

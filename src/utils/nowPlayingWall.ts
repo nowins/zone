@@ -3,6 +3,8 @@ import type { AlbumGroup, Track } from "../types";
 import { albumKey } from "./music.js";
 
 export const NOW_PLAYING_WALL_TILE_COUNT = 20;
+// Keep room for the current pool and a complete change of artwork.
+export const WALL_MAX_IMAGE_CACHE = 2 * NOW_PLAYING_WALL_TILE_COUNT;
 
 export function buildNowPlayingWall(tracks: Track[], active: Track | null, queue: Track[] = [], index?: CollectionIndex) {
   // An explicit empty album artist has different key semantics on the wall.

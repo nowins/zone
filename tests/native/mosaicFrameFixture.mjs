@@ -3,13 +3,14 @@
 import { createIrisGpuRenderer } from "../../src/utils/irisGpuRenderer.ts";
 import { createMosaicCamera } from "../../src/utils/mosaicProjection.ts";
 import { buildCanvasMosaicTiles } from "../../src/utils/nowPlayingCanvas.ts";
+import { WALL_MAX_IMAGE_CACHE } from "../../src/utils/nowPlayingWall.ts";
 import { drawGpuWall } from "../../src/utils/mosaicGpuWall.ts";
 
 function renderer(version) {
   const canvas = document.createElement("canvas");
   const get = canvas.getContext.bind(canvas);
   if (version === 1) canvas.getContext = (kind, ...rest) => kind === "webgl2" ? null : get(kind, ...rest);
-  const gpu = createIrisGpuRenderer({ createElement: () => canvas });
+  const gpu = createIrisGpuRenderer({ createElement: () => canvas }, WALL_MAX_IMAGE_CACHE);
   const gl = get(version === 2 ? "webgl2" : "webgl");
   if (!gl || !gpu) throw Error("WebGL " + version + " unavailable");
   let draws = 0, wall = null;
@@ -43,8 +44,8 @@ export function compare(width, height, dpiScale, version) {
     const size = { width, height, dpiScale, dpr: Math.min(2, dpiScale) };
     const camera = createMosaicCamera(width, height, 1, 0, 0, dpiScale);
     const tiles = buildCanvasMosaicTiles(width, height, []);
-    // Include a wall larger than the settled source cache as well as repeated covers.
-    const images = Array.from({length: version === 1 ? 24 : 5}, (_, index) => {
+    // Stress eviction on WebGL 1 and reuse on WebGL 2.
+    const images = Array.from({length: version === 1 ? WALL_MAX_IMAGE_CACHE + 4 : 5}, (_, index) => {
       const i = index % 5;
       const canvas = document.createElement("canvas");
       canvas.width = 57 + 17 * i; canvas.height = 91 - 7 * i;

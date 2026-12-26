@@ -4,7 +4,7 @@ import { CoverAccessContext, type CoverAccess } from "../app/coverAccess";
 import type { CollectionIndex } from "../utils/collectionEntities";
 import type { AlbumGroup, Track } from "../types";
 import { useReducedMotion } from "../motion/useReducedMotion";
-import { buildNowPlayingWall } from "../utils/nowPlayingWall";
+import { buildNowPlayingWall, WALL_MAX_IMAGE_CACHE } from "../utils/nowPlayingWall";
 import { isDocumentVisible, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 import { createMosaicCamera, drawProjectedMosaicImage, projectMosaicPoint, type MosaicCamera } from "../utils/mosaicProjection";
 import { applyMosaicCoverMaterial, mosaicCoverVertexAlpha, MOSAIC_COVER_MATERIAL } from "../utils/mosaicCoverMaterial";
@@ -45,7 +45,6 @@ function wallCacheFor(access: CoverAccess): WallCache {
 }
 const turnSurfaces = new WeakMap<IrisMediaImage, HTMLCanvasElement>();
 const coverMaterials = new WeakMap<IrisMediaImage, HTMLCanvasElement>();
-const MAX_IMAGE_CACHE = 96;
 const MAX_WALL_IMAGE_EDGE = 384;
 const WALL_IMAGE_LOAD_CONCURRENCY = 4;
 const EMPTY_QUEUE: Track[] = [];
@@ -221,7 +220,7 @@ export function NowPlayingMosaicCanvas({
     if (!surface) return;
     let gpu: IrisGpuRenderer | null = null;
     let fallback: HTMLCanvasElement | null = null;
-    try { gpu = createIrisGpuRenderer(surface.ownerDocument); } catch { /* The driver rejected initialization. */ }
+    try { gpu = createIrisGpuRenderer(surface.ownerDocument, WALL_MAX_IMAGE_CACHE); } catch { /* The driver rejected initialization. */ }
     const releaseGpu = () => {
       gpu?.canvas.removeEventListener("webglcontextlost", invalidate);
       gpu?.dispose();
@@ -656,19 +655,28 @@ function drawImageCover(context: CanvasRenderingContext2D, image: IrisMediaImage
 
 function preloadWallImagesProgressively(albums: AlbumGroup[], cache: WallCache) {
   const coverPaths = [...new Set(albums.map((album) => album.coverPath).filter((path): path is string => Boolean(path)))];
-  const urls = coverPaths.map(path => cache.access.resolve(path));
+  // Promote the whole pool before any asynchronous loads finish. With FIFO,
+  // rotating one album eventually evicts the nineteen covers still on screen.
+  const missing = coverPaths.filter(path => {
+    const image = cache.images.get(path);
+    if (!image) return true;
+    cache.images.delete(path);
+    cache.images.set(path, image);
+    return false;
+  });
+  const urls = missing.map(path => cache.access.resolve(path));
   let cancelled = false;
   let nextIndex = 0;
 
   const worker = async () => {
-    while (!cancelled && nextIndex < coverPaths.length) {
+    while (!cancelled && nextIndex < missing.length) {
       const index = nextIndex++;
       const url = await urls[index];
-      if (!cancelled && url) await loadWallImage(cache, coverPaths[index], url);
+      if (!cancelled && url) await loadWallImage(cache, missing[index], url);
     }
   };
 
-  const workerCount = Math.min(WALL_IMAGE_LOAD_CONCURRENCY, coverPaths.length);
+  const workerCount = Math.min(WALL_IMAGE_LOAD_CONCURRENCY, missing.length);
   void Promise.allSettled(Array.from({ length: workerCount }, worker));
   return () => {
     cancelled = true;
@@ -719,7 +727,7 @@ function loadWallImage({ images: imageCache, pending: pendingImageLoads }: WallC
 
   const load = withImageLoadSlot(() => loadAndResizeWallImage(url)).then((image) => {
     if (!image) return null;
-    if (imageCache.size >= MAX_IMAGE_CACHE) {
+    if (imageCache.size >= WALL_MAX_IMAGE_CACHE) {
       const oldestPath = imageCache.keys().next().value;
       if (oldestPath) {
         imageCache.delete(oldestPath);

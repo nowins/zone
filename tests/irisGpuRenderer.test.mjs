@@ -155,6 +155,30 @@ test("both GL versions upload the exact decoded image or Canvas once with straig
   }
 });
 
+test("a bounded wall evicts cold textures while preserving shared and dissolving covers", () => {
+  for (const webgl2 of [true, false]) {
+    const env = recordingGpu(webgl2);
+    const gpu = createIrisGpuRenderer(env.document, 40);
+    const sources = Array.from({ length: 126 }, () => ({ width: 384, height: 384 }));
+    const vertices = [{x:0,y:0,w:1},{x:64,y:0,w:1},{x:64,y:64,w:1},{x:0,y:64,w:1}];
+    const uploads = () => env.calls.filter(c => c.name === "texImage2D" && c.args.length === 6).length;
+    const deleted = () => env.calls.filter(c => c.name === "deleteTexture").length;
+    try {
+      assert.ok(gpu.begin({width:64,height:64,rasterScale:1,dpiScale:1}));
+      for (let i = 19; i < sources.length; i++) {
+        for (const image of sources.slice(0, 19)) assert.ok(gpu.cover({image,vertices,opacity:1}));
+        assert.ok(gpu.cover({image:sources[i],previous:sources[i - 1],mix:.5,vertices,opacity:1}));
+        assert.equal(uploads() - deleted(), Math.min(i + 1, 40));
+      }
+      assert.equal(uploads(), sources.length, "the stable pool and previous image were not re-uploaded");
+      assert.ok(gpu.cover({image:sources[22],vertices,opacity:1}));
+      assert.equal(uploads(), sources.length + 1, "older covers can be restored from the original");
+      assert.equal(env.calls.filter(c => c.name === "texImage2D" && c.args.length === 9).length, 1);
+    } finally { gpu.dispose(); }
+    assert.equal(deleted(), sources.length + 2, "all uploads and one framebuffer texture released exactly once");
+  }
+});
+
 test("GPU receives native RGBA without gain and the selected clip path", () => {
   const env = recordingGpu(true);
   const renderer = createIrisGpuRenderer(env.document);

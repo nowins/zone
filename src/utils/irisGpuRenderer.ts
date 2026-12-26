@@ -232,7 +232,7 @@ void main() {
 }`;
 
 /** A bounded media renderer; it has no clock and performs no GPU readback. */
-export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer | null {
+export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX_TEXTURES): IrisGpuRenderer | null {
   const canvas = ownerDocument.createElement("canvas");
   let gl: Gl | null = null;
   let version2 = false;
@@ -348,7 +348,7 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
     context.blendEquationSeparate(context.FUNC_ADD, context.FUNC_ADD);
     context.blendFuncSeparate(context.SRC_ALPHA, context.ONE_MINUS_SRC_ALPHA, context.ONE, context.ONE);
   }
-  function sourceTexture(source: IrisMediaImage, cache = textures, maximum = MAX_TEXTURES): WebGLTexture | null {
+  function sourceTexture(source: IrisMediaImage, cache = textures, maximum = sourceLimit): WebGLTexture | null {
     const cached = cache.get(source);
     if (cached) { cache.delete(source); cache.set(source, cached); return cached; }
     const { width, height } = irisMediaImageSize(source);
