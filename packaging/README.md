@@ -101,6 +101,8 @@ node scripts/qa/background.mjs --case listener
 node scripts/qa/background.mjs --case keep --seconds 60 --resources --passive --prime --tracks 429 --settled
 node scripts/qa/background.mjs --case background --seconds 60 --resources --passive --prime --tracks 429 --settled
 node scripts/qa/background.mjs --case locked
+node scripts/qa/background.mjs --case paused --passive --prime --tracks 429
+node scripts/qa/background.mjs --case ended --passive --prime --idle 1500
 node scripts/qa/background.mjs --case repeat --cycles 100 --cold --idle 650 --passive
 node scripts/qa/background.mjs --case repeat --cycles 10 --cold --idle 650 --passive --prime --tracks 429 --slow-lyrics
 node scripts/qa/background.mjs --case repeat --cycles 100 --cold --idle 650 --passive --prime --tracks 429 --index-reuse
@@ -109,6 +111,7 @@ node scripts/qa/background.mjs --case queue --seconds 900
 
 - 默认按正式 30 秒释放。传 `--idle` 只在测试文档替换关闭后的计时，适合放大连接竞态。保留至少一轮真实计时。`--cold` 每次重建前等待 WebView2 进程退出，`--passive` 让测试窗口在后台显示并检查前台归属，`--prime` 会先显示播放页。首帧以控件可用后的两次动画帧作为近似，不能证明屏幕实际呈现时刻。
 - 隔离入口将在线歌词中转替换为本地测试响应。`--slow-lyrics` 模拟迟到的大索引和解析失败，检查断开时没有未返回的数据。`--index-reuse` 加入可解析的元数据，验证同一查询只读取一次索引。两者都使用真实 IPC，均不请求在线歌词。
+- `paused` 验证暂停关闭、提前重新显示均保留原页面，释放后在托盘暂停和定位再重连仍保持暂停。`ended` 验证队列最后一首自然结束后重新建窗不会自动重播。两种情况都通过界面按钮明确恢复并核对收听记录。
 - `--resources` 配合至少 30 秒的 `keep`、`background` 或 `exit`。记录同一进程集合的单核 CPU 时间比、Windows 私有工作集、私有提交和 GPU 专用内存。观察端不计入播放器。私有工作集与逐页计算的独占驻留分列，不混为同一指标。CPU 需分开看稳定段和重建成本。
 - 补充 `--case system` 通过系统媒体会话接口仅操作本次 AppUserModelID。另有 `activation`、`stage`、`collection`、`fallback`、`fallback-skip`、`exit` 分别覆盖二次启动、播放页、收藏焦点与文件重放、提前兼容接管、手动跳转和无窗口退出。二次启动默认会聚焦，使用 `--passive` 时仅替换最后的显示动作。真机媒体键、拔插设备、睡眠唤醒和任务栏原始鼠标交互仍需单独检查。
 

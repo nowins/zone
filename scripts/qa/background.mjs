@@ -130,9 +130,11 @@ async function exercise(mode) {
   if (counters) assert.ok(seconds>=30 && ["exit","background","keep"].includes(mode),"Use at least 30 seconds of steady playback");
   const librarySize = Number(option("tracks", mode==="queue" ? "32" : "3"));
   assert.ok(Number.isInteger(librarySize) && librarySize>=3 && librarySize<=999);
-  if (prime) assert.ok(passive && ["exit","background","repeat","keep"].includes(mode));
+  if (prime) assert.ok(passive && ["exit","background","repeat","keep","paused","ended"].includes(mode));
+  if (mode==="paused") assert.ok(passive,"Use --passive to exercise a real reopen without taking focus");
+  if (mode==="ended") assert.equal(librarySize,3);
   const compatibility = mode === "fallback" || mode === "fallback-skip";
-  assert.ok(compatibility || ["listener","background","repeat","keep","queue","exit","system","collection","stage","activation","locked"].includes(mode));
+  assert.ok(compatibility || ["listener","background","repeat","keep","queue","exit","system","collection","stage","activation","locked","paused","ended"].includes(mode));
   assert.ok(Number.isInteger(cycles) && cycles >= 1 && cycles <= 200);
   assert.ok(Number.isInteger(idle) && idle >= 200 && idle <= 60000);
   assert.ok(Number.isInteger(seconds) && seconds >= 1 && seconds <= 7200);
@@ -337,8 +339,9 @@ async function exercise(mode) {
         abandonedReplies += pendingReplies;
       }
     }
-    async function restore(visible) {
+    async function restore(visible,playing=true) {
       const before=(await status()).player;
+      assert.equal(before.playing,playing);
       notices.length=0;
       const origin=Date.now();
       const at=performance.now();
@@ -358,7 +361,7 @@ async function exercise(mode) {
       if (passive) await until(()=>send("passive"),"passive window",12000,8);
       const dom = await until(()=>notices.find(item=>item.notice==="dom"),"replacement DOM",16000,10);
       const web = await until(isReady,"replacement UI",16000,25);
-      const resumed=await waitStatus(s=>s.attached && s.views===1 && s.player?.playing,"reattach");
+      const resumed=await waitStatus(s=>s.attached && s.views===1 && s.player?.playing===playing,"reattach");
       assert.equal(resumed.visible,visible);
       const ready = dom.time-origin;
       const frame = visible ? (await until(()=>notices.find(item=>item.notice==="frame"),"interactive frame")).time-origin : undefined;
@@ -368,6 +371,7 @@ async function exercise(mode) {
       assert.ok(!web.element && !web.playing,"HTML audio must stay idle");
       assert.equal(resumed.player.key,before.key);
       assert.equal(resumed.player.revision,before.revision);
+      if (!playing) assert.equal(resumed.player.position,before.position);
       assert.ok(resumed.player.position>=before.position && resumed.player.position-before.position <= elapsed/1000+.1);
       assert.equal(resumed.player.recoveries,before.recoveries);
       obs.restore.push({ready,elapsed,visible,frame});
@@ -393,6 +397,33 @@ async function exercise(mode) {
       await until(async()=> (await isReady())?.queue==="false","hide queue");
       await send("web","scene","lyrics");
       await until(async()=> (await isReady())?.lyrics,"stage lyrics");
+    }
+    if (mode==="paused") {
+      const show = async () => {
+        assert.ok(await send("passive"));
+        await until(async()=> (await isReady())?.hidden===false,"visible original view");
+      };
+      await show();
+      const paused = await action("tray","toggle",p=>!p.playing);
+      await send("web","close",idle);
+      await delay(idle+900);
+      const held = await status();
+      assert.ok(held.attached && held.views===1 && !held.visible && !held.player.playing);
+      assert.equal(held.player.position,paused.position);
+      assert.ok(processes().webviews>0);
+      trace("paused view retained",paused.position);
+      await show();
+      await send("web","play");
+      await waitStatus(s=>s.player?.playing && s.player.position>paused.position,"resume original view");
+      await send("web","close",idle);
+      await waitStatus(s=>!s.visible,"hide before reactivation");
+      await show();
+      await delay(idle+900);
+      const kept = await status();
+      assert.ok(kept.attached && kept.views===1 && kept.visible && kept.player.playing);
+      assert.equal(kept.player.key,initial.key);
+      assert.equal((await isReady()).resume,false);
+      trace("early activation retained",kept.player.position);
     }
     if (mode==="listener") {
       assert.ok(await send("detach-listener"));
@@ -463,6 +494,23 @@ async function exercise(mode) {
         assert.equal(web.queue,"false");
         assert.ok(web.lyrics);
       }
+    } else if (mode==="paused" || mode==="ended") {
+      if (mode==="paused") {
+        await action("tray","toggle",p=>!p.playing);
+        await action("smtc","seek",p=>!p.playing && p.position===12,12);
+      } else {
+        await action("tray","next",p=>p.id===queue[1] && p.playing);
+        const last = await action("smtc","next",p=>p.id===queue[2] && p.playing);
+        await action("smtc","seek",p=>p.position>last.duration-2,last.duration-1.25);
+        await waitStatus(s=>s.player?.id===last.id && !s.player.playing && s.player.position>=last.duration-.05,"queue drained");
+        await until(()=>snapshot().sessions.some(s=>s.track_id===last.id && s.outcome==="completed"),"settled final listen");
+      }
+      await restore(showWindow,false);
+      await send("web","play");
+      const live = await waitStatus(s=>s.player?.playing && (mode==="paused"
+        ? s.player.key===initial.key && s.player.position>12 && s.player.position<15
+        : s.player.id===queue[2] && s.player.position>0 && s.player.position<3),"explicit resume from a stopped window");
+      trace("explicit resume",live.player.position);
     } else if (mode==="keep" && passive) {
       for (let i=0;i<cycles;i++) {
         if (i>0) await closeView(idle);
@@ -582,7 +630,17 @@ async function exercise(mode) {
     const rows = obs.final.sessions;
     assert.equal(new Set(rows.map(s=>s.id)).size,rows.length);
     if (["background","listener"].includes(mode)) assert.equal(rows.length,4);
-    if (["repeat","exit","keep","collection","stage","activation","locked"].includes(mode)) assert.equal(rows.length,1);
+    if (["repeat","exit","keep","collection","stage","activation","locked","paused"].includes(mode)) assert.equal(rows.length,1);
+    if (mode==="ended") {
+      const ordered = rows.slice().sort((a,b)=>a.started_at-b.started_at);
+      assert.deepEqual(ordered.map(s=>s.track_id),[...queue,queue[2]]);
+      // The DB counts a skip only inside the early window. A rapid second advance is a replacement.
+      const first = ordered[0];
+      assert.ok(first.end_position_ms >= 3000 && first.end_position_ms < first.duration_ms / 2);
+      const firstOutcome = first.end_position_ms < Math.max(15000, Math.round(first.duration_ms * .2)) ? "skipped" : "stopped";
+      assert.ok(ordered[1].end_position_ms < 3000);
+      assert.deepEqual(ordered.map(s=>s.outcome),[firstOutcome,"replaced","completed","stopped"]);
+    }
     assert.ok(rows.length && rows.every(s=>s.ended_at!=null),"A listen was not closed");
     if (compatibility) {
       assert.deepEqual(rows.map(s=>s.track_id).sort(),queue.slice(0,2).sort());
