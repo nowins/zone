@@ -3,6 +3,7 @@ mod decode;
 mod timing;
 pub use timing::RenderTiming;
 mod mp4edit;
+pub mod session;
 pub use decode::Stream;
 
 pub type Result<T> = std::result::Result<T, Failure>;

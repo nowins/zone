@@ -362,6 +362,34 @@ mod tests {
   use super::*;
 
   #[test]
+  #[ignore = "Replay the TypeScript oracle via node scripts/qa/session.mjs"]
+  fn replay_compatibility_queue() {
+    use zone_playback::session::{Advance, Queue, Repeat, Step};
+    let input = std::fs::read(std::env::var("ZONE_SESSION_TRACES").unwrap()).unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&input).unwrap();
+    assert!(rows.len() > 1000);
+    for row in rows {
+      let mut queue = Queue::new(
+        serde_json::from_value(row["queue"].clone()).unwrap(),
+        serde_json::from_value(row["shuffled"].clone()).unwrap(),
+        match row["repeat"].as_str().unwrap() {
+          "one" => Repeat::One, "all" => Repeat::All, "off" => Repeat::Off, _ => unreachable!(),
+        }, row["adaptive"].as_bool().unwrap(),
+      ).unwrap();
+      let reason = match row["reason"].as_str().unwrap() {
+        "next" => Advance::Next, "previous" => Advance::Previous, "ended" => Advance::Ended,
+        _ => unreachable!(),
+      };
+      let step = queue.advance_with(row["current"].as_str().unwrap(), row["position"].as_f64().unwrap(), reason, |_| 0.75);
+      let result = match &step {
+        Step::Move(id) => id.as_str(), Step::Restart => "restart", Step::Boundary => "boundary", Step::Empty => "empty",
+      };
+      assert_eq!(row["expected"], result, "{row}");
+      assert_eq!(row["order"], serde_json::json!(queue.order()), "{row}");
+    }
+  }
+
+  #[test]
   fn reserve_the_decoder_until_load_completion_cancellation_or_page_reset() {
     let host = Host::default();
     let begin = |handoff| host.0.lock().unwrap().begin_load(handoff);
