@@ -19,6 +19,7 @@ import {
 import { isDocumentVisible, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 import { createIrisGpuRenderer, irisMediaImageSize, type IrisMediaImage, type IrisGpuRenderer, type IrisQuad, type IrisProjectedVertex } from "../utils/irisGpuRenderer";
 import { advanceMosaicLightClips, advanceMosaicPalette, createMosaicPaletteClock, type MosaicPaletteClock, type MosaicLightClips, type MosaicLightClip } from "../utils/mosaicPalette";
+import { retireAfterDeparture } from "../motion/surfaceSnapshot";
 import { advanceArtistTypography, artistTypographyLayers, artistTypographyModel, createArtistTypographyClock,
   type ArtistTypographyClock, type ArtistTypographyKind } from "../utils/artistTypography";
 import { artistTypographyQuads, createArtistTypographyAtlas, drawArtistTypography, type ArtistTypographyAtlas } from "../utils/artistTypographyAtlas";
@@ -339,7 +340,7 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, collectionIndex, i
       resetRenderer();
       atlasRef.current.clear();
       typographyRef.current = new WeakMap();
-      release();
+      retireAfterDeparture(canvas, release);
     };
   }, []);
 

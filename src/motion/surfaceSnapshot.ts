@@ -24,17 +24,47 @@ export function surfaceOffset(node: HTMLElement): { x: number; y: number } {
   return { x: matrix.m41, y: matrix.m42 };
 }
 
+const retirements = new WeakMap<Element, (() => void)[]>();
+
+/** Stop all effects on unmount. Only keep the already painted pixels until the fade ends. */
+export function retireAfterDeparture(node: HTMLElement, release: () => void): void {
+  const layer = node.closest(".motion-departure");
+  const pending = layer && retirements.get(layer);
+  if (pending) pending.push(release);
+  else release();
+}
+
+export function removeDeparture(layer: HTMLElement) {
+  layer.remove();
+  const pending = retirements.get(layer);
+  retirements.delete(layer);
+  pending?.forEach(release => release());
+}
+
+function removeLiveAttributes(node: Element) {
+  node.removeAttribute("id");
+  node.removeAttribute("data-collection-focus");
+  node.removeAttribute("autofocus");
+}
+
 /** A finite, inert visual copy; the old React tree and its effects unmount normally. */
-export function snapshotSurface(node: HTMLElement): { layer: HTMLElement; node: HTMLElement } {
+export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) {
   const document = node.ownerDocument, window = document.defaultView!;
   const rect = node.getBoundingClientRect();
   const offset = surfaceOffset(node);
+  const transfers = new Map<HTMLElement, HTMLElement>();
+  const frozen = new Map<HTMLElement, Frame>();
   const lookup = new Map<HTMLElement, HTMLElement>();
   const clips = new Map<Element, DOMRect>();
   const clipSelector = "[data-collection-scroll],.quick-section-scroll,.quickplay-viewport,.podcast-screen,.now-panel-tracks";
   const variableItem = ".quick-group,.quick-pin,.quick-album,.quick-feature,.podcast-content-section,.podcast-episode,.podcast-queue-episode,.podcast-library-show,.podcast-show-card,.podcast-continue-card,.now-panel-upcoming > button";
   const duplicate = (source: HTMLElement): HTMLElement => {
     const clone = source.cloneNode(false) as HTMLElement;
+    if (detachingPage && (source === detachingPage ||
+        (source.parentElement === node && source.matches("canvas.audio-glow-canvas")))) {
+      transfers.set(source, clone);
+      return clone;
+    }
     lookup.set(source, clone);
     if (source.matches(variableItem)) {
       const owner = source.closest(clipSelector);
@@ -107,13 +137,14 @@ export function snapshotSurface(node: HTMLElement): { layer: HTMLElement; node: 
     const target = (animation.effect as KeyframeEffect | null)?.target;
     const clone = target && lookup.get(target as HTMLElement);
     if (clone) Object.assign(clone.style, readSurfaceFrame(target as HTMLElement));
+    else if (target && transfers.size && (detachingPage?.contains(target) || transfers.has(target as HTMLElement))) {
+      frozen.set(target as HTMLElement, readSurfaceFrame(target as HTMLElement));
+    }
   }
   for (const [source, clone] of lookup) {
-    clone.removeAttribute("id");
-    for (const name of clone.getAttributeNames()) {
-      if (name === "data-collection-focus" || name === "autofocus") clone.removeAttribute(name);
-    }
+    removeLiveAttributes(clone);
     if (source.tagName === "CANVAS") {
+      if (!(source as HTMLCanvasElement).width || !(source as HTMLCanvasElement).height) continue;
       // Preserve the actual last painted frame; never run a second visualizer.
       try { (clone as HTMLCanvasElement).getContext("2d")?.drawImage(source as HTMLCanvasElement, 0, 0); } catch { /* A lost context can be empty. */ }
     }
@@ -144,8 +175,10 @@ export function snapshotSurface(node: HTMLElement): { layer: HTMLElement; node: 
   // A complete shell copy keeps the old layout outside the new shell's CSS.
   (node.matches(".shell") ? document.body : node.closest(".shell") ?? document.body).append(layer);
   const scrollSelector = `${clipSelector},.settings-main,.podcast-content,.now-queue-list`;
+  const positions = new Map<HTMLElement, [number, number]>();
   for (const source of node.querySelectorAll<HTMLElement>(scrollSelector)) {
     const clone = lookup.get(source);
+    if (transfers.size && detachingPage?.contains(source)) positions.set(source, [source.scrollLeft, source.scrollTop]);
     if (!clone) continue;
     clone.scrollTop = source.scrollTop;
     clone.scrollLeft = source.scrollLeft;
@@ -154,5 +187,22 @@ export function snapshotSurface(node: HTMLElement): { layer: HTMLElement; node: 
   copy.scrollLeft = node.scrollLeft;
   // Root and WAAPI transforms must survive disabling inherited CSS entrances.
   Object.assign(copy.style, readSurfaceFrame(node));
-  return { layer, node: copy };
+  // The navigation layout effect runs after React's DOM removals and before paint.
+  // Never reparent a live tree, even on a reversal batched into a single commit.
+  function adopt() {
+    for (const source of transfers.keys()) if (source.isConnected) return false;
+    for (const [source, slot] of transfers) {
+      removeLiveAttributes(source);
+      source.querySelectorAll("[id],[autofocus],[data-collection-focus]").forEach(removeLiveAttributes);
+      slot.replaceWith(source);
+    }
+    for (const [target, style] of frozen) Object.assign(target.style, style);
+    for (const [target, [left, top]] of positions) {
+      target.scrollLeft = left;
+      target.scrollTop = top;
+    }
+    retirements.set(layer, []);
+    return true;
+  }
+  return { layer, node: copy, adopt: transfers.size ? adopt : null };
 }

@@ -1,10 +1,10 @@
 import { NAVIGATION_MOTION, BROWSE_MOTION, NOW_PLAYING_MOTION, MOTION_EASINGS, MOTION_DURATIONS } from "./tokens.js";
 import type { PageTransition } from "./pageTransition.js";
-import { readSurfaceFrame as frame, snapshotSurface, surfaceOffset, type Frame } from "./surfaceSnapshot.js";
+import { readSurfaceFrame as frame, removeDeparture, snapshotSurface, surfaceOffset, type Frame } from "./surfaceSnapshot.js";
 import { browseSurface, browseContentPending, concealPendingBrowseTitles, captureBrowseFrames, playBrowseTransition, type BrowseControl, type BrowseFrames } from "./browseTransition.js";
 export { snapshotSurface, surfaceOffset } from "./surfaceSnapshot.js";
 
-type Surface = { key: string; node: HTMLElement; layer: HTMLElement; animation: Animation };
+type Surface = ReturnType<typeof snapshotSurface> & { key: string; animation: Animation };
 const pageSelector = ".quickplay,.content-band,.now-playing-stage";
 const groupSelector = ".quick-group,.settings-main-stack,.settings-sidebar";
 const easing = `cubic-bezier(${MOTION_EASINGS.navigation.join(",")})`;
@@ -46,7 +46,10 @@ export class SurfaceTransition {
     const returning = this.outgoing?.key === to
       ? [this.outgoing.node, ...this.groups(this.outgoing.node)].map(frame) : null;
     const returningBrowse = returning && this.outgoing ? captureBrowseFrames(this.outgoing.node) : null;
-    const snapshot = source && enabled ? snapshotSurface(source) : null;
+    const transfer = immersive && source?.matches('.shell[data-page-motion="managed"]') &&
+      page?.matches(".quickplay,.now-playing-stage") && !page.querySelector("audio,video,.motion-departure")
+      ? page : undefined;
+    const snapshot = source && enabled ? snapshotSurface(source, transfer) : null;
     const sourceBrowse = snapshot && content ? captureBrowseFrames(snapshot.node) : null;
     this.stop();
     this.returning = returning;
@@ -75,6 +78,10 @@ export class SurfaceTransition {
   }
 
   enter(): boolean {
+    if (this.outgoing?.adopt) {
+      if (!this.outgoing.adopt()) this.clearOutgoing();
+      else this.outgoing.adopt = null;
+    }
     const root = this.current(), plan = this.plan;
     if (!root) return false;
     const browser = root.matches(".collection-connected,.podcast-page,.quickplay");
@@ -157,6 +164,6 @@ export class SurfaceTransition {
     this.handoffShell?.removeAttribute("data-surface-handoff"); this.handoffShell = null;
     if (!this.outgoing) return;
     this.outgoing.animation.onfinish = null; this.outgoing.animation.cancel();
-    this.outgoing.layer.remove(); this.outgoing = null;
+    removeDeparture(this.outgoing.layer); this.outgoing = null;
   }
 }

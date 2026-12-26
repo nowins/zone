@@ -84,6 +84,83 @@ test("entering immersive playback freezes the complete light shell without dupli
   }
 });
 
+test("a managed stage hands off its actual pixels only after React detaches it", async t => {
+  const { document, host, motion, animations, mount } = setup(t);
+  const window = document.defaultView;
+  const shell = host.closest('.shell');
+  shell.dataset.pageMotion = "managed";
+  shell.classList.add("shell-now-playing");
+  const page = mount("now-playing-stage");
+  page.innerHTML = '<div class="now-mosaic-surface"><canvas width="2360" height="1520"></canvas></div>' +
+    '<div class="now-panel-tracks"><button id="current-song" data-collection-focus="song" autofocus></button></div>';
+  const canvas = page.querySelector("canvas"), scroll = page.querySelector(".now-panel-tracks");
+  scroll.scrollTop = 75;
+  const target = scroll.firstElementChild;
+  target.style.opacity = ".42";
+  target.animate([], {});
+  let copies = 0;
+  window.HTMLCanvasElement.prototype.getContext = () => ({ drawImage() { copies++; } });
+  motion.prepare("nowPlaying", "quickplay", resolvePageTransition("nowPlaying", "quickplay"), true);
+  assert.equal(copies, 0);
+  assert.equal(page.parentElement, host);
+  assert.equal(target.id, "current-song");
+  mount("quickplay").innerHTML = '<div class="quickplay-viewport"><div class="quick-group">固定</div></div>';
+  target.style.opacity = "1";
+  scroll.scrollTop = 0;
+  assert.equal(motion.enter(), true);
+  const exit = document.querySelector(".motion-departure");
+  assert.equal(exit.querySelector("canvas"), canvas);
+  assert.equal(exit.querySelector(".now-playing-stage"), page);
+  assert.equal(exit.inert, true);
+  assert.equal(exit.querySelector("[id],[autofocus],[data-collection-focus]"), null);
+  assert.equal(scroll.scrollTop, 75);
+  assert.equal(target.style.opacity, "0.42");
+  const { retireAfterDeparture } = await import("../.tmp/visualizer-tests/motion/surfaceSnapshot.js");
+  let disposed = 0;
+  retireAfterDeparture(canvas, () => disposed++);
+  assert.equal(disposed, 0);
+  animations.findLast(a => a.node === exit.firstElementChild).finish();
+  motion.stop();
+  assert.equal(disposed, 1);
+  assert.equal(canvas.isConnected, false);
+});
+
+test("immersive arrival keeps the detached panorama and glow, including interruption", t => {
+  const { document, host, motion, mount } = setup(t);
+  const shell = host.closest(".shell");
+  shell.dataset.pageMotion = "managed";
+  const page = host.querySelector(".quickplay"), glow = document.createElement("canvas");
+  glow.className = "audio-glow-canvas";
+  shell.prepend(glow);
+  const plan = resolvePageTransition("quickplay", "nowPlaying");
+  motion.prepare("quickplay", "nowPlaying", plan, true);
+  assert.equal(page.parentElement, host);
+  motion.stop();
+  assert.equal(glow.parentElement, shell);
+  assert.ok(page.querySelector("#pin"));
+  motion.prepare("quickplay", "nowPlaying", plan, true);
+  glow.remove();
+  mount("now-playing-stage");
+  motion.enter();
+  const old = document.querySelector(".motion-departure");
+  assert.equal(old.querySelector(".quickplay"), page);
+  assert.equal(old.querySelector("canvas"), glow);
+  assert.equal(document.querySelectorAll("audio").length, 1);
+  motion.stop();
+  assert.equal(glow.isConnected, false);
+});
+
+test("a cancelled same-commit switch leaves the active page owned by the host", t => {
+  const { document, host, motion } = setup(t);
+  host.closest(".shell").dataset.pageMotion = "managed";
+  const page = host.querySelector(".quickplay");
+  motion.prepare("quickplay", "nowPlaying", resolvePageTransition("quickplay", "nowPlaying"), true);
+  motion.enter();
+  assert.equal(page.parentElement, host);
+  assert.ok(page.querySelector("#pin"));
+  assert.equal(document.querySelector(".motion-departure"), null);
+});
+
 test("snapshot backgrounds fade on the copy while the clipping layer stays transparent", t => {
   const { document, mount } = setup(t);
   document.querySelector('.shell').dataset.surfaceTheme = 'light';

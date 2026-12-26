@@ -1,5 +1,6 @@
 import { NOW_PLAYING_MOTION } from "../motion/tokens";
 import { useContext, useEffect, useMemo, useRef } from "react";
+import { retireAfterDeparture } from "../motion/surfaceSnapshot";
 import { CoverAccessContext, type CoverAccess } from "../app/coverAccess";
 import type { CollectionIndex } from "../utils/collectionEntities";
 import type { AlbumGroup, Track } from "../types";
@@ -333,9 +334,12 @@ export function NowPlayingMosaicCanvas({
       if (frameRef.current) window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
       lastTimeRef.current = null;
-      releaseGpu();
-      surface.replaceChildren();
-      fallback = null;
+      gpu?.canvas.removeEventListener("webglcontextlost", invalidate);
+      retireAfterDeparture(surface, () => {
+        releaseGpu();
+        surface.replaceChildren();
+        fallback = null;
+      });
     };
   }, []);
 
