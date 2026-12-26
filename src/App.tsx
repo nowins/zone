@@ -31,6 +31,7 @@ import {
   musicClearLibrary,
   musicGetLibrarySnapshot,
   musicImportLegacyPlayerState,
+  type MusicPlaySessionEndResult,
 } from "./app/musicLibraryApi";
 import { CoverAccessContext, createCoverAccess } from "./app/coverAccess";
 import { createMusicPersistence } from "./app/musicPersistence";
@@ -565,6 +566,24 @@ export default function App() {
   }
 
   useEffect(() => {
+    let disposed = false;
+    const listeners = [
+      listen<MusicPlaySessionEndResult>("zone://music-settled", ({ payload }) => {
+        if (!disposed && libraryPersistenceReadyRef.current && !clearingLibraryRef.current) {
+          setTrackActivity(current => ({ ...current, [payload.trackId]: payload.activity }));
+        }
+      }),
+      listen("zone://music-write-failed", () => {
+        if (!disposed) setPersistenceFailed(true);
+      }),
+    ];
+    return () => {
+      disposed = true;
+      for (const stop of listeners) void stop.then(unlisten => unlisten()).catch(() => {});
+    };
+  }, [setTrackActivity]);
+
+  useEffect(() => {
     if (!restored || !libraryPersistenceReadyRef.current) return;
     const savePlayback = () => {
       if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
@@ -579,7 +598,8 @@ export default function App() {
       window.clearTimeout(timer);
       timer = window.setTimeout(savePlayback, 250);
     }) : undefined;
-    const checkpoint = isPlaying && !activePodcastEpisode ? window.setInterval(savePlayback, 5000) : null;
+    const checkpoint = isPlaying && !activePodcastEpisode && !nativeRef.current?.managed
+      ? window.setInterval(savePlayback, 5000) : null;
     return () => {
       unsubscribe?.();
       window.clearTimeout(timer);

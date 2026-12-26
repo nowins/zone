@@ -12,7 +12,10 @@ use tauri::{
 use tokio::sync::{oneshot, watch};
 use zone_playback::{Command, Event, Player, Snapshot, Spectrum, Track};
 
+mod session;
 mod spectrum;
+mod store;
+use session::{Controller, Program, SharedSession};
 const FRAME_BYTES: usize = 20 + 4096;
 
 #[derive(Default)]
@@ -22,6 +25,8 @@ pub(crate) struct Host(Mutex<Slot>);
 struct Slot {
   loading: Weak<PendingLoad>,
   engine: Option<Arc<Engine>>,
+  session: Option<SharedSession>,
+  writer: Option<store::Writer>,
   forwarding: Option<tauri::async_runtime::JoinHandle<()>>,
   display: Option<tauri::async_runtime::JoinHandle<()>>,
 }
@@ -32,7 +37,7 @@ struct PendingLoad;
 
 struct Engine {
   player: Player,
-  updates: watch::Receiver<Option<Update>>,
+  updates: watch::Receiver<Option<(Event, Snapshot)>>,
   samples: watch::Receiver<u64>,
 }
 
@@ -45,7 +50,7 @@ impl Engine {
       if event == Event::Samples {
         ready.send_replace(state.revision);
       } else {
-        send.send_replace(Some(update(state.clone(), event)));
+        send.send_replace(Some((event, state.clone())));
       }
     })
     .map_err(|_| "原生播放不可用")?;
@@ -77,6 +82,7 @@ impl Slot {
   }
 
   fn unsubscribe(&mut self) {
+    self.session = None;
     if let Some(task) = self.display.take() {
       task.abort();
     }
@@ -87,11 +93,19 @@ impl Slot {
 }
 
 impl Host {
-  async fn close(&self, key: String) -> Result<(), String> {
+  fn session(&self) -> Option<SharedSession> {
+    self.0.lock().ok()?.session.clone()
+  }
+
+  async fn close(&self, key: String, lease: Option<&str>) -> Result<(), String> {
     let Some(engine) = self.engine() else {
       return Ok(());
     };
-    execute(&engine.player, key, Command::Close).await?;
+    if let Some(session) = self.session() {
+      session.lock().await.close(&key, lease).await?;
+    } else {
+      execute(&engine.player, key, Command::Close).await?;
+    }
     let mut slot = self.0.lock().map_err(|_| "播放器暂不可用")?;
     if slot.engine.as_ref().is_some_and(|p| Arc::ptr_eq(p, &engine)) {
       slot.unsubscribe();
@@ -131,6 +145,9 @@ pub(crate) struct Update {
   underruns: u32,
   recoveries: u32,
   event: &'static str,
+  managed: bool,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  change: Option<session::Change>,
 }
 
 fn update(state: Snapshot, event: Event) -> Update {
@@ -165,6 +182,8 @@ fn update(state: Snapshot, event: Event) -> Update {
     underruns,
     recoveries,
     event,
+    managed: false,
+    change: None,
   }
 }
 
@@ -183,7 +202,7 @@ fn registered_track(db: &rusqlite::Connection, id: String) -> Result<Track, Stri
   Ok(Track { id, path })
 }
 
-async fn execute(player: &Player, key: String, command: Command) -> Result<Option<Update>, String> {
+async fn execute(player: &Player, key: String, command: Command) -> Result<Option<Snapshot>, String> {
   let (send, receive) = oneshot::channel();
   player
     .submit(key, command, move |result| {
@@ -194,27 +213,35 @@ async fn execute(player: &Player, key: String, command: Command) -> Result<Optio
     .await
     .map_err(|_| "播放已停止")?
     .map_err(|_| "无法执行播放命令")?;
-  Ok(snapshot.map(|s| update(s, Event::Position)))
+  Ok(snapshot)
 }
 
 #[tauri::command]
 pub(crate) async fn music_transport_load(
+  app: tauri::AppHandle,
   music: State<'_, MusicState>,
   host: State<'_, Host>,
   key: String,
   track_id: String,
   previous_key: Option<String>,
+  previous_lease: Option<String>,
+  program: Option<Program>,
   volume: f32,
   events: Channel<Update>,
 ) -> Result<Update, String> {
   if key.is_empty() || key.len() > 128 || !(0.0..=1.0).contains(&volume) {
     return Err("无效的播放请求".into());
   }
-  let load = host.0.lock().map_err(|_| "播放器暂不可用")?.begin_load(previous_key.is_some())?;
+  let load = host
+    .0
+    .lock()
+    .map_err(|_| "播放器暂不可用")?
+    .begin_load(previous_key.is_some())?;
   if let Some(old) = previous_key {
-    host.close(old).await?;
+    host.close(old, previous_lease.as_deref()).await?;
   }
   let music = music.inner().clone();
+  let catalog = music.clone();
   let track =
     tauri::async_runtime::spawn_blocking(move || registered_track(&open_music_db(&music)?, track_id))
       .await
@@ -235,18 +262,59 @@ pub(crate) async fn music_transport_load(
   slot.check_load(&load)?;
   let mut receive = engine.updates.clone();
   receive.borrow_and_update();
+  let managed = program.is_some();
+  let session = if let Some(program) = program {
+    let writer = slot.writer.get_or_insert_with(|| {
+      use tauri::Emitter;
+      store::Writer::new(
+        catalog.clone(),
+        Arc::new(move |result| match result {
+          Ok(value) => {
+            let _ = app.emit("zone://music-settled", &value);
+          }
+          Err(()) => {
+            let _ = app.emit("zone://music-write-failed", ());
+          }
+        }),
+      )
+    });
+    let listener = events.clone();
+    Some(Controller::new(
+      engine.clone(),
+      catalog,
+      writer.clone(),
+      loaded.clone(),
+      program,
+      Box::new(move |value| {
+        let _ = listener.send(value);
+      }),
+    )?)
+  } else {
+    None
+  };
   slot.engine = Some(engine);
+  slot.session = session.clone();
+  // The managed listener is held only by the controller so it can be
+  // dropped completely when the view detaches.
+  let legacy = if managed { None } else { Some(events) };
   slot.forwarding = Some(tauri::async_runtime::spawn(async move {
     while receive.changed().await.is_ok() {
       let value = receive.borrow_and_update().clone();
-      if let Some(value) = value {
-        if events.send(value).is_err() {
-          break;
+      if let Some((event, snapshot)) = value {
+        if let Some(session) = session.as_ref() {
+          session.lock().await.observe(event, snapshot).await;
+        } else if let Some(channel) = legacy.as_ref() {
+          if channel.send(update(snapshot, event)).is_err() {
+            break;
+          }
         }
       }
     }
   }));
-  Ok(loaded)
+  Ok(Update {
+    managed,
+    ..update(loaded, Event::Position)
+  })
 }
 
 #[derive(Deserialize)]
@@ -257,6 +325,10 @@ pub(crate) enum Action {
   Seek(f64),
   Volume(f32),
   Analyze(bool),
+  Next,
+  Previous,
+  Restart,
+  Configure(Program),
   Close,
 }
 
@@ -265,6 +337,7 @@ pub(crate) async fn music_transport(
   host: State<'_, Host>,
   key: String,
   action: Action,
+  lease: Option<String>,
   webview: tauri::Webview,
   display: Option<String>,
 ) -> Result<Option<Update>, String> {
@@ -275,17 +348,19 @@ pub(crate) async fn music_transport(
       Err("未加载音乐".into())
     };
   };
-  let command = match action {
-    Action::Play => Command::Play,
-    Action::Pause => Command::Pause,
-    Action::Seek(value) => Command::Seek(value),
-    Action::Volume(value) => Command::Volume(value),
-    Action::Analyze(value) => Command::Analyze(value),
-    Action::Close => return host.close(key).await.map(|_| None),
+  if matches!(action, Action::Close) {
+    return host.close(key, lease.as_deref()).await.map(|_| None);
+  }
+  let subscribe = matches!(action, Action::Analyze(true));
+  let update_display = matches!(action, Action::Analyze(_));
+  let result = if let Some(session) = host.session() {
+    let mut service = session.lock().await;
+    service.request(&key, lease.as_deref(), action).await?
+  } else {
+    execute(&engine.player, key.clone(), action.command()?)
+      .await?
+      .map(|s| update(s, Event::Position))
   };
-  let subscribe = matches!(command, Command::Analyze(true));
-  let update_display = matches!(command, Command::Analyze(_));
-  let result = execute(&engine.player, key.clone(), command).await?;
   if update_display {
     let publisher = if subscribe {
       match display {
@@ -296,7 +371,9 @@ pub(crate) async fn music_transport(
       None
     };
     let mut slot = host.0.lock().map_err(|_| "播放器暂不可用")?;
-    if slot.engine.as_ref().is_some_and(|p| Arc::ptr_eq(p, &engine)) {
+    if slot.engine.as_ref().is_some_and(|p| Arc::ptr_eq(p, &engine))
+      && engine.player.snapshot().is_some_and(|s| s.key == key)
+    {
       if let Some(task) = slot.display.take() {
         task.abort();
       }
@@ -318,7 +395,12 @@ pub(crate) async fn music_transport(
 
 #[tauri::command]
 pub(crate) fn music_transport_status(host: State<'_, Host>) -> Option<Update> {
-  host.snapshot().map(|s| update(s, Event::Position))
+  let slot = host.0.lock().ok()?;
+  let state = slot.engine.as_ref()?.player.snapshot()?;
+  Some(Update {
+    managed: slot.session.is_some(),
+    ..update(state, Event::Position)
+  })
 }
 
 async fn display_mapping(webview: tauri::Webview, token: String) -> Option<spectrum::Publisher> {
@@ -373,16 +455,31 @@ mod tests {
         serde_json::from_value(row["queue"].clone()).unwrap(),
         serde_json::from_value(row["shuffled"].clone()).unwrap(),
         match row["repeat"].as_str().unwrap() {
-          "one" => Repeat::One, "all" => Repeat::All, "off" => Repeat::Off, _ => unreachable!(),
-        }, row["adaptive"].as_bool().unwrap(),
-      ).unwrap();
+          "one" => Repeat::One,
+          "all" => Repeat::All,
+          "off" => Repeat::Off,
+          _ => unreachable!(),
+        },
+        row["adaptive"].as_bool().unwrap(),
+      )
+      .unwrap();
       let reason = match row["reason"].as_str().unwrap() {
-        "next" => Advance::Next, "previous" => Advance::Previous, "ended" => Advance::Ended,
+        "next" => Advance::Next,
+        "previous" => Advance::Previous,
+        "ended" => Advance::Ended,
         _ => unreachable!(),
       };
-      let step = queue.advance_with(row["current"].as_str().unwrap(), row["position"].as_f64().unwrap(), reason, |_| 0.75);
+      let step = queue.advance_with(
+        row["current"].as_str().unwrap(),
+        row["position"].as_f64().unwrap(),
+        reason,
+        |_| 0.75,
+      );
       let result = match &step {
-        Step::Move(id) => id.as_str(), Step::Restart => "restart", Step::Boundary => "boundary", Step::Empty => "empty",
+        Step::Move(id) => id.as_str(),
+        Step::Restart => "restart",
+        Step::Boundary => "boundary",
+        Step::Empty => "empty",
       };
       assert_eq!(row["expected"], result, "{row}");
       assert_eq!(row["order"], serde_json::json!(queue.order()), "{row}");

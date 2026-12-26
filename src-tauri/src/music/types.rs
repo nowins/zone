@@ -162,7 +162,7 @@ pub(crate) struct LegacyPlayerStateV1 {
   pub home_pins: Vec<HomePinRecord>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MusicPlaybackStateInput {
   #[serde(default)]

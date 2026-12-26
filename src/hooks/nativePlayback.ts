@@ -1,23 +1,48 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-type Status = {
+import type { RepeatMode } from "../types";
+
+export type NativeProgram = {
+  queue: string[];
+  shuffled: string[] | null;
+  repeat: RepeatMode;
+  adaptivePrevious: boolean;
+  history: string[];
+  radio: boolean;
+};
+
+type Continuation = {
+  sessionId: string;
+  startPosition: number;
+  maxProgress: number;
+  durationHint: number;
+  listenedMs: number;
+  source: string;
+};
+
+export type Status = {
   id: string;
   key: string;
   revision: number;
   duration: number;
   position: number;
   playing: boolean;
-  event: "position" | "ended" | "device" | "error";
+  managed?: boolean;
+  event: "position" | "ended" | "device" | "error" | "track" | "fallback" | "stopped";
+  change?: { history: string[]; shuffled?: string[]; continuing?: Continuation };
 };
 
 type Callbacks = {
   loaded(duration: number): number;
   time(position: number, duration: number): void;
   ended(): void;
+  track(state: Status): void;
+  stopped(position: number, duration: number): void;
   failed(): void;
 };
 
-type Action = { kind: "play" | "pause" | "close" }
+type Action = { kind: "play" | "pause" | "close" | "next" | "previous" | "restart" }
+  | { kind: "configure"; value: NativeProgram }
   | { kind: "seek" | "volume"; value: number }
   | { kind: "analyze"; value: boolean };
 
@@ -80,10 +105,14 @@ export function openSpectrumDisplay() {
 // immediate native successor may carry the old key into its load command.
 export type NativeRelease = { done: Promise<void>; successor?: NativePlayback };
 
-// A binding lives for exactly one source, even if the next song has the same id.
+// One view lease may span many songs. Only an explicit transition from
+// the controller can change the active source key within that lease.
 // All transport commands are ordered. Spectrum reads can never hold up a pause.
 export class NativePlayback {
-  readonly key = window.crypto.randomUUID();
+  readonly lease: string = window.crypto.randomUUID();
+  key: string = this.lease;
+  managed = false;
+  fallback = false;
   duration = 0;
   paused = true;
   private position = 0;
@@ -94,14 +123,16 @@ export class NativePlayback {
   private failed = false;
   private loaded = false;
   private previousKey?: string;
+  private previousLease?: string;
   private display: ReturnType<typeof openSpectrumDisplay> = null;
   private tail: Promise<void>;
 
   constructor(
-    private readonly id: string,
+    public id: string,
     private volume: number,
     previous: NativeRelease | null,
-    private readonly callbacks: Callbacks,
+    private callbacks: Callbacks,
+    program?: NativeProgram,
   ) {
     if (previous) previous.successor = this;
     this.tail = (previous?.done ?? Promise.resolve()).then(async () => {
@@ -109,14 +140,28 @@ export class NativePlayback {
       const events = new Channel<Status>();
       events.onmessage = event => this.receive(event);
       const state = await invoke<Status>("music_transport_load", {
-        key: this.key, previousKey: this.previousKey, trackId: id, volume, events,
+        key: this.key, previousKey: this.previousKey, previousLease: this.previousLease,
+        trackId: id, volume, events, program,
       });
+      this.managed = Boolean(state.managed);
       this.loaded = true;
       if (this.closed) return;
       this.apply(state);
       const start = callbacks.loaded(state.duration);
       if (start && !this.seeking) await this.command({ kind: "seek", value: start });
     }).catch(() => this.fail());
+  }
+
+  rebind(callbacks: Callbacks) {
+    this.callbacks = callbacks;
+  }
+
+  configure(program: NativeProgram) {
+    void this.enqueue({ kind: "configure", value: program }, () => !this.managed).catch(() => {});
+  }
+
+  advance(kind: "previous" | "next" | "restart") {
+    void this.enqueue({ kind }).catch(() => {});
   }
 
   private fail() {
@@ -137,9 +182,32 @@ export class NativePlayback {
   }
 
   private receive(event: Status) {
-    if (this.closed || this.failed || event.key !== this.key || event.id !== this.id) return;
+    if (this.closed || this.failed) return;
+    if (this.managed && (event.event === "track" || event.event === "fallback")) {
+      if (event.key === this.key && event.revision < this.revision) return;
+      const same = event.id === this.id;
+      this.key = event.key;
+      this.id = event.id;
+      this.seeking = 0;
+      this.revision = -1;
+      this.paused = !event.playing;
+      this.fallback = event.event === "fallback";
+      this.apply(event);
+      this.callbacks.track(event);
+      if (same && this.fallback) this.fail();
+      return;
+    }
+    if (event.key !== this.key || event.id !== this.id) return;
     if (event.revision < this.revision) return;
     if (event.event === "error") { this.fail(); return; }
+    if (this.managed && (event.event === "stopped" || event.event === "ended")) {
+      this.paused = true;
+      this.seeking = 0;
+      this.apply(event);
+      this.callbacks.stopped(event.position, event.duration);
+      if (event.event === "ended") this.callbacks.ended();
+      return;
+    }
     if (this.paused || this.seeking || !this.apply(event)) return;
     this.callbacks.time(event.position, event.duration);
     if (event.event === "ended") {
@@ -150,17 +218,21 @@ export class NativePlayback {
 
   private async command(action: Action) {
     const display = action.kind === "analyze" && action.value ? this.display?.token : undefined;
-    const state = await invoke<Status | null>("music_transport", { key: this.key, action, display });
+    const state = await invoke<Status | null>("music_transport", { key: this.key, lease: this.lease, action, display });
     if (state) this.apply(state);
     return state;
   }
 
   private enqueue(action: Action, skip?: () => boolean) {
+    const key = this.key;
     const next = this.tail.then(async () => {
       if (this.closed || this.failed || skip?.()) return;
+      if (this.key !== key && action.kind === "seek") return;
       return this.command(action);
     });
-    this.tail = next.then(() => {}, () => { if (action.kind !== "analyze") this.fail(); });
+    this.tail = next.then(() => {}, () => {
+      if (this.key === key && action.kind !== "analyze" && action.kind !== "configure") this.fail();
+    });
     return next;
   }
 
@@ -187,7 +259,7 @@ export class NativePlayback {
       this.seeking = 0;
       this.apply(state);
       this.callbacks.time(state.position, state.duration);
-      if (!this.paused && !state.playing && state.position >= state.duration) {
+      if (!this.managed && !this.paused && !state.playing && state.position >= state.duration) {
         this.paused = true;
         this.callbacks.ended();
       }
@@ -231,7 +303,10 @@ export class NativePlayback {
       done: this.tail.then(async () => {
         if (this.loaded) {
           const next = release.successor;
-          if (next && !next.closed) next.previousKey = this.key;
+          if (next && !next.closed) {
+            next.previousKey = this.key;
+            next.previousLease = this.lease;
+          }
           else await this.command({ kind: "close" });
         } else if (this.previousKey) {
           // Cancellation or a failed IPC may have interrupted the transfer.
@@ -239,7 +314,9 @@ export class NativePlayback {
           const state = await invoke<Status | null>("music_transport_status");
           if (!state) return;
           if (state.key !== this.previousKey && state.key !== this.key) throw new Error("Stale release");
-          await invoke("music_transport", { key: state.key, action: { kind: "close" } });
+          await invoke("music_transport", {
+            key: state.key, lease: state.key === this.key ? this.lease : this.previousLease, action: { kind: "close" },
+          });
         }
       }),
     };

@@ -225,3 +225,80 @@ test("native clock, sessions and exclusive handoff survive slow replies, a podca
     for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
   }
 });
+
+test("a managed queue changes source without reloading, double counting or losing the fallback handoff", async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: "https://zone.test" });
+  Object.defineProperty(dom.window.navigator, "platform", { value: "Win32" });
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT: true });
+  const noop = () => {};
+  const actions = [], analyses = [], played = [], starts = [];
+  let controls, hydrate, live, events, history, finishClose;
+  const audio = { paused: true, currentTime: 0, duration: 120, src: "", load: noop,
+    hasAttribute() { return !!this.src; }, removeAttribute() { this.src = ""; },
+    pause() { this.paused = true; }, async play() { this.paused = false; played.push(this.src); } };
+  const session = { current: null };
+  const engine = { cancelBeatAnalysis: noop, resumeAudioGraph: noop, preAnalyzeBeatGrid: t => analyses.push(t.id),
+    publishIdleBeatFrame: noop, publishPodcastVisualizerReset: noop, visualizerUnavailableRef: {}, realtimeBeatRef: {}, offlineBeatGridRef: {}, beatFrameRef: {} };
+  window.__TAURI_INTERNALS__ = { invoke: async (name, args) => {
+    if (name === "music_session_start") starts.push(args.session);
+    if (name === "music_transport_load") {
+      actions.push("load");
+      assert.deepEqual(args.program.queue, ["one", "two"]);
+      events = args.events;
+      live = { key: args.key, id: "one", revision: 0, position: 0, duration: 120, managed: true, playing: false };
+      return { ...live };
+    }
+    if (name !== "music_transport") return;
+    actions.push(args.action.kind);
+    if (args.action.kind === "close") {
+      await new Promise(resolve => { finishClose = resolve; });
+      live = null;
+      return null;
+    }
+    if (args.action.kind === "play") { live.playing = true; live.revision++; }
+    return { ...live };
+  } };
+  function Fixture() {
+    const [activeTrackId, setActiveTrackId] = useState(null), [queue, setQueue] = useState([]);
+    const [library, setLibrary] = useState([]);
+    const [playHistory, setPlayHistory] = useState([]);
+    history = playHistory;
+    controls = usePlaybackControls({ audioRef: { current: audio }, playbackSessionRef: session, audioEngineRef: { current: engine }, showActionNotice: noop,
+      tracks: library, restored: true, setTrackActivity: noop, activeTrackId, setActiveTrackId, queue, setQueue, playHistory, setPlayHistory,
+      podcast: { activePodcastEpisode: null, podcastSessionHydrated: true, setPodcastPlaybackStatus: noop,
+        cancelPendingPodcastAutofill: noop, cancelPodcastSessionRestore: noop, flushPodcastProgress: noop } });
+    hydrate = () => { setLibrary(tracks); setQueue(["one", "two"]); setActiveTrackId("one"); };
+    return null;
+  }
+  const root = createRoot(document.getElementById("root"));
+  try {
+    await act(async () => root.render(React.createElement(React.StrictMode, null, React.createElement(Fixture))));
+    await act(async () => hydrate());
+    await act(async () => controls.togglePlay());
+    assert.deepEqual(history, ["one"]);
+    const retired = { ...live };
+    await act(async () => controls.move(1));
+    live = { ...live, id: "two", key: "two-key", revision: 1, position: 0.1 };
+    await act(async () => events.onmessage({ ...live, event: "track", change: { history: ["two", "one"] } }));
+    await act(async () => events.onmessage({ ...retired, event: "ended", playing: false }));
+    assert.equal(controls.activeTrack.id, "two");
+    assert.equal(controls.isPlaying, true);
+    assert.deepEqual(history, ["two", "one"]);
+    assert.deepEqual(analyses, ["one", "two"]);
+    assert.deepEqual(actions, ["load", "play", "next"]);
+    await act(async () => events.onmessage({ ...live, event: "fallback", playing: false, position: 24,
+      change: { history, continuing: { sessionId: "native-listen", startPosition: 0, durationHint: 120,
+        maxProgress: 24, listenedMs: 18300, source: "queue" } } }));
+    assert.deepEqual(played, [], "the element must wait for the native release");
+    await act(async () => finishClose());
+    assert.deepEqual(played, ["two.mp3"]);
+    assert.equal(session.current.sessionId, "native-listen");
+    assert.equal(session.current.listenedMs, 18300);
+    assert.deepEqual(starts, [], "the controller already started both listens");
+    await act(async () => controls.handleLoadedMetadata(audio));
+    assert.equal(audio.currentTime, 24);
+  } finally {
+    await act(async () => root.unmount()); dom.window.close();
+    for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+  }
+});
