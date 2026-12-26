@@ -48,6 +48,7 @@ function ResumeProgress({ position, duration }: { position: number | PlaybackPos
 
 export function QuickplayView({
   animateEntrance = true,
+  showBackdrop,
   tracks,
   albums,
   artists,
@@ -76,6 +77,7 @@ export function QuickplayView({
   onTogglePodcastPin,
 }: {
   animateEntrance?: boolean;
+  showBackdrop: boolean;
   tracks: Track[];
   albums: AlbumGroup[];
   artists: ArtistGroup[];
@@ -358,7 +360,7 @@ export function QuickplayView({
       const rect = event.target.getBoundingClientRect();
       event.target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: rect.left + 12, clientY: rect.bottom }));
     }}>
-      <div className="quickplay-backdrop" ref={panorama.backdropRef} aria-hidden="true" />
+      {showBackdrop && <div className="quickplay-backdrop" ref={panorama.backdropRef} aria-hidden="true" />}
       <div className="quickplay-ghost" ref={panorama.titleRef} aria-hidden="true">quickplay</div>
       {empty ? (
         <div className="quickplay-empty-content">

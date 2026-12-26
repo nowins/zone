@@ -1206,6 +1206,7 @@ export default function App() {
         {!startupReady ? <StartupView failed={libraryRestoreFailed} onRetry={() => setRestoreAttempt(value => value + 1)} /> : page === "quickplay" ? (
           <QuickplayView
             animateEntrance={quickplayEntrance && navigationAnimated}
+            showBackdrop={surfaceTheme === "dark"}
             tracks={tracks}
             albums={albums}
             artists={artists}

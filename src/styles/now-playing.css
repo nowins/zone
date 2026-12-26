@@ -430,6 +430,10 @@
   opacity: 0.34;
 }
 
+.audio-glow-canvas:not([data-glow-lit]) {
+  visibility: hidden;
+}
+
 .audio-glow-canvas {
   position: absolute;
   left: 0;
