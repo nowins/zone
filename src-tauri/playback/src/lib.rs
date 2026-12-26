@@ -1,5 +1,7 @@
 //! One stream, one device clock. This crate has no UI, application storage or IPC dependencies.
 mod decode;
+mod timing;
+pub use timing::RenderTiming;
 mod mp4edit;
 pub use decode::Stream;
 
@@ -74,6 +76,7 @@ pub struct Snapshot {
     pub rate: u32,
     pub underruns: u32,
     pub recoveries: u32,
+    pub timing: RenderTiming,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

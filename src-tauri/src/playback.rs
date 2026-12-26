@@ -109,6 +109,10 @@ impl Host {
     }
   }
 
+  pub(crate) fn snapshot(&self) -> Option<Snapshot> {
+    self.engine()?.player.snapshot()
+  }
+
   fn engine(&self) -> Option<Arc<Engine>> {
     self.0.lock().ok()?.engine.clone()
   }
@@ -147,6 +151,7 @@ fn update(state: Snapshot, event: Event) -> Update {
     rate,
     underruns,
     recoveries,
+    ..
   } = state;
   Update {
     key,
@@ -313,11 +318,7 @@ pub(crate) async fn music_transport(
 
 #[tauri::command]
 pub(crate) fn music_transport_status(host: State<'_, Host>) -> Option<Update> {
-  host
-    .engine()?
-    .player
-    .snapshot()
-    .map(|s| update(s, Event::Position))
+  host.snapshot().map(|s| update(s, Event::Position))
 }
 
 async fn display_mapping(webview: tauri::Webview, token: String) -> Option<spectrum::Publisher> {

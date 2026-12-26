@@ -1,5 +1,6 @@
 use crate::{
     spectrum::Monitor,
+    timing::micros,
     windows::{Apartment, Output, Wake},
     Command, Event, Failure, Result, Snapshot, Spectrum, Stream,
 };
@@ -122,6 +123,8 @@ struct Session {
     eof: bool,
     analyze: bool,
     progress: Instant,
+    last_write: Instant,
+    last_wait: Duration,
     last_recovery: Option<Instant>,
     #[cfg(test)]
     reset_device: bool,
@@ -212,6 +215,7 @@ impl Engine {
                     state.playing = s.state.playing;
                     state.underruns = s.state.underruns;
                     state.recoveries = s.state.recoveries;
+                    state.timing = s.state.timing;
                 }
             }
             if s.analyze && s.state.playing && s.state.position > position {
@@ -220,11 +224,14 @@ impl Engine {
             if let Some(event) = event {
                 (self.notify)(event, &s.state);
             }
+            s.last_wait = Duration::ZERO;
             if had_request {
                 continue;
             }
             if let Some(output) = s.output.as_ref() {
+                let before = Instant::now();
                 device_failed = self.shared.wake.wait(output).is_err();
+                s.last_wait = before.elapsed();
             }
         }
         self.session = None;
@@ -262,6 +269,7 @@ impl Engine {
                 rate: stream.rate(),
                 underruns: 0,
                 recoveries: 0,
+                timing: Default::default(),
             };
             self.session = Some(Session {
                 state,
@@ -271,6 +279,8 @@ impl Engine {
                 eof: false,
                 analyze: false,
                 progress: Instant::now(),
+                last_write: Instant::now(),
+                last_wait: Duration::ZERO,
                 last_recovery: None,
                 #[cfg(test)]
                 reset_device: false,
@@ -383,6 +393,13 @@ impl Session {
     }
 
     fn start(&mut self, monitor: &Monitor, reuse: Option<Output>) -> Result<()> {
+        let at = Instant::now();
+        let result = self.open(monitor, reuse);
+        self.state.timing.max_start_us = self.state.timing.max_start_us.max(micros(at.elapsed()));
+        result
+    }
+
+    fn open(&mut self, monitor: &Monitor, reuse: Option<Output>) -> Result<()> {
         let position = self.state.position;
         if let Some(output) = reuse {
             match self.prime(monitor, output) {
@@ -397,6 +414,7 @@ impl Session {
         self.stream.seek(self.state.position)?;
         self.eof = false;
         self.buffer.resize(output.capacity(), [0.; 2]);
+        self.state.timing.capacity_frames = output.capacity() as u32;
         self.output = Some(output);
         self.sync_monitor(monitor);
         let result = self.pump(monitor).and_then(|has_samples| {
@@ -411,6 +429,8 @@ impl Session {
         }
         self.state.playing = true;
         self.progress = Instant::now();
+        self.last_write = self.progress;
+        self.last_wait = Duration::ZERO;
         Ok(())
     }
 
@@ -435,6 +455,7 @@ impl Session {
     }
 
     fn pump(&mut self, monitor: &Monitor) -> Result<bool> {
+        let at = Instant::now();
         let pending = self.output.as_ref().ok_or(Failure::Device)?.pending()?;
         self.clock(pending);
         let output = self.output.as_ref().ok_or(Failure::Device)?;
@@ -468,6 +489,18 @@ impl Session {
             }
         }
         output.write(frames)?;
+        let stats = &mut self.state.timing;
+        stats.max_packet_us = self.stream.max_packet_us;
+        stats.max_decode_us = self.stream.max_decode_us;
+        if self.state.playing {
+            stats.refill(
+                pending as u32,
+                at.duration_since(self.last_write),
+                self.last_wait,
+                at.elapsed(),
+            );
+        }
+        self.last_write = at;
         if self.analyze {
             monitor.push(frames, pending, self.state.position);
         }

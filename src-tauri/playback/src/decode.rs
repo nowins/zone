@@ -1,4 +1,5 @@
-use crate::{Failure, Result};
+use crate::{timing::micros, Failure, Result};
+use std::time::Instant;
 use std::{fs::File, io::ErrorKind, path::Path};
 use symphonia::core::{
     audio::SampleBuffer,
@@ -26,6 +27,8 @@ pub struct Stream {
     presentation: std::ops::Range<u64>,
     eof: bool,
     sync_vorbis: bool,
+    pub(crate) max_packet_us: u64,
+    pub(crate) max_decode_us: u64,
 }
 
 impl Stream {
@@ -118,6 +121,8 @@ impl Stream {
             offset: 0,
             eof: false,
             sync_vorbis: false,
+            max_packet_us: 0,
+            max_decode_us: 0,
         };
         if !stream.refill()? {
             return Err(Failure::Corrupt);
@@ -170,6 +175,7 @@ impl Stream {
             return Ok(false);
         }
         loop {
+            let started = Instant::now();
             let packet = match self.reader.next_packet() {
                 Ok(p) => p,
                 Err(Error::IoError(e)) if e.kind() == ErrorKind::UnexpectedEof => {
@@ -178,10 +184,13 @@ impl Stream {
                 }
                 Err(_) => return Err(Failure::Corrupt),
             };
+            self.max_packet_us = self.max_packet_us.max(micros(started.elapsed()));
             if packet.track_id() != self.track {
                 continue;
             }
+            let started = Instant::now();
             let signal = self.decoder.decode(&packet).map_err(|_| Failure::Corrupt)?;
+            self.max_decode_us = self.max_decode_us.max(micros(started.elapsed()));
             let spec = *signal.spec();
             if self.channels == 0 {
                 self.channels = spec.channels.count();
