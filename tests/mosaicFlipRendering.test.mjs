@@ -41,11 +41,11 @@ export { buildCanvasMosaicTiles } from './src/utils/nowPlayingCanvas';`, resolve
           canvas,
           get available() { return !instance.disposed && !fixture.lost; },
           get rasterSize() { return { width: canvas.width, height: canvas.height }; },
-          begin(size, clip) {
+          begin(size, clip, clears) {
             canvas.width = Math.floor(size.width * size.rasterScale);
             canvas.height = Math.floor(size.height * size.rasterScale);
             fixture.begins++;
-            instance.frame = {size:{...size},covers:[],clip};
+            instance.frame = {size:{...size},covers:[],clip,clears};
             fixture.frames.push(instance.frame);
             return !fixture.failBegin;
           },
@@ -371,6 +371,11 @@ test("stationary, dissolving and turning covers reuse one native material withou
   } finally { await fixture.dispose(); }
 });
 
+function visibleTiles(width, height) {
+  return buildCanvasMosaicTiles(width, height, []).filter(t =>
+    t.x + 1 < width && t.y + 1 < height && t.x + t.width - 1 > 0 && t.y + t.height - 1 > 0);
+}
+
 test("the GPU wall receives raw covers and matches the settled Canvas tile boundaries", async () => {
   const fixture = await createWallFixture({ gpu: true, dpi: 2 });
   try {
@@ -383,7 +388,9 @@ test("the GPU wall receives raw covers and matches the settled Canvas tile bound
     assert.deepEqual(fixture.gpu.composites, []);
     assert.equal(fixture.gpu.wallContexts, 0, "no second full-size 2D backing store");
     assert.deepEqual(frame.size, { width: 1180, height: 760, rasterScale: 2, dpiScale: 2 });
-    const tiles = buildCanvasMosaicTiles(1180, 760, []);
+    const tiles = visibleTiles(1180, 760);
+    assert.equal(tiles.length, 88);
+    assert.equal(buildCanvasMosaicTiles(1180, 760, []).length, 119, "overscan still participates in the artwork clock");
     assert.equal(frame.covers.length, tiles.length);
     assert.equal(fixture.materialWrites().length, 0, "the GPU samples original color surfaces rather than flattened material");
     for (let index = 0; index < tiles.length; index++) {
@@ -424,7 +431,29 @@ test("unchanged covers reuse the unlit texture while the light pass continues", 
   } finally { await fixture.dispose(); }
 });
 
-test("a single turn repairs only intersecting covers and a resize redraws every cover", async () => {
+test("entry retains the completed covers while rebuilding changing cells at fractional DPI", async () => {
+  const fixture = await createWallFixture({ gpu: true, dpi: 1.25 });
+  try {
+    await fixture.render({ playing: false });
+    fixture.step(1110);
+    fixture.step(30);
+    const partial = fixture.gpu.frames.at(-1);
+    assert.ok(partial.clears?.length > 0);
+    assert.ok(partial.covers.length > 0 && partial.covers.length < visibleTiles(1180, 760).length);
+    assert.ok(partial.covers.every(c => c.backingOpacity < 1));
+    for (const { x, y, width, height } of partial.clears) {
+      assert.ok(x >= 0 && y >= 0 && width > 0 && height > 0 && x + width <= 1475 && y + height <= 950);
+    }
+    fixture.step(900);
+    fixture.changeDpi(2);
+    fixture.step(16);
+    const full = fixture.gpu.frames.at(-1);
+    assert.equal(full.clears, undefined);
+    assert.equal(full.covers.length, 88);
+  } finally { await fixture.dispose(); }
+});
+
+test("a single turn repairs only intersecting covers and a resize redraws every visible cover", async () => {
   const fixture = await createWallFixture({ gpu: true, dpi: 1.25 });
   try {
     for (let i = 0; i < 200 && !fixture.gpu.frames.at(-1)?.clip; i++) fixture.step(40);
@@ -436,7 +465,8 @@ test("a single turn repairs only intersecting covers and a resize redraws every 
     fixture.resize(920, 620); fixture.step(16);
     const resized = fixture.gpu.frames.at(-1);
     assert.equal(resized.clip, undefined);
-    assert.equal(resized.covers.length, buildCanvasMosaicTiles(920, 620, []).length);
+    assert.equal(visibleTiles(920, 620).length, 61);
+    assert.equal(resized.covers.length, visibleTiles(920, 620).length);
   } finally { await fixture.dispose(); }
 });
 
@@ -451,7 +481,8 @@ test("a paused GPU wall wakes on context loss and presents the complete fallback
     fixture.gpu.lost = true;
     wall.dispatchEvent(new window.Event("webglcontextlost"));
     assert.equal(fixture.frameCount(), 1);
-    assert.equal(fixture.step(16).length, wall.frame.covers.length);
+    assert.equal(wall.frame.covers.length, visibleTiles(1180, 760).length);
+    assert.equal(fixture.step(16).length, buildCanvasMosaicTiles(1180, 760, []).length);
     assert.ok(!wall.isConnected);
     assert.equal(document.querySelectorAll(".now-mosaic-canvas").length, 1);
     fixture.step(2000);
@@ -465,7 +496,8 @@ for (const failure of ["cover", "finish", "begin", "context loss"]) {
     try {
       await fixture.render({ playing: false });
       fixture.step(2000);
-      const coverCount = fixture.gpu.frames.at(-1).covers.length;
+      const coverCount = buildCanvasMosaicTiles(1180, 760, []).length;
+      assert.equal(fixture.gpu.frames.at(-1).covers.length, visibleTiles(1180, 760).length);
       const advanceCount = fixture.advanceCount();
       const composites = fixture.gpu.composites.length;
       const oldWall = document.querySelector(".now-mosaic-canvas");
@@ -506,10 +538,14 @@ test("GPU rejection preserves the same in-flight artwork mix when it redraws on 
     const before = fixture.advanceCount();
     const fallback = fixture.step(16);
     const prepared = fixture.gpu.frames.at(-1).covers;
-    assert.equal(fixture.advanceCount() - before, prepared.length);
-    assert.equal(fallback.length, prepared.length * 2, "each old and new cover retains one dissolve draw");
+    const tiles = buildCanvasMosaicTiles(1180, 760, []);
+    const visible = visibleTiles(1180, 760);
+    assert.equal(fixture.advanceCount() - before, tiles.length);
+    assert.equal(fallback.length, tiles.length * 2, "each old and new cover retains one dissolve draw");
+    assert.equal(prepared.length, visible.length);
     for (let index = 0; index < prepared.length; index++) {
-      const old = fallback[index * 2], current = fallback[index * 2 + 1], gpu = prepared[index];
+      const slot = tiles.findIndex(t => t.id === visible[index].id);
+      const old = fallback[slot * 2], current = fallback[slot * 2 + 1], gpu = prepared[index];
       assert.equal(old.cover, gpu.previous.cover);
       assert.equal(current.cover, gpu.image.cover);
       assert.equal(old.alpha, 1);

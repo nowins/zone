@@ -14,7 +14,11 @@ type Cell = {
   frame: { image: IrisMediaImage | null; previous: IrisMediaImage | null; mix: number };
 };
 type Wall = { size: Viewport; cells: Cell[] };
-type Damage = "full" | "light" | { clip: IrisScissor; changed: number; intersects(tile: MosaicTile): boolean };
+type Damage = "full" | "light" | {
+  clip?: IrisScissor;
+  clears?: IrisScissor[];
+  needs(index: number, tile: MosaicTile): boolean;
+};
 
 // The renderer already owns the unlit RGBA8 texture. Keep only the last
 // successful inputs, never a second texture or a saved copy of its pixels.
@@ -37,30 +41,54 @@ function project({ tile, flip, revealScale }: Cell, camera: MosaicCamera) {
 function damage(gpu: IrisGpuRenderer, size: Viewport, camera: MosaicCamera, cells: Cell[]): Damage {
   const old = presented.get(gpu);
   if (!old || old.size !== size || old.cells.length !== cells.length) return "full";
-  let changed = -1;
+  let dirty: number[] | undefined;
+  let turning = false;
   for (let i = 0; i < cells.length; i++) {
     const a = old.cells[i], b = cells[i];
-    if (a.tile !== b.tile || a.tileReveal !== 1 || b.tileReveal !== 1 || a.revealScale !== 1 || b.revealScale !== 1) return "full";
-    if (a.flip || b.flip || a.frame.image !== b.frame.image || a.frame.previous !== b.frame.previous || a.frame.mix !== b.frame.mix) {
-      if (changed !== -1) return "full";
-      changed = i;
+    if (a.tile !== b.tile) return "full";
+    if (a.flip || b.flip || a.tileReveal !== b.tileReveal || a.revealScale !== b.revealScale ||
+        a.frame.image !== b.frame.image || a.frame.previous !== b.frame.previous || a.frame.mix !== b.frame.mix) {
+      (dirty ??= []).push(i);
+      if (a.flip || b.flip) turning = true;
+      if (turning && dirty.length > 1) return "full";
     }
   }
-  if (changed === -1) return "light";
+  if (!dirty) return "light";
+
+  const { width, height } = gpu.rasterSize;
+  const sx = width / size.width, sy = height / size.height;
+  if (!turning) {
+    // The native GridShow scale stays within each fixed grid slot. At
+    // least one physical pixel of inner padding keeps rounded erases apart.
+    if (sx < 1 || sy < 1) return "full";
+    const clears: IrisScissor[] = [], visible = new Set<number>();
+    for (const i of dirty) {
+      const { tile } = cells[i];
+      const left = Math.max(0, Math.floor((tile.x + 1) * sx));
+      const top = Math.max(0, Math.floor((tile.y + 1) * sy));
+      const right = Math.min(width, Math.ceil((tile.x + tile.width - 1) * sx));
+      const bottom = Math.min(height, Math.ceil((tile.y + tile.height - 1) * sy));
+      if (left >= right || top >= bottom) continue;
+      visible.add(i);
+      const previous = old.cells[i];
+      if (previous.tileReveal > 0 && previous.frame.image) {
+        clears.push({ x: left, y: height - bottom, width: right - left, height: bottom - top });
+      }
+    }
+    return visible.size ? { clears, needs: i => visible.has(i) } : "light";
+  }
 
   // A turn can project outside its grid square. Restore both silhouettes,
   // including every neighbouring cover that touches the rounded scissor.
-  const { width, height } = gpu.rasterSize;
-  const sx = width / size.width, sy = height / size.height;
+  const changed = dirty[0];
   const corners = [...project(old.cells[changed], camera).vertices, ...project(cells[changed], camera).vertices];
   const xs = corners.map(v => v.x * sx), ys = corners.map(v => v.y * sy);
   const left = Math.max(0, Math.floor(Math.min(...xs)) - 1), top = Math.max(0, Math.floor(Math.min(...ys)) - 1);
   const right = Math.min(width, Math.ceil(Math.max(...xs)) + 1), bottom = Math.min(height, Math.ceil(Math.max(...ys)) + 1);
   if (left >= right || top >= bottom) return "light";
   return {
-    changed,
     clip: { x: left, y: height - bottom, width: right - left, height: bottom - top },
-    intersects: t => t.x * sx < right && (t.x + t.width) * sx > left && t.y * sy < bottom && (t.y + t.height) * sy > top,
+    needs: (i, t) => i === changed || (t.x * sx < right && (t.x + t.width) * sx > left && t.y * sy < bottom && (t.y + t.height) * sy > top),
   };
 }
 
@@ -77,12 +105,16 @@ export function drawGpuWall(
   presented.delete(gpu);
   if (update !== "light") {
     const { width, height, dpr, dpiScale } = size;
-    if (!gpu.begin({ width, height, rasterScale: dpr, dpiScale }, update === "full" ? undefined : update.clip)) return null;
+    const partial = update === "full" ? undefined : update;
+    if (!gpu.begin({ width, height, rasterScale: dpr, dpiScale }, partial?.clip, partial?.clears)) return null;
     for (let i = 0; i < cells.length; i++) {
       const cell = cells[i], { image, previous, mix } = cell.frame;
       if (cell.tileReveal <= 0 || !image) continue;
-      if (update !== "full" && i !== update.changed && !update.intersects(cell.tile)) continue;
+      if (partial && !partial.needs(i, cell.tile)) continue;
       const face = project(cell, camera);
+      // Project first: a turn can extend onto the screen from an overscan slot.
+      if (face.vertices.every(v => v.x <= 0) || face.vertices.every(v => v.x >= width) ||
+          face.vertices.every(v => v.y <= 0) || face.vertices.every(v => v.y >= height)) continue;
       const crop = (source: IrisMediaImage) => {
         const dimensions = irisMediaImageSize(source);
         return irisCoverCropUv(dimensions.width, dimensions.height, face.width, face.height);

@@ -27,5 +27,9 @@ export async function checkMosaicFrames({ command, report }) {
     assert.equal(stats.passes[1], 1, 'A light-only update needs just the final shader.');
     assert.ok(stats.full.every(draws => draws > 1));
     assert.ok(stats.passes.some((draws, i) => draws > 1 && draws < stats.full[i]), 'A turn must repaint a subset of the wall.');
+    assert.equal(stats.entrance.length, 11);
+    assert.ok(stats.entrance.every(f => f.compared > 0 && f.wall === 0 && f.lit === 0), 'Entry must match the uncropped full grid.');
+    assert.ok(stats.entrance.every(f => f.draws <= f.full) && stats.entrance.some(f => f.draws < f.full / 2),
+      'Settled faces stay in place while the last groups reveal.');
   }
 }

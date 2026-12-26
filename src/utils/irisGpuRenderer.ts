@@ -45,7 +45,7 @@ export type IrisGpuRenderer = {
   readonly available: boolean;
   readonly canvas: HTMLCanvasElement;
   readonly rasterSize: IrisRasterSize;
-  begin(frame: IrisFrame, clip?: IrisScissor): boolean;
+  begin(frame: IrisFrame, clip?: IrisScissor, clears?: readonly IrisScissor[]): boolean;
   cover(cover: IrisCover): boolean;
   finishWall(options: { palette: IrisPalette; timeSeconds: number; pathIndex?: number; opacity: number }): HTMLCanvasElement | null;
   photo(photo: IrisPhoto): boolean;
@@ -426,13 +426,13 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
   return {
     get available() { return available(); }, canvas,
     get rasterSize() { return { ...raster }; },
-    begin(nextFrame, clip) {
+    begin(nextFrame, clip, clears) {
       started = false;
       if (!available()) return false;
       try {
         positive(nextFrame.dpiScale);
         const nextRaster = irisBoundedRasterSize(nextFrame.width, nextFrame.height, nextFrame.rasterScale, maximumEdge);
-        if (clip && (!targetAllocated || nextRaster.width !== raster.width || nextRaster.height !== raster.height)) return false;
+        if ((clip || clears) && (!targetAllocated || nextRaster.width !== raster.width || nextRaster.height !== raster.height)) return false;
         frame = { ...nextFrame };
         if (canvas.width !== nextRaster.width || canvas.height !== nextRaster.height) {
           canvas.width = nextRaster.width; canvas.height = nextRaster.height;
@@ -449,13 +449,24 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
         context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT0, context.TEXTURE_2D, targetTexture, 0);
         if (context.checkFramebufferStatus(context.FRAMEBUFFER) !== context.FRAMEBUFFER_COMPLETE) return false;
         context.viewport(0, 0, raster.width, raster.height); context.disable(context.BLEND);
-        if (clip) {
-          context.enable(context.SCISSOR_TEST);
-          context.scissor(clip.x, clip.y, clip.width, clip.height);
-        }
         if (nextFrame.transparent) context.clearColor(0, 0, 0, 0);
         else context.clearColor(3 / 255, 3 / 255, 3 / 255, 1);
-        context.clear(context.COLOR_BUFFER_BIT);
+        if (clears) {
+          // The unrotated cell faces are disjoint. A partial entrance needs
+          // separate erases but no scissor on subsequent cover draws.
+          context.enable(context.SCISSOR_TEST);
+          for (const area of clears) {
+            context.scissor(area.x, area.y, area.width, area.height);
+            context.clear(context.COLOR_BUFFER_BIT);
+          }
+          context.disable(context.SCISSOR_TEST);
+        } else {
+          if (clip) {
+            context.enable(context.SCISSOR_TEST);
+            context.scissor(clip.x, clip.y, clip.width, clip.height);
+          }
+          context.clear(context.COLOR_BUFFER_BIT);
+        }
         started = true;
         return true;
       } catch { return false; }

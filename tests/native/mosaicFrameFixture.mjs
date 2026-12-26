@@ -1,8 +1,9 @@
 // Run inside the isolated artifact's WebView. Use identical media, geometry,
 // light and animation clocks and compare every RGBA byte before compositing.
-import { createIrisGpuRenderer } from "../../src/utils/irisGpuRenderer.ts";
-import { createMosaicCamera } from "../../src/utils/mosaicProjection.ts";
-import { buildCanvasMosaicTiles } from "../../src/utils/nowPlayingCanvas.ts";
+import { createIrisGpuRenderer, irisCoverCropUv } from "../../src/utils/irisGpuRenderer.ts";
+import { createMosaicCamera, projectMosaicVertex } from "../../src/utils/mosaicProjection.ts";
+import { buildCanvasMosaicTiles, mosaicTileRevealAmount, mosaicTileRevealScale } from "../../src/utils/nowPlayingCanvas.ts";
+import { mosaicCoverVertexAlpha } from "../../src/utils/mosaicCoverMaterial.ts";
 import { WALL_MAX_IMAGE_CACHE } from "../../src/utils/nowPlayingWall.ts";
 import { drawGpuWall } from "../../src/utils/mosaicGpuWall.ts";
 
@@ -153,6 +154,31 @@ export function compare(width, height, dpiScale, version) {
       cells[i] = {...cells[i], flip:null}; frame();
       cells[i] = {...face, frame:{...face.frame, previous:cells[i].frame.image, mix:.43}}; frame();
       cells[i] = face; frame(); frame();
+    }
+    // Independent entrance control. Draw every nonzero cover including
+    // overscan, without going through the culling or damage code.
+    stats.entrance = [];
+    for (const elapsed of [100, 270, 462, 722, 794, 939, 1131, 1231, 1410, 1674, 1800]) {
+      const next = cells.map(c => ({ ...c, tileReveal: mosaicTileRevealAmount(c.tile.seed, elapsed),
+        revealScale: mosaicTileRevealScale(c.tile.seed, elapsed) }));
+      const light = { palette, timeSeconds: elapsed / 1000, pathIndex: 2, opacity: 1 };
+      const start = work.count();
+      if (!drawGpuWall(work.gpu, size, camera, next, light)) throw Error("Entrance fallback");
+      work.pixels(first, unlitA);
+      const base = work.count();
+      if (!reference.begin({ width, height, dpiScale, rasterScale: size.dpr })) throw Error("Clear failed");
+      for (const { tile, revealScale: scale, tileReveal, frame: { image } } of next) {
+        if (!tileReveal) continue;
+        const face = { x: tile.x + tile.width / 2 * (1 - scale) + scale, y: tile.y + tile.height / 2 * (1 - scale) + scale,
+          width: (tile.width - 2) * scale, height: (tile.height - 2) * scale };
+        const vertices = [[0,0],[1,0],[1,1],[0,1]].map(([u,v]) => projectMosaicVertex(face, camera, 0, u, v));
+        if (!reference.cover({ image, vertices, uv: irisCoverCropUv(image.width, image.height, tile.width - 2, tile.height - 2),
+          opacity: mosaicCoverVertexAlpha(1, tileReveal), backingOpacity: tileReveal })) throw Error("Entrance control failed");
+      }
+      if (!reference.finishWall(light)) throw Error("Lighting failed");
+      work.pixels(second, unlitB);
+      stats.entrance.push({ elapsed, draws: base - start, full: work.count() - base, compared: area,
+        wall: differences("enter-unlit", elapsed, rawA, rawB), lit: differences("enter-lit", elapsed, a, b) });
     }
     return stats;
   } finally { work.close(); }
