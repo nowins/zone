@@ -64,7 +64,7 @@ async ({ nonce, operation, library, value }) => {
       // Scale only the one-shot tray timer. A run with 30000 leaves it untouched.
       const original = window.setTimeout;
       if (value !== 30000) window.setTimeout = function (fn, delay, ...args) {
-        if (delay === 30000) {
+        if (delay === 30000 || delay === 60000) {
           window.setTimeout = original;
           return original(fn, value, ...args);
         }

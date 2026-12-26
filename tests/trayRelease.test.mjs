@@ -81,7 +81,8 @@ test("only an uninterrupted explicit tray close can retire a clean, unchanged vi
   window.clearTimeout = id => timers.delete(id);
   const source = { key:"a", releaseView: async scene => {released.push(scene);} };
   const latest = () => clean ? { source, flush, snapshot: () => "saved" } : null;
-  function Fixture() { useTrayRelease(latest); return null; }
+  const previousRelease = { current: null };
+  function Fixture() { useTrayRelease(latest, previousRelease); return null; }
   const visible = value => {
     document.documentElement.dataset.zoneWindowVisible = String(value);
     document.dispatchEvent(new window.Event(WINDOW_VISIBILITY_EVENT));
@@ -100,6 +101,16 @@ test("only an uninterrupted explicit tray close can retire a clean, unchanged vi
     closedToTray();
     assert.equal(timers.size,1);
     assert.equal([...timers.values()][0].ms,30000);
+    // A new document should absorb short return trips, without penalizing a
+    // long background session or a system clock that moved backwards.
+    for (const [age,delay] of [[5000,60000],[179000,60000],[181000,30000],[-10000,30000]]) {
+      previousRelease.current=Date.now()-age;
+      closedToTray();
+      assert.equal(timers.size,1);
+      assert.equal([...timers.values()][0].ms,delay);
+    }
+    previousRelease.current=null;
+    closedToTray();
     visible(true);
     assert.equal(timers.size,0);
     visible(false);

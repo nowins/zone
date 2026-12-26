@@ -151,6 +151,7 @@ export default function App() {
     returnFromNowPlaying,
     requestNavigation,
     snapshotScene,
+    previousRelease,
     resumeScene,
     resumedStage,
     clearCollectionSearch,
@@ -610,7 +611,7 @@ export default function App() {
         }
       },
     };
-  });
+  }, previousRelease);
 
   useEffect(() => {
     let disposed = false;

@@ -121,8 +121,11 @@ async function exercise(mode) {
   const passive = process.argv.includes("--passive");
   const showWindow = passive || process.argv.includes("--visible");
   const coldStart = process.argv.includes("--cold");
+  const burst = process.argv.includes("--burst");
   const prime = process.argv.includes("--prime");
   const settled = process.argv.includes("--settled");
+  if (burst) assert.ok(mode==="repeat" && passive && prime && !coldStart && idle===30000 && cycles===4 && seconds<=10,
+    "Use --case repeat --cycles 4 --prime --passive with real tray timers");
   const indexReuse = process.argv.includes("--index-reuse");
   const slowLyrics = indexReuse || process.argv.includes("--slow-lyrics");
   if (indexReuse) assert.ok(["repeat","keep"].includes(mode) && prime && cycles>1);
@@ -145,7 +148,7 @@ async function exercise(mode) {
   const db = join(process.env.APPDATA, id, "zone.sqlite");
   const prod = join(process.env.APPDATA,"com.zone.player","zone.sqlite");
   const production = async () => await exists(prod) ? hash(prod) : null;
-  const obs = { artifact, id, mode, cycles, idle, seconds, passive, coldStart, prime, settled, librarySize, slowLyrics, indexReuse,
+  const obs = { artifact, id, mode, cycles, idle, seconds, passive, coldStart, burst, prime, settled, librarySize, slowLyrics, indexReuse,
     pre:await production(), shellBefore:shell(id),
     fixtures:[], transitions:[], samples:[], restore:[], coldTrees:[], success:false };
   await mkdir(library,{recursive:true});
@@ -321,23 +324,37 @@ async function exercise(mode) {
       }
       await action("smtc","play",p=>p.playing);
     }
-    async function closeView(ms) {
+    async function closeView(ms, retain = mode==="keep") {
       await until(isReady,"view ready");
       await delay(450);
       const before=await status();
       assert.ok(before.player.playing && before.attached);
       trace("close",ms);
       await send("web","close",ms);
-      if (mode==="keep") {
-        await delay(ms+500);
+      if (retain) {
+        await delay(ms+(burst ? 3500 : 500));
         const {attached,views,visible}=await status();
         assert.ok(attached && views===1 && !visible);
       } else {
-        const off=await waitStatus(s=>!s.attached && !s.views && s.player?.playing,"destroy last WebView",ms+10000,ms>2000?400:70);
+        const limit=ms===30000 && obs.restore.length ? 60000 : ms;
+        const off=await waitStatus(s=>!s.attached && !s.views && s.player?.playing,"destroy last WebView",limit+10000,ms>2000?400:70);
         if (mode!=="queue") assert.equal(off.player.key,before.player.key);
         trace("detached",off.player.position);
         abandonedReplies += pendingReplies;
       }
+    }
+    async function restoreWarm() {
+      const before=(await status()).player;
+      const origin=Date.now();
+      assert.ok(await send("passive"));
+      const at=await until(()=>send("web","frame"),"visible warm controls");
+      const current=await status();
+      assert.ok(current.visible && current.player?.playing);
+      assert.equal(current.player.key,before.key);
+      assert.equal(current.player.revision,before.revision);
+      assert.ok(current.player.position>=before.position);
+      obs.restore.push({visible:true,frame:at-origin});
+      trace("warm frame",at-origin);
     }
     async function restore(visible,playing=true) {
       const before=(await status()).player;
@@ -514,17 +531,13 @@ async function exercise(mode) {
     } else if (mode==="keep" && passive) {
       for (let i=0;i<cycles;i++) {
         if (i>0) await closeView(idle);
-        const before=(await status()).player;
-        const origin=Date.now();
-        assert.ok(await send("passive"));
-        const at=await until(()=>send("web","frame"),"visible warm controls");
-        const current=await status();
-        assert.ok(current.visible && current.player?.playing);
-        assert.equal(current.player.key,before.key);
-        assert.equal(current.player.revision,before.revision);
-        assert.ok(current.player.position>=before.position);
-        obs.restore.push({visible:true,frame:at-origin});
-        trace("warm frame",at-origin);
+        await restoreWarm();
+      }
+    } else if (burst) {
+      await restore(true);
+      for (let i=1;i<cycles;i++) {
+        await closeView(idle,true);
+        await restoreWarm();
       }
     } else if (mode==="repeat") {
       if (coldStart) obs.coldTrees.push(obs.background);
@@ -618,6 +631,18 @@ async function exercise(mode) {
       };
       obs.latencyMs = {dom:distribution("ready"),interactiveFrame:distribution("frame")};
       trace("latency",obs.latencyMs);
+    }
+    if (burst) {
+      const start=performance.now();
+      await closeView(idle);
+      const wait=performance.now()-start;
+      trace("delayed release",wait);
+      assert.ok(wait>=60000 && wait<71000);
+      obs.retired=await until(()=>{
+        const tree=processes();
+        return !tree.webviews && tree;
+      },"retire after return burst",12000,300);
+      assert.equal(obs.retired.host,child.pid);
     }
     await quit();
     obs.final = snapshot();

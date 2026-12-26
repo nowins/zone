@@ -27,6 +27,7 @@ export type NowPlayingTargets = {
 type NowPlayingFocus = { attribute: string; value: string; keyboard: boolean };
 
 type TrayScene = {
+  releasedAt: number;
   amll?: ReturnType<typeof snapshotAmllLookup>;
   page: "quickplay" | "collection" | "nowPlaying";
   previous: keyof typeof pageReturnLabels;
@@ -64,6 +65,7 @@ export function useNavigation({
 }: UseNavigationParams) {
   const previousPageRef = useRef<"quickplay" | "collection" | "podcasts" | "settings">("quickplay");
   const resumedStage = useRef<TrayScene["stage"]>();
+  const previousRelease = useRef<number | null>(null);
   const nowPlayingFocus = useRef<NowPlayingFocus | null>(null);
   const pendingNowPlayingFocus = useRef<"stage" | "origin" | null>(null);
   const pageRef = useRef<AppPage>("quickplay");
@@ -289,6 +291,7 @@ export function useNavigation({
     if (page !== "quickplay" && page !== "collection" && page !== "nowPlaying") return null;
     const stage = document.querySelector<HTMLElement>(".now-playing-stage");
     const scene: TrayScene = {
+      releasedAt: Date.now(),
       amll: snapshotAmllLookup(),
       page, previous: previousPageRef.current, origin: nowPlayingFocus.current,
       collection: collection.snapshot(),
@@ -307,6 +310,7 @@ export function useNavigation({
     try {
       const scene = JSON.parse(value) as TrayScene;
       if (!["quickplay", "collection", "nowPlaying"].includes(scene.page)) return;
+      previousRelease.current = Number.isFinite(scene.releasedAt) ? scene.releasedAt : null;
       collection.resume(scene.collection);
       resumeAmllLookup(scene.amll);
       previousPageRef.current = scene.previous;
@@ -339,6 +343,7 @@ export function useNavigation({
     quickplayEntrance,
     previousPageRef,
     snapshotScene,
+    previousRelease,
     resumeScene,
     resumedStage: resumedStage.current,
     nowPlayingBackLabel: pageReturnLabels[previousPageRef.current],
