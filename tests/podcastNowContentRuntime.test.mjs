@@ -30,6 +30,34 @@ async function mount(t, overrides = {}) {
   t.after(async () => act(() => root.unmount()));
   return root;
 }
+test("the podcast player reorders the queue through page-local drag events", async t => {
+  const moves = [];
+  const queue = ["b", "c"].map((id, position) => ({
+    episode: { ...episode, id, episodeId: id, title: id }, position, addedAt: position,
+  }));
+  await mount(t, { queue, onReorderQueueItem: (...args) => moves.push(args) });
+  await act(async () => document.querySelector(".podcast-now-queue-trigger").click());
+  const [first, last] = document.querySelectorAll(".podcast-now-queue-list > li");
+  const grip = last.querySelector(".podcast-now-queue-drag");
+  assert.equal(grip.draggable, true);
+  first.getBoundingClientRect = () => ({ top: 100, height: 60 });
+  const data = new Map();
+  const dataTransfer = { setData: (key, value) => data.set(key, value), getData: key => data.get(key), setDragImage: noop };
+  const drag = (node, type) => act(async () => {
+    const event = new window.MouseEvent(type, { clientY: 105, bubbles: true, cancelable: true });
+    Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+    node.dispatchEvent(event);
+  });
+  await drag(grip, "dragstart");
+  assert.equal(data.get("text/plain"), "c");
+  await drag(first, "dragover");
+  assert.equal(first.dataset.dropPosition, "before");
+  await drag(first, "drop");
+  await drag(grip, "dragend");
+  assert.deepEqual(moves, [["c", "b", "before"]]);
+  assert.equal(first.dataset.dropPosition, undefined);
+});
+
 test("episode content opens beside its unchanged artwork and closes before leaving the player", async t => {
   let navigated = 0, seek = null, back = 0;
   await mount(t, { onOpenEpisode: () => navigated++, onBack: () => back++, onSeek: value => { seek = value; } });

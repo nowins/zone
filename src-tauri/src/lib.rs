@@ -191,7 +191,9 @@ fn setup_system_tray(app: &tauri::App) {
 pub fn run() {
   let context = tauri::generate_context!();
   #[cfg(target_os = "windows")]
-  webview_runtime::configure();
+  let mut context = context;
+  #[cfg(target_os = "windows")]
+  webview_runtime::configure(&mut context.config_mut().app.windows);
   #[cfg(target_os = "windows")]
   if let Err(error) = system_media::set_process_app_id(
     &context.config().identifier,
@@ -205,6 +207,7 @@ pub fn run() {
     .on_page_load(move |webview, payload| {
       #[cfg(windows)]
       if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
+        window_mode::disable_external_drops(&webview);
         if webview.try_state::<tray::Tray>().is_some_and(|t| t.attached()) {
           if let Some(host) = webview.try_state::<playback::Host>() { host.reset(); }
         }

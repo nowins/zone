@@ -60,6 +60,20 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 
 #[cfg(windows)]
+pub(crate) fn disable_external_drops(webview: &tauri::Webview) {
+  use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller4;
+  use windows::core::Interface;
+  // Keep page-local playlist drags. Zone has no native file-drop consumer.
+  let _ = webview.with_webview(|view| {
+    // SAFETY: the controller is accessed only on its UI thread.
+    unsafe {
+      let _ = view.controller().cast::<ICoreWebView2Controller4>()
+        .and_then(|controller| controller.SetAllowExternalDrop(false));
+    }
+  });
+}
+
+#[cfg(windows)]
 fn memory_change(active: bool, current: MemoryLevel) -> Option<MemoryLevel> {
   let next = if active { NORMAL } else { LOW };
   (next != current).then_some(next)

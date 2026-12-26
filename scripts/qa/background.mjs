@@ -70,7 +70,7 @@ async function build() {
   assert!(nonce.len() == 12 && nonce.bytes().all(|c| c.is_ascii_hexdigit()));
   context.config_mut().identifier += &format!("-{nonce}");
   assert_eq!(context.config().identifier, std::env::var("ZONE_QA_ID").unwrap());
-  webview_runtime::configure();
+  webview_runtime::configure(&mut context.config_mut().app.windows);
   unsafe {
     windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(
       &windows::core::HSTRING::from(&context.config().identifier)).unwrap();

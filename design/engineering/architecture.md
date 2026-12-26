@@ -8,6 +8,7 @@
 
 - 前端：React 18、TypeScript（strict）、Vite（`@vitejs/plugin-react`）、`lucide-react` 图标、`@tauri-apps/api`。构建和测试使用 Node.js 24 LTS 或更新版本；版本以依赖清单为准。
 - 桌面壳：Tauri 2。窗口 1180×760（最小 920×620），无边框（`decorations: false`），自带 `Titlebar` 组件。主页面首次加载完成后，按物理像素比较含原生边框的窗口尺寸与显示器工作区；默认窗口放不下时自动最大化，避免任务栏遮住控制区。适配只执行一次，不在窗口初始化期间提前最大化。
+- Windows 主窗口在 WebView2 101 及以上版本不注册未使用的原生文件投递目标，初建和托盘重建使用同一配置。每次开始加载时仍通过 [控制器](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2controller4) 禁止外部拖入，保留网页内的播客队列拖动。[接口在 100 系列中途提供](https://learn.microsoft.com/en-us/microsoft-edge/webview2/release-notes/sdk/1-0-1185-39)，旧版或无法识别的运行时沿用原有注册。
 - 启动：原生窗口／WebView 背景和 HTML 初始底色与 `--app-bg` 一致，防止脚本加载前出现白窗。`main.tsx` 按需载入 App，先用 `StartupShell` 显示窗口控制和资料库加载态；音乐快照与播客活动会话恢复结束后才挂载首页和播放条，不提前展示空曲库或错误的媒体身份。恢复失败且没有可用旧快照时提供原位重试，自动写回继续受成功恢复门闩保护。
 - Rust 端（`src-tauri/`）：
   - `lofty` 0.22：音频标签与内嵌封面/歌词读取。

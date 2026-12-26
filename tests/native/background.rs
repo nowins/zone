@@ -126,6 +126,17 @@ fn inspect_background(app: tauri::AppHandle) {
 }
 
 fn observe_document(webview: &tauri::Webview) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller4;
+    use windows::core::Interface;
+    webview.with_webview(|view| {
+        // SAFETY: read this document's controller on its UI thread.
+        unsafe {
+            let controller = view.controller().cast::<ICoreWebView2Controller4>().unwrap();
+            let mut allowed = windows::core::BOOL::default();
+            controller.AllowExternalDrop(&mut allowed).unwrap();
+            assert!(!allowed.as_bool(), "external drop enabled");
+        }
+    }).unwrap();
     let script = include_str!("background.js");
     let _ = webview.eval(&format!("({script})({{operation:'observe'}})"));
 }
