@@ -4,7 +4,7 @@ use crate::{
   music::{open_music_db, MusicState},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tauri::{
   ipc::{Channel, Response},
   State,
@@ -20,11 +20,15 @@ pub(crate) struct Host(Mutex<Slot>);
 
 #[derive(Default)]
 struct Slot {
-  generation: u64,
+  loading: Weak<PendingLoad>,
   engine: Option<Arc<Engine>>,
   forwarding: Option<tauri::async_runtime::JoinHandle<()>>,
   display: Option<tauri::async_runtime::JoinHandle<()>>,
 }
+
+// Only the in-flight command holds a strong reference. Cancellation and all
+// error paths release the slot without holding a sync lock across an await.
+struct PendingLoad;
 
 struct Engine {
   player: Player,
@@ -54,6 +58,24 @@ impl Engine {
 }
 
 impl Slot {
+  fn begin_load(&mut self, handoff: bool) -> Result<Arc<PendingLoad>, String> {
+    // A late decoder load can replace a newer session even if we discard its
+    // reply. Reserve the idle player before closing or looking up any track.
+    if self.loading.upgrade().is_some() || (self.forwarding.is_some() && !handoff) {
+      return Err("请先关闭上个音源".into());
+    }
+    let load = Arc::new(PendingLoad);
+    self.loading = Arc::downgrade(&load);
+    Ok(load)
+  }
+
+  fn check_load(&self, load: &Arc<PendingLoad>) -> Result<(), String> {
+    if !self.loading.ptr_eq(&Arc::downgrade(load)) {
+      return Err("播放请求已过期".into());
+    }
+    Ok(())
+  }
+
   fn unsubscribe(&mut self) {
     if let Some(task) = self.display.take() {
       task.abort();
@@ -79,7 +101,7 @@ impl Host {
 
   pub(crate) fn reset(&self) {
     if let Ok(mut slot) = self.0.lock() {
-      slot.generation += 1;
+      slot.loading = Weak::new();
       slot.unsubscribe();
       if let Some(engine) = slot.engine.take() {
         tauri::async_runtime::spawn_blocking(move || drop(engine));
@@ -180,28 +202,24 @@ pub(crate) async fn music_transport_load(
   volume: f32,
   events: Channel<Update>,
 ) -> Result<Update, String> {
-  // Keep close and load ordered on the host. A stale key must never silence
-  // a newer track. Authorization, decoding and playback remain separate.
-  if let Some(old) = previous_key {
-    host.close(old).await?;
-  }
   if key.is_empty() || key.len() > 128 || !(0.0..=1.0).contains(&volume) {
     return Err("无效的播放请求".into());
   }
-  let generation = {
-    let mut slot = host.0.lock().map_err(|_| "播放器暂不可用")?;
-    if slot.forwarding.is_some() {
-      return Err("请先关闭上个音源".into());
-    }
-    slot.generation += 1;
-    slot.generation
-  };
+  let load = host.0.lock().map_err(|_| "播放器暂不可用")?.begin_load(previous_key.is_some())?;
+  if let Some(old) = previous_key {
+    host.close(old).await?;
+  }
   let music = music.inner().clone();
   let track =
     tauri::async_runtime::spawn_blocking(move || registered_track(&open_music_db(&music)?, track_id))
       .await
       .map_err(|_| "无法读取曲目信息")??;
-  let engine = match host.engine() {
+  let existing = {
+    let slot = host.0.lock().map_err(|_| "播放器暂不可用")?;
+    slot.check_load(&load)?;
+    slot.engine.clone()
+  };
+  let engine = match existing {
     Some(engine) => engine,
     None => Arc::new(Engine::new()?),
   };
@@ -209,9 +227,7 @@ pub(crate) async fn music_transport_load(
     .await?
     .ok_or("音乐加载失败")?;
   let mut slot = host.0.lock().map_err(|_| "播放器暂不可用")?;
-  if slot.generation != generation {
-    return Err("播放请求已过期".into());
-  }
+  slot.check_load(&load)?;
   let mut receive = engine.updates.clone();
   receive.borrow_and_update();
   slot.engine = Some(engine);
@@ -343,6 +359,22 @@ pub(crate) async fn music_transport_spectrum(host: State<'_, Host>, key: String)
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn reserve_the_decoder_until_load_completion_cancellation_or_page_reset() {
+    let host = Host::default();
+    let begin = |handoff| host.0.lock().unwrap().begin_load(handoff);
+    let first = begin(false).unwrap();
+    assert!(begin(false).is_err());
+    assert!(begin(true).is_err());
+    drop(first);
+    let interrupted = begin(true).unwrap();
+    host.reset();
+    let next = begin(false).unwrap();
+    let slot = host.0.lock().unwrap();
+    assert!(slot.check_load(&interrupted).is_err());
+    assert!(slot.check_load(&next).is_ok());
+  }
 
   #[test]
   fn loads_only_registered_local_music_by_id() {

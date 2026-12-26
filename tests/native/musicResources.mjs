@@ -27,6 +27,35 @@ async function addOfflineEpisode(dataDirectory, withDb, song) {
   });
 }
 
+// Go through the real IPC boundary, bypassing the UI's sequential command
+// queue. Warm up once so every burst races for the same idle decoder.
+export async function checkConcurrentLoads(asynchronous, ids, report) {
+  const attempts = await asynchronous(async ids => {
+    const api = window.__TAURI_INTERNALS__;
+    const status = () => api.invoke("music_transport_status");
+    if (await status()) throw Error("Unexpected active source before load test");
+    const rounds = [];
+    for (let i = 0; i <= 18; i++) {
+      const jobs = Array.from({ length: i ? 8 : 1 }, (_, n) => ({
+        key: `load-${i}-${n}`, trackId: ids[n % ids.length], volume: 0,
+        events: "__CHANNEL__:" + api.transformCallback(() => {}, true),
+      }));
+      const results = await Promise.allSettled(jobs.map(args => api.invoke("music_transport_load", args)));
+      const active = await status();
+      const loaded = results.filter(r => r.status === "fulfilled").map(r => r.value.key);
+      const expected = jobs.find(job => job.key === loaded[0]);
+      rounds.push({ loaded, active: active?.key, matched: loaded.length === 1 && !!expected
+        && active?.key === expected.key && active.id === expected.trackId && !active.playing });
+      if (active) await api.invoke("music_transport", { key: active.key, action: { kind: "close" } });
+      if (await status()) throw Error("Unexpected active source after close");
+    }
+    return rounds;
+  }, ids);
+  await writeFile(join(report, "simultaneous-loads.json"), JSON.stringify(attempts, null, 2));
+  assert.equal(attempts.length, 19);
+  assert.ok(attempts.every(r => r.matched), "only the acknowledged key and track can own the decoder");
+}
+
 // Called only after the artifact runner verified a fresh, isolated CI identity.
 export async function checkMusicResources({
   root, report, dataDirectory, script, asynchronous, invoke, click, clickText,

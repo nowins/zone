@@ -144,6 +144,13 @@ try {
   }, media);
   assert.equal(scan.tracks.length, 2);
   assert.ok(scan.tracks.every(track => paths.includes(track.path)), 'Scan must contain only generated fixture audio.');
+  if (process.argv.includes('--resources')) {
+    // Test the idle decoder before a page reload can restore a paused source.
+    const { checkConcurrentLoads } = await import('./native/musicResources.mjs');
+    await checkConcurrentLoads(asynchronous, scan.tracks.map(track => track.id), report);
+    outcome.coverage.concurrentLoads = true;
+    await record('Concurrent music loads left only the acknowledged source active');
+  }
   await command('POST', '/refresh', {});
   await until(() => script(() => Boolean(document.querySelector('.quickplay'))), 'Application restored scanned library');
   await clickText('//nav[@aria-label="主要导航"]', '收藏');
