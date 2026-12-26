@@ -22,6 +22,14 @@ const lyricsSourceBrowserSource = readFileSync("src/components/lyricsStage/Lyric
 const lyricsHookSource = readFileSync("src/hooks/useLyrics.ts", "utf8");
 const lyricsCss = readFileSync("src/styles/lyrics.css", "utf8");
 
+test("the empty artist canvas keeps its layout box without painting or filtering", () => {
+  const body = nowPlayingCss.match(/\.now-artist-canvas\[width="0"\]\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(body, /visibility:\s*hidden/);
+  assert.match(body, /filter:\s*none/);
+  assert.doesNotMatch(body, /display:\s*none/);
+  assert.match(nowPlayingCss, /animation: now-stage-dissolve [^;]+ backwards;/);
+});
+
 test("now playing visual layers are canvas based", () => {
   assert.ok(nowPlayingView.includes("<NowPlayingMosaicCanvas"));
   assert.ok(nowPlayingView.includes("<AudioGlowCanvas"));

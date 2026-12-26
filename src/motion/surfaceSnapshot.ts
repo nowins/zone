@@ -54,6 +54,7 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
   const rect = node.getBoundingClientRect();
   const offset = surfaceOffset(node);
   const transfers = new Map<HTMLElement, HTMLElement>();
+  const managedShell = node.matches('.shell[data-page-motion="managed"]');
   const frozen = new Map<HTMLElement, Frame>();
   const lookup = new Map<HTMLElement, HTMLElement>();
   const clips = new Map<Element, DOMRect>();
@@ -61,8 +62,8 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
   const variableItem = ".quick-group,.quick-pin,.quick-album,.quick-feature,.podcast-content-section,.podcast-episode,.podcast-queue-episode,.podcast-library-show,.podcast-show-card,.podcast-continue-card,.now-panel-upcoming > button";
   const duplicate = (source: HTMLElement): HTMLElement => {
     const clone = source.cloneNode(false) as HTMLElement;
-    if (detachingPage && (source === detachingPage ||
-        (source.parentElement === node && source.matches("canvas.audio-glow-canvas")))) {
+    if (source === detachingPage ||
+        (managedShell && source.parentElement === node && source.matches("canvas.audio-glow-canvas"))) {
       transfers.set(source, clone);
       return clone;
     }

@@ -11,7 +11,7 @@
   border: 0;
   box-shadow: none;
   isolation: isolate;
-  animation: now-stage-dissolve var(--motion-page) var(--motion-ease-standard) both;
+  animation: now-stage-dissolve var(--motion-page) var(--motion-ease-standard) backwards;
 }
 
 @keyframes now-stage-dissolve {
@@ -57,6 +57,12 @@
 
 .now-artist-canvas.is-fallback {
   filter: saturate(0.72) brightness(0.46);
+}
+
+/* Keep ResizeObserver geometry while no photo has been decoded. */
+.now-artist-canvas[width="0"] {
+  visibility: hidden;
+  filter: none;
 }
 
 .now-back,

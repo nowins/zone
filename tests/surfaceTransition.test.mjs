@@ -167,6 +167,29 @@ test("immersive arrival keeps the detached panorama and glow, including interrup
   assert.equal(glow.isConnected, false);
 });
 
+test("a clipped library snapshot hands off the actual shell glow without a canvas copy", t => {
+  const { document, host, motion, mount } = setup(t);
+  const shell = host.closest(".shell");
+  shell.dataset.pageMotion = "managed";
+  const page = mount("content-band collection-connected");
+  const glow = document.createElement("canvas");
+  glow.className = "audio-glow-canvas";
+  glow.dataset.glowLit = "";
+  shell.prepend(glow);
+  let copies = 0;
+  document.defaultView.HTMLCanvasElement.prototype.getContext = () => ({ drawImage() { ++copies; } });
+  motion.prepare("collection", "nowPlaying", resolvePageTransition("collection", "nowPlaying"), true);
+  glow.remove();
+  mount("now-playing-stage");
+  motion.enter();
+  const exit = document.querySelector(".motion-departure");
+  assert.equal(exit.querySelector("canvas"), glow);
+  assert.ok(exit.querySelector(".collection-connected") !== page);
+  assert.equal(copies, 0);
+  motion.stop();
+  assert.ok(!glow.isConnected);
+});
+
 test("a cancelled same-commit switch leaves the active page owned by the host", t => {
   const { document, host, motion } = setup(t);
   host.closest(".shell").dataset.pageMotion = "managed";
@@ -202,6 +225,7 @@ test("returning home reveals a restored light surface in the same phase as the c
   assert.equal(exit.options.duration, NOW_PLAYING_MOTION.coverExit);
   assert.equal(exit.options.easing, `cubic-bezier(${MOTION_EASINGS.standard.join(',')})`);
   assert.equal(exit.frames[0].transform, exit.frames[1].transform, 'backgrounds crossfade in place without sliding the stage');
+  assert.ok(exit.frames.every(frame => !("transform" in frame)), 'a stationary shell has no transform animation');
   shell.classList.remove('shell-now-playing');shell.dataset.surfaceTheme = 'light';
   const home = mount('quickplay');home.innerHTML = '<div class="quickplay-ghost" style="transform:translate3d(-44px,0,0)">quickplay</div><div class="quickplay-viewport"><div class="quick-group"><div class="quick-feature">继续播放</div></div></div>';
   assert.equal(motion.enter(), true);

@@ -64,11 +64,16 @@ export class SurfaceTransition {
     }
     // Peer navigation only captures data; the immersive handoff stays in place.
     if (!immersive) snapshot.node.querySelectorAll<HTMLElement>(".playlist-list").forEach(node => { node.style.visibility = "hidden"; });
-    const start = frame(snapshot.node), offset = surfaceOffset(snapshot.node);
-    const animation = snapshot.node.animate([
+    // The snapshot already holds its transform. Animating an unchanged
+    // transform can promote the entire shell and its overlapping descendants.
+    const start = frame(snapshot.node);
+    const offset = immersive ? null : surfaceOffset(snapshot.node);
+    const frames = offset ? [
       start,
-      { transform: content || immersive ? start.transform : `translate3d(${offset.x - plan.direction * plan.exitDriftPx}px,${offset.y}px,0)`, opacity: 0 },
-    ], { duration: returningFromStage ? NOW_PLAYING_MOTION.coverExit : content ? BROWSE_MOTION.exit : plan.exitMs,
+      { transform: content ? start.transform : `translate3d(${offset.x - plan.direction * plan.exitDriftPx}px,${offset.y}px,0)`, opacity: 0 },
+    ] : [{ opacity: start.opacity }, { opacity: 0 }];
+    const animation = snapshot.node.animate(frames, {
+      duration: returningFromStage ? NOW_PLAYING_MOTION.coverExit : content ? BROWSE_MOTION.exit : plan.exitMs,
       easing: returningFromStage ? `cubic-bezier(${MOTION_EASINGS.standard.join(",")})` : content ? `cubic-bezier(${MOTION_EASINGS.browse.join(",")})` : easing, fill: "forwards" });
     this.outgoing = { ...snapshot, key: from, animation };
     animation.onfinish = () => {
