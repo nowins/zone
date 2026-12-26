@@ -5,6 +5,7 @@ import { useReducedMotion } from "../motion/useReducedMotion";
 import { SurfaceTransition } from "../motion/surfaceTransition";
 import { resolveSearchSurface } from "../utils/collectionSearch";
 import { useCollectionNavigation } from "./useCollectionNavigation";
+import { resumeAmllLookup, snapshotAmllLookup } from "../lyrics/amllResume";
 import type { CollectionEntityRef } from "../utils/collectionEntities";
 import type { CollectionHistory, CollectionLocation } from "../utils/collectionNavigation";
 import type { PlaylistDialogState } from "../components/PlaylistDialog";
@@ -26,6 +27,7 @@ export type NowPlayingTargets = {
 type NowPlayingFocus = { attribute: string; value: string; keyboard: boolean };
 
 type TrayScene = {
+  amll?: ReturnType<typeof snapshotAmllLookup>;
   page: "quickplay" | "collection" | "nowPlaying";
   previous: keyof typeof pageReturnLabels;
   origin: NowPlayingFocus | null;
@@ -287,6 +289,7 @@ export function useNavigation({
     if (page !== "quickplay" && page !== "collection" && page !== "nowPlaying") return null;
     const stage = document.querySelector<HTMLElement>(".now-playing-stage");
     const scene: TrayScene = {
+      amll: snapshotAmllLookup(),
       page, previous: previousPageRef.current, origin: nowPlayingFocus.current,
       collection: collection.snapshot(),
       quickplay: page === "quickplay" ? {
@@ -305,6 +308,7 @@ export function useNavigation({
       const scene = JSON.parse(value) as TrayScene;
       if (!["quickplay", "collection", "nowPlaying"].includes(scene.page)) return;
       collection.resume(scene.collection);
+      resumeAmllLookup(scene.amll);
       previousPageRef.current = scene.previous;
       nowPlayingFocus.current = scene.origin;
       resumedStage.current = scene.stage;

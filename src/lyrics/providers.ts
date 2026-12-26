@@ -19,6 +19,7 @@ import {
   type LyricsProviderSearchStrategy,
 } from "../utils/lyricsProviderSearch";
 import { parseAmllTtmlIndex, type AmllTtmlIndexEntry } from "../utils/amllTtml";
+import { rememberAmllLookup, resumedAmllIndex } from "./amllResume";
 import {
   extractQrcLyricContent,
   isEncryptedQrc,
@@ -137,7 +138,8 @@ const amllTtmlProvider: LyricsProviderDefinition = {
   rateLimitMs: 1_500,
   async search(query, signal, timeoutMs) {
     await enforceRateLimit("amll-ttml-db", 1_500, signal);
-    const index = await loadAmllIndex(signal, timeoutMs);
+    const resumed = amllIndexCache ? undefined : resumedAmllIndex(query);
+    const index = resumed ?? await loadAmllIndex(signal, timeoutMs);
     const seen = new Set<string>();
     const matches = [...index]
       .sort((left, right) => right.rawLyricFile.localeCompare(left.rawLyricFile))
@@ -167,6 +169,7 @@ const amllTtmlProvider: LyricsProviderDefinition = {
       .sort((left, right) => right.score.total - left.score.total || right.id.localeCompare(left.id))
       .filter((candidate) => candidate.score.total >= AMLL_MANUAL_MATCH_THRESHOLD)
       .slice(0, 4);
+    if (!resumed && !signal.aborted) rememberAmllLookup(query, index, matches);
 
     const lyricTargets = (matches[0]?.score.total ?? 0) >= DEFAULT_LYRICS_MATCH_THRESHOLD
       ? matches.slice(0, 1)
