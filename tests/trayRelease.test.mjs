@@ -11,12 +11,43 @@ await build({
     export { closedToTray } from "./src/hooks/useNativeWindowVisibility";
     export { bindNative, suspendNativeEvents } from "./src/app/nativeEvents";
     export { invoke, hasViewRequests, suspendViewRequests } from "./src/app/viewRequests";
+    export { startLibraryRestore, musicGetLibrarySnapshot } from "./src/app/musicLibraryApi";
     export { WINDOW_VISIBILITY_EVENT } from "./src/utils/visualizerBus";
   `, resolveDir: process.cwd() },
   outfile: ".tmp/tray-tests/view.mjs", bundle: true, format: "esm", platform: "browser", external: ["react"],
 });
 const { useTrayRelease, closedToTray, WINDOW_VISIBILITY_EVENT, bindNative, suspendNativeEvents,
-  invoke, hasViewRequests, suspendViewRequests } = await import("../.tmp/tray-tests/view.mjs");
+  invoke, hasViewRequests, suspendViewRequests, startLibraryRestore,
+  musicGetLibrarySnapshot } = await import("../.tmp/tray-tests/view.mjs");
+
+test("resume overlaps one snapshot read with app load and retries never see stale results", async () => {
+  let calls = 0, finish;
+  globalThis.window = { __TAURI_INTERNALS__: {
+    invoke: async command => {
+      assert.equal(command, "music_get_library_snapshot");
+      const revision = ++calls;
+      if (revision === 1) await new Promise(resolve => { finish = resolve; });
+      if (revision === 3) throw Error("read failed");
+      return { libraryRevision: revision };
+    },
+  } };
+  try {
+    startLibraryRestore();
+    startLibraryRestore();
+    assert.equal(calls, 1);
+    assert.equal(suspendViewRequests(), null);
+    const snapshot = musicGetLibrarySnapshot();
+    finish();
+    assert.deepEqual(await snapshot, { libraryRevision: 1 });
+    assert.equal(hasViewRequests(), false);
+    assert.deepEqual(await musicGetLibrarySnapshot(), { libraryRevision: 2 });
+    startLibraryRestore();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(hasViewRequests(), false);
+    await assert.rejects(musicGetLibrarySnapshot(), /read failed/);
+    assert.deepEqual(await musicGetLibrarySnapshot(), { libraryRevision: 4 });
+  } finally { delete globalThis.window; }
+});
 
 test("a cancelled consumer cannot orphan host data and rollback releases queued requests once", async () => {
   const calls = [];

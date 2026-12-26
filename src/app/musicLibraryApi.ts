@@ -66,8 +66,24 @@ export type MusicPlaybackStateInput = {
   selectedPlaylistId?: string | null;
 };
 
-export async function musicGetLibrarySnapshot() {
+let openingSnapshot: Promise<MusicLibrarySnapshot> | undefined;
+
+async function readLibrarySnapshot() {
   return invoke<MusicLibrarySnapshot>("music_get_library_snapshot");
+}
+
+// Overlap the read with loading App on tray resume. Observe early failures
+// immediately, but let the normal restore path handle the original rejection.
+export function startLibraryRestore() {
+  if (openingSnapshot) return;
+  openingSnapshot = readLibrarySnapshot();
+  void openingSnapshot.catch(() => {});
+}
+
+export function musicGetLibrarySnapshot() {
+  const result = openingSnapshot;
+  openingSnapshot = undefined;
+  return result ?? readLibrarySnapshot();
 }
 
 export async function musicImportLegacyPlayerState(legacy: LegacyPlayerStateV1) {
