@@ -11,12 +11,32 @@ $process = Get-CimInstance Win32_Process -Filter "ProcessId=$RootPid"
 $executable = [IO.Path]::GetFullPath($ExpectedExecutable)
 if (-not $process -or $process.ExecutablePath -ne $executable) { throw 'Refusing a window outside the exact owned executable' }
 if (-not [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($executable)).Contains($Identifier)) { throw 'Missing embedded CI identity' }
-$handle = (Get-Process -Id $RootPid).MainWindowHandle
-if ($handle -eq [IntPtr]::Zero) { throw 'Owned native window is unavailable' }
 Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class ZoneBaselineWindow {
+  private delegate bool WindowVisitor(IntPtr window, IntPtr data);
+  [DllImport("user32.dll")] private static extern bool EnumThreadWindows(int id, WindowVisitor visitor, IntPtr data);
+  [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr h, int command);
+  [DllImport("user32.dll")] private static extern int GetWindowThreadProcessId(IntPtr h, out int process);
+  public static IntPtr FindHost(int pid) {
+    // MainWindowHandle may select a small input helper instead of the WebView host.
+    IntPtr host = IntPtr.Zero;
+    foreach (System.Diagnostics.ProcessThread thread in System.Diagnostics.Process.GetProcessById(pid).Threads) {
+      EnumThreadWindows(thread.Id, delegate(IntPtr window, IntPtr data) {
+        int process;
+        GetWindowThreadProcessId(window, out process);
+        Rect bounds;
+        if (process == pid && IsWindowVisible(window) && GetWindow(window, 5) != IntPtr.Zero &&
+            GetWindow(window, 4) == IntPtr.Zero && GetClientRect(window, out bounds) &&
+            bounds.Right - bounds.Left >= 920 && bounds.Bottom - bounds.Top >= 620) host = window;
+        return host == IntPtr.Zero;
+      }, IntPtr.Zero);
+      if (host != IntPtr.Zero) break;
+    }
+    return host;
+  }
   [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int command);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out Rect rect);
@@ -27,6 +47,8 @@ public static class ZoneBaselineWindow {
   [DllImport("user32.dll", SetLastError=true)] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int height, uint flags);
 }
 '@
+$handle = [ZoneBaselineWindow]::FindHost($RootPid)
+if ($handle -eq [IntPtr]::Zero) { throw 'Owned native WebView host is unavailable' }
 # Change only this helper thread's coordinate interpretation, never display settings.
 $previous = [ZoneBaselineWindow]::SetThreadDpiAwarenessContext([IntPtr](-4))
 try {
@@ -47,6 +69,10 @@ try {
     # Avoid the desktop's default maximum tracking size for this owned off-screen capture only.
     if (-not [ZoneBaselineWindow]::SetWindowPos($handle, [IntPtr]::Zero, 0, 0, $outerWidth, $outerHeight, 0x414)) { throw 'Cannot preserve requested off-screen client bounds' }
     $override = $true
+  }
+  if (-not [ZoneBaselineWindow]::GetClientRect($handle, [ref]$client) -or
+      ($client.Right - $client.Left) -ne [int]($Width * $scale) -or ($client.Bottom - $client.Top) -ne [int]($Height * $scale)) {
+    throw "Native client mismatch: $($client.Right - $client.Left) x $($client.Bottom - $client.Top) at scale $scale"
   }
   @{ requestedClient = @{ width = $Width; height = $Height }; dpi = [int]($scale * 96); pid = $RootPid; desktopOverflow = $desktopOverflow; desktopTrackingOverride = $override } | ConvertTo-Json -Depth 4 -Compress
 } finally { if ($previous -ne [IntPtr]::Zero) { [ZoneBaselineWindow]::SetThreadDpiAwarenessContext($previous) | Out-Null } }

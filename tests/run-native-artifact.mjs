@@ -136,6 +136,18 @@ try {
   await record('This build launched with an empty isolated library');
   assert.equal((await invoke('music_get_library_snapshot')).tracks.length, 0);
   await screenshot('01-empty');
+  if (process.argv.includes('--handoff')) {
+    const artwork = await script(() => {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 384;
+      const context = canvas.getContext('2d');
+      const gradient = context.createLinearGradient(0, 0, 384, 384);
+      gradient.addColorStop(0, '#e62b88'); gradient.addColorStop(1, '#fb9625');
+      context.fillStyle = gradient; context.fillRect(0, 0, 384, 384);
+      return canvas.toDataURL().split(',')[1];
+    });
+    await writeFile(join(media, 'cover.png'), Buffer.from(artwork, 'base64'));
+  }
   const scan = await asynchronous(async folder => {
     const api = window.__TAURI_INTERNALS__;
     const progress = api.transformCallback(() => {});
@@ -246,6 +258,18 @@ try {
   await until(() => script(() => Array.from(document.querySelectorAll('.playlist-list button')).some(button => button.title === 'CI 持久化列表')), 'UI recovered playlist');
   await screenshot('03-restarted');
   await record('Fresh native process recovered library, favorite, playlist and close preference');
+  if (process.argv.includes('--handoff')) {
+    const { checkSurfaceHandoff } = await import('./native/surfaceHandoff.mjs');
+    const queue = restored.tracks.map(track => track.id);
+    await invoke('music_save_playback_state', { playback: { activeTrackId: queue[0], queue,
+      positionSeconds: 0, playHistory: [queue[0]], shuffle: false, repeat: 'off', volume: 0.0001, selectedPlaylistId: 'favorites' } });
+    await closeNormally();
+    await launch();
+    await until(() => script(() => document.querySelector('.player-cover img')?.naturalWidth > 0), 'Decoded handoff cover');
+    await checkSurfaceHandoff({ report, command, script, asynchronous, until, screenshot, executable, manifest, ownedProcesses });
+    outcome.coverage.surfaceHandoff = true;
+    await record('Real page and canvases survived handoff at both window sizes with focus and reduced motion checks');
+  }
   if (process.argv.includes('--mosaic')) {
     const { checkMosaicFrames } = await import('./native/mosaicFrames.mjs');
     await checkMosaicFrames({ command, report });
