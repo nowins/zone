@@ -230,7 +230,7 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, collectionIndex, i
         const currentText = typography(lightClipsRef.current.current);
         if (!rendererAttemptedRef.current) {
           rendererAttemptedRef.current = true;
-          try { rendererRef.current = createIrisGpuRenderer(canvas.ownerDocument); }
+          try { rendererRef.current = createIrisGpuRenderer(canvas.ownerDocument, undefined, "artist"); }
           catch { rendererRef.current = null; }
         }
         const renderer = rendererRef.current;

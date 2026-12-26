@@ -104,6 +104,30 @@ test("an unavailable or rejected browser context returns null for the existing C
   assert.equal(createIrisGpuRenderer({ createElement() { return { getContext() { throw new Error("GPU policy disabled"); } }; } }), null);
 });
 
+test("wall and artist surfaces link only their own programs on both GL versions", () => {
+  for (const version2 of [false, true]) {
+    for (const [scene, expected] of [["wall", 2], ["artist", 3]]) {
+      const env = recordingGpu(version2);
+      const renderer = createIrisGpuRenderer(env.document, 40, scene);
+      assert.ok(renderer);
+      assert.equal(env.calls.filter(c => c.name === "linkProgram").length, expected);
+      assert.ok(renderer.begin({width:64,height:64,rasterScale:1,dpiScale:1,transparent:scene === "artist"}));
+      if (scene === "wall") {
+        assert.equal(renderer.finishPhoto(), null);
+      } else {
+        assert.equal(renderer.finishWall({}), null);
+      }
+      renderer.dispose();
+      assert.equal(env.calls.filter(c => c.name === "deleteProgram").length, expected);
+      const rejected = recordingGpu(version2);
+      rejected.gl.getProgramParameter = () => false;
+      assert.equal(createIrisGpuRenderer(rejected.document, 40, scene), null);
+      assert.equal(rejected.calls.filter(c => c.name === "deleteProgram").length,
+        rejected.calls.filter(c => c.name === "createProgram").length);
+    }
+  }
+});
+
 test("only permanently retired renderers relinquish their GL context, after removing listeners", () => {
   for (const webgl2 of [true,false]) {
     const env = recordingGpu(webgl2);

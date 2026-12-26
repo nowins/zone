@@ -232,7 +232,9 @@ void main() {
 }`;
 
 /** A bounded media renderer; it has no clock and performs no GPU readback. */
-export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX_TEXTURES): IrisGpuRenderer | null {
+type IrisScene = "wall" | "artist" | "both";
+
+export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX_TEXTURES, scene: IrisScene = "both"): IrisGpuRenderer | null {
   const canvas = ownerDocument.createElement("canvas");
   let gl: Gl | null = null;
   let version2 = false;
@@ -248,7 +250,7 @@ export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX
   if (!gl) return null;
   let renderer: IrisGpuRenderer | null = null;
   try {
-    renderer = initializeRenderer(canvas, gl, version2, sourceLimit);
+    renderer = initializeRenderer(canvas, gl, version2, sourceLimit, scene);
     return renderer;
   } finally {
     if (!renderer) retireContext(canvas, gl);
@@ -269,7 +271,7 @@ function retireContext(canvas: HTMLCanvasElement, gl: Gl) {
   canvas.width = canvas.height = 1;
 }
 
-function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: boolean, sourceLimit: number): IrisGpuRenderer | null {
+function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: boolean, sourceLimit: number, scene: IrisScene): IrisGpuRenderer | null {
   if (typeof context.getShaderPrecisionFormat !== "function") return null;
   const highp = context.getShaderPrecisionFormat(context.FRAGMENT_SHADER, context.HIGH_FLOAT);
   if (!highp || highp.precision === 0) return null;
@@ -324,10 +326,13 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
     return result;
   }
 
-  const coverProgram = compileProgram(COVER_SHADER), wallProgram = compileProgram(WALL_SHADER);
-  const photoProgram = compileProgram(PHOTO_SHADER), copyProgram = compileProgram(COPY_SHADER);
-  const textProgram = compileProgram(TEXT_SHADER);
-  if (!coverProgram || !wallProgram || !photoProgram || !copyProgram || !textProgram) {
+  const wall = scene !== "artist", artist = scene !== "wall";
+  const coverProgram = wall && compileProgram(COVER_SHADER);
+  const wallProgram = wall && compileProgram(WALL_SHADER);
+  const photoProgram = artist && compileProgram(PHOTO_SHADER);
+  const copyProgram = artist && compileProgram(COPY_SHADER);
+  const textProgram = artist && compileProgram(TEXT_SHADER);
+  if ((wall && (!coverProgram || !wallProgram)) || (artist && (!photoProgram || !copyProgram || !textProgram))) {
     programs.forEach(value => context.deleteProgram(value.program));
     context.deleteBuffer(vertexBuffer); context.deleteBuffer(indexBuffer);
     context.deleteTexture(targetTexture); context.deleteFramebuffer(framebuffer);
@@ -456,7 +461,7 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
       } catch { return false; }
     },
     cover(options) {
-      if (!started || !available()) return false;
+      if (!coverProgram || !started || !available()) return false;
       const image = sourceTexture(options.image), previous = sourceTexture(options.previous ?? options.image);
       if (!image || !previous) return false;
       try {
@@ -484,13 +489,13 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
       } catch { return false; }
     },
     finishWall(options) {
-      if (!started || !available()) return null;
+      if (!wallProgram || !started || !available()) return null;
       outputGeometry(wallProgram); lighting(wallProgram, options.palette, options.timeSeconds, options.pathIndex);
       one(wallProgram, "uOpacity", unit(options.opacity)); drawQuad();
       return available() ? canvas : null;
     },
     photo(options) {
-      if (!started || !available()) return false;
+      if (!photoProgram || !started || !available()) return false;
       const texture = sourceTexture(options.image);
       if (!texture) return false;
       try {
@@ -502,7 +507,7 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
       } catch { return false; }
     },
     finishPhoto(typography = []) {
-      if (!started || !available()) return null;
+      if (!copyProgram || !textProgram || !started || !available()) return null;
       outputGeometry(copyProgram); drawQuad();
       for (const layer of typography) {
         if (!layer.glyphs.length) continue;

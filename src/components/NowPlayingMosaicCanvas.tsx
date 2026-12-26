@@ -241,7 +241,7 @@ export function NowPlayingMosaicCanvas({
     const draw = (time: number) => {
       try {
         if (gpu === undefined) {
-          try { gpu = createIrisGpuRenderer(surface.ownerDocument, WALL_MAX_IMAGE_CACHE); }
+          try { gpu = createIrisGpuRenderer(surface.ownerDocument, WALL_MAX_IMAGE_CACHE, "wall"); }
           catch { gpu = null; }
           gpu?.canvas.addEventListener("webglcontextlost", invalidate);
         }
