@@ -16,7 +16,7 @@ const definitions = [
 export function selectLayers(files) {
   const paths = files.map(path => path.replaceAll('\\', '/'));
   const code = paths.some(path => !/\.md$/.test(path));
-  const native = paths.some(path => /^(src\/|src-tauri\/|scripts\/ci\/|tests\/.*[Aa]rtifact|\.github\/|\.gitattributes$|packaging\/.*\.(mjs|ps1|json))/.test(path));
+  const native = paths.some(path => /^(src\/|src-tauri\/|scripts\/ci\/|tests\/(native\/|.*[Aa]rtifact)|\.github\/|\.gitattributes$|packaging\/.*\.(mjs|ps1|json))/.test(path));
   const persistence = paths.some(path => /src\/App\.tsx|useMusicLibrary|legacyMigration|src-tauri\/src\/(db\/|music\/store|library\.rs)|tests\/run-native-artifact|scripts\/qa\//.test(path));
   const reasons = {
     fast: '所有改动检查差异；代码改动补构建/回归。',
@@ -26,9 +26,13 @@ export function selectLayers(files) {
   const recommended = new Set(['fast']);
   if (native) recommended.add('artifact');
   if (persistence) { recommended.add('artifact'); recommended.add('faults'); }
-  if (paths.some(path => /^src\/(views|components|styles|motion)\//.test(path) || path === 'src/styles.css')) recommended.add('visual');
-  if (paths.some(path => /useCollection|collectionEntities|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
-  if (paths.some(path => /useAudioEngine|usePlaybackControls|nativePlayback|src-tauri\/(playback\/|src\/playback\.rs)|audio_protocol|audio_transcode|system_media/.test(path))) recommended.add('hardware');
+  const mosaic = paths.some(path => /^src\/utils\/(irisGpuRenderer|mosaicGpuWall|nowPlayingWall)\.ts$/.test(path)
+    || path === 'src/components/NowPlayingMosaicCanvas.tsx' || /^tests\/native\/mosaicFrame(s|Fixture)\.mjs$/.test(path));
+  if (mosaic || paths.some(path => /^src\/(views|components|styles|motion)\//.test(path) || path === 'src/styles.css')) recommended.add('visual');
+  if (mosaic || paths.some(path => /useCollection|collectionEntities|useNativeWindowVisibility|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
+  if (paths.some(path => /useAudioEngine|usePlaybackControls|nativePlayback|audio_protocol|audio_transcode|system_media/.test(path)
+    || /^src-tauri\/(playback\/|src\/playback(\.rs|\/))/.test(path)
+    || path === 'scripts/qa/playback.mjs' || path === 'tests/native/musicResources.mjs')) recommended.add('hardware');
   if (paths.some(path => /packaging\/(build-|Package\.appxmanifest|test-msix)|src-tauri\/tauri.*\.conf\.json|webview_runtime/.test(path))) recommended.add('installer');
   return { code, rust: paths.some(path => /^src-tauri\//.test(path)), layers: definitions.map(([id, name, environment]) => ({
     id, name, environment, recommended: recommended.has(id), reason: reasons[id] ?? (recommended.has(id) ? '根据差异建议专用验证。' : '本次差异未建议此层。'),

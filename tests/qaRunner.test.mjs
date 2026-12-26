@@ -10,9 +10,19 @@ test('risk selection retains specialized persistence, device and installer requi
   assert.deepEqual(required(['README.md']), ['fast']);
   assert.ok(required(['src-tauri/src/music/store.rs']).includes('faults'));
   assert.ok(required(['src/hooks/useAudioEngine.ts']).includes('hardware'));
-  for (const file of ['src-tauri/playback/src/windows.rs', 'src-tauri/src/playback.rs', 'src/hooks/nativePlayback.ts']) {
-    assert.ok(required([file]).includes('hardware'));
+  for (const file of ['src-tauri/playback/src/windows.rs', 'src-tauri/src/playback.rs',
+    'src-tauri/src/playback/spectrum.rs', 'src/hooks/nativePlayback.ts',
+    'scripts/qa/playback.mjs', 'tests/native/musicResources.mjs']) {
+    assert.ok(required([file]).includes('hardware'), file);
+    assert.ok(required([file]).includes('artifact'), file);
   }
+  for (const file of ['src/utils/mosaicGpuWall.ts', 'src/utils/irisGpuRenderer.ts',
+    'src/utils/nowPlayingWall.ts', 'src/components/NowPlayingMosaicCanvas.tsx', 'tests/native/mosaicFrames.mjs', 'tests/native/mosaicFrameFixture.mjs']) {
+    const risk = required([file]);
+    assert.ok(risk.includes('artifact') && risk.includes('visual') && risk.includes('performance'), file);
+    assert.ok(!risk.includes('hardware'), file);
+  }
+  assert.ok(required(['src/hooks/useNativeWindowVisibility.ts']).includes('performance'));
   assert.ok(required(['packaging/build-msix.ps1']).includes('installer'));
   assert.ok(required(['src/styles/player.css']).includes('visual'));
 });
