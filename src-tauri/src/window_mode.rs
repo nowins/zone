@@ -7,10 +7,10 @@ const COMPACT_SIZE: (f64, f64) = COMPACT_MIN;
 const COMPACT_MAX: (f64, f64) = (360.0, 600.0);
 
 #[derive(Clone, Copy)]
-struct NormalWindow {
+pub(crate) struct NormalWindow {
   size: LogicalSize<f64>,
   position: PhysicalPosition<i32>,
-  maximized: bool,
+  pub(crate) maximized: bool,
   always_on_top: bool,
 }
 
@@ -97,7 +97,40 @@ fn main_window(window: &WebviewWindow) -> Result<(), String> {
   if window.label() == "main" { Ok(()) } else { Err("仅主窗口支持小屏模式".into()) }
 }
 
-fn restore(window: &WebviewWindow, normal: NormalWindow) -> tauri::Result<()> {
+#[cfg(windows)]
+pub(crate) fn background_bounds(window: &WebviewWindow) -> Result<NormalWindow, String> {
+  use windows::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, WINDOWPLACEMENT};
+  let mode = window.state::<CompactWindowState>();
+  if mode.0.lock().map_err(|_| "窗口状态不可用")?.is_some() {
+    return Err("小屏模式仍需要界面".into());
+  }
+  let valid = |value: tauri::Result<bool>| matches!(value, Ok(false));
+  if !valid(window.is_fullscreen()) || !valid(window.is_visible()) || !valid(window.is_minimized()) {
+    return Err("主窗口未关闭到托盘".into());
+  }
+  let scale = window.scale_factor().map_err(|e| e.to_string())?;
+  let maximized = window.is_maximized().map_err(|e| e.to_string())?;
+  let (size, position) = if maximized {
+    let mut placement = WINDOWPLACEMENT {
+      length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default()
+    };
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    // SAFETY: the OS writes one initialized placement for this live HWND.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.map_err(|e| e.to_string())?;
+    let r = placement.rcNormalPosition;
+    let monitor = window.current_monitor().map_err(|e| e.to_string())?.ok_or("显示器不可用")?;
+    let offset = monitor.work_area().position;
+    let origin = monitor.position();
+    (PhysicalSize::new((r.right - r.left) as u32, (r.bottom - r.top) as u32),
+      PhysicalPosition::new(r.left + offset.x - origin.x, r.top + offset.y - origin.y))
+  } else {
+    (window.inner_size().map_err(|e| e.to_string())?, window.outer_position().map_err(|e| e.to_string())?)
+  };
+  Ok(NormalWindow { size: size.to_logical(scale), position, maximized,
+    always_on_top: window.is_always_on_top().map_err(|e| e.to_string())? })
+}
+
+pub(crate) fn restore(window: &WebviewWindow, normal: NormalWindow) -> tauri::Result<()> {
   let config = window.app_handle().config();
   let bounds = config.app.windows.iter().find(|item| item.label == "main");
   window.set_max_size(bounds.and_then(|item| item.max_width.zip(item.max_height)).map(|(w, h)| LogicalSize::new(w, h)))?;

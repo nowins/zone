@@ -1,18 +1,18 @@
-use super::SystemMediaState;
-use serde::Serialize;
+use super::{SystemMediaState, SystemMediaTrack};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::core::{w, GUID, HSTRING};
 use windows::Media::SystemMediaTransportControls;
 use windows::Win32::Foundation::{HWND, PROPERTYKEY};
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass};
-use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, SM_CXSMICON};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, RegisterWindowMessageW, SM_CXSMICON};
 
 mod bitmap;
 mod identity;
+mod owner;
 mod smtc;
 mod taskbar;
 
@@ -28,20 +28,16 @@ const PKEY_APP_USER_MODEL_ID: PROPERTYKEY = PROPERTYKEY {
 
 static INTEGRATION: OnceLock<Mutex<Option<TaskbarIntegration>>> = OnceLock::new();
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SystemMediaCommand {
-    action: &'static str,
-    position_seconds: Option<f64>,
-}
-
 struct TaskbarIntegration {
-    taskbar: Arc<TaskbarData>,
+    taskbar: Option<(isize, Arc<TaskbarData>)>,
     system_media: SystemMediaTransportControls,
-    hwnd: isize,
+    media_owner: Option<isize>,
+    identifier: String,
+    track: Option<SystemMediaTrack>,
 }
 
 struct TaskbarData {
+    attached: AtomicBool,
     app: AppHandle,
     taskbar_created_message: u32,
     added: AtomicBool,
@@ -51,12 +47,21 @@ struct TaskbarData {
     can_next: AtomicBool,
     is_favorite: AtomicBool,
     preview: Mutex<PreviewState>,
-    previous_icon: isize,
-    play_icon: isize,
-    pause_icon: isize,
-    next_icon: isize,
-    favorite_icon: isize,
-    favorite_filled_icon: isize,
+    previous_icon: Icon,
+    play_icon: Icon,
+    pause_icon: Icon,
+    next_icon: Icon,
+    favorite_icon: Icon,
+    favorite_filled_icon: Icon,
+}
+
+struct Icon(isize);
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        // SAFETY: each non-shared CreateIconIndirect result is owned once.
+        let _ = unsafe { DestroyIcon(HICON(self.0 as *mut c_void)) };
+    }
 }
 
 #[derive(Default)]
@@ -86,24 +91,39 @@ enum MediaIcon {
 
 impl TaskbarIntegration {
     fn new(app: AppHandle, hwnd: HWND) -> Result<Self, String> {
-        let system_media = smtc::initialize_system_media(&app, hwnd)?;
+        let taskbar = TaskbarData::install(app.clone(), hwnd)?;
+        let independent = owner::create().and_then(|window| {
+            smtc::initialize_system_media(&app, window)
+                .map(|controls| (controls, Some(window.0 as isize)))
+                .inspect_err(|_| owner::destroy(window))
+        });
+        let (system_media, media_owner) = match independent {
+            Ok(result) => result,
+            // Keep the original integration and the view on older systems.
+            Err(_) => (smtc::initialize_system_media(&app, hwnd)?, None),
+        };
         Ok(Self {
-            taskbar: TaskbarData::install(app, hwnd)?,
+            taskbar: Some((hwnd.0 as isize, taskbar)),
             system_media,
-            hwnd: hwnd.0 as isize,
+            media_owner,
+            identifier: app.config().identifier.clone(),
+            track: None,
         })
     }
 
-    fn update(&self, state: SystemMediaState) -> Result<(), String> {
-        let preview_changed = self.taskbar.apply_state(&state);
-        taskbar::schedule_taskbar_refresh(self.hwnd, self.taskbar.clone(), preview_changed);
+    fn update(&mut self, state: SystemMediaState) -> Result<(), String> {
+        if let Some((hwnd, taskbar)) = &self.taskbar {
+            let changed = taskbar.apply_state(&state);
+            taskbar::schedule_taskbar_refresh(*hwnd, taskbar.clone(), changed);
+        }
         smtc::update_system_media_state(
             &self.system_media,
             &state,
-            preview_changed,
-            &self.taskbar.app.config().identifier,
-        )
-        .map_err(|error| error.to_string())
+            self.track != state.track,
+            &self.identifier,
+        ).map_err(|error| error.to_string())?;
+        self.track = state.track;
+        Ok(())
     }
 
     fn update_timeline(&self, duration_seconds: f64, position_seconds: f64) -> Result<(), String> {
@@ -121,7 +141,9 @@ impl TaskbarData {
 
         let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
         let icon_size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.clamp(16, 64) as u32;
+        let icon = |kind| bitmap::create_media_icon(kind, icon_size).map(|h| Icon(h.0 as isize));
         let data = Arc::new(Self {
+            attached: AtomicBool::new(true),
             app,
             taskbar_created_message,
             added: AtomicBool::new(false),
@@ -131,13 +153,12 @@ impl TaskbarData {
             can_next: AtomicBool::new(false),
             is_favorite: AtomicBool::new(false),
             preview: Mutex::new(PreviewState::default()),
-            previous_icon: bitmap::create_media_icon(MediaIcon::Previous, icon_size)?.0 as isize,
-            play_icon: bitmap::create_media_icon(MediaIcon::Play, icon_size)?.0 as isize,
-            pause_icon: bitmap::create_media_icon(MediaIcon::Pause, icon_size)?.0 as isize,
-            next_icon: bitmap::create_media_icon(MediaIcon::Next, icon_size)?.0 as isize,
-            favorite_icon: bitmap::create_media_icon(MediaIcon::Favorite, icon_size)?.0 as isize,
-            favorite_filled_icon: bitmap::create_media_icon(MediaIcon::FavoriteFilled, icon_size)?.0
-                as isize,
+            previous_icon: icon(MediaIcon::Previous)?,
+            play_icon: icon(MediaIcon::Play)?,
+            pause_icon: icon(MediaIcon::Pause)?,
+            next_icon: icon(MediaIcon::Next)?,
+            favorite_icon: icon(MediaIcon::Favorite)?,
+            favorite_filled_icon: icon(MediaIcon::FavoriteFilled)?,
         });
 
         taskbar::configure_custom_thumbnail(hwnd);
@@ -228,8 +249,8 @@ pub fn update(state: SystemMediaState) -> Result<(), String> {
     let Some(slot) = INTEGRATION.get() else {
         return Ok(());
     };
-    let integration = slot.lock().map_err(|_| "media integration lock poisoned")?;
-    if let Some(integration) = integration.as_ref() {
+    let mut integration = slot.lock().map_err(|_| "media integration lock poisoned")?;
+    if let Some(integration) = integration.as_mut() {
         integration.update(state)?;
     }
     Ok(())
@@ -246,12 +267,58 @@ pub fn update_timeline(duration_seconds: f64, position_seconds: f64) -> Result<(
     Ok(())
 }
 
+// This check and the update share the integration lock. Metadata loaded
+// during a window rebuild must never overwrite the new taskbar or a podcast.
+pub fn update_background(
+    state: Option<SystemMediaState>,
+    duration: f64,
+    position: f64,
+) -> Result<(), String> {
+    let Some(slot) = INTEGRATION.get() else { return Ok(()); };
+    let mut guard = slot.lock().map_err(|_| "media integration lock poisoned")?;
+    if let Some(integration) = guard.as_mut().filter(|i| i.taskbar.is_none()) {
+        if let Some(value) = state {
+            integration.update(value)?;
+        }
+        integration.update_timeline(duration, position)?;
+    }
+    Ok(())
+}
+
 fn emit_command(app: &AppHandle, action: &'static str) {
-    let _ = app.emit(
-        "system-media-command",
-        SystemMediaCommand {
-            action,
-            position_seconds: None,
-        },
-    );
+    crate::dispatch_transport(app, action, None, false);
+}
+
+pub fn can_detach() -> bool {
+    INTEGRATION.get().and_then(|slot| slot.lock().ok())
+        .is_some_and(|value| value.as_ref().is_some_and(|i| i.media_owner.is_some()))
+}
+
+pub fn detach_window() {
+    if let Some(mut guard) = INTEGRATION.get().and_then(|slot| slot.lock().ok()) {
+        if let Some((_, taskbar)) = guard.as_mut().and_then(|i| i.taskbar.take()) {
+            taskbar.attached.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub fn attach_window(app: AppHandle, hwnd: isize) -> Result<(), String> {
+    let taskbar = TaskbarData::install(app, HWND(hwnd as *mut c_void))?;
+    if let Some(mut guard) = INTEGRATION.get().and_then(|slot| slot.lock().ok()) {
+        if let Some(i) = guard.as_mut() {
+            i.taskbar = Some((hwnd, taskbar));
+        }
+    }
+    Ok(())
+}
+
+pub fn shutdown() {
+    if let Some(i) = INTEGRATION.get().and_then(|slot| slot.lock().ok()?.take()) {
+        let _ = i.system_media.SetIsEnabled(false);
+        let owner = i.media_owner;
+        drop(i);
+        if let Some(hwnd) = owner {
+            owner::destroy(HWND(hwnd as *mut c_void));
+        }
+    }
 }

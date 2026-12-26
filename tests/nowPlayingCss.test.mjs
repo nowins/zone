@@ -163,7 +163,8 @@ test("queue and shared bottom controls follow the compact Zune layout", () => {
   assert.ok(queue.includes('aria-current={item.id === track?.id'));
   assert.ok(queue.includes("useCollectionRows("));
   assert.ok(!nowPlayingView.includes("displayedQueue.map("));
-  assert.ok(nowPlayingView.includes("useState(true)"), "queue should be expanded on first entry");
+  assert.ok(nowPlayingView.includes("const [queueVisible, setQueueVisible] = useState(initialSurface?.queueVisible ?? true)"),
+    "a fresh queue must start expanded and a resumed queue must preserve its previous visibility");
   assert.ok(!nowPlayingView.includes("orderedQueue.slice("), "collapsed queue preserves the same items and order");
   assert.ok(nowPlayingView.includes("<Presence show={queueOpen}"), "queue toggles the entire panel with an exit transition");
   assert.ok(nowPlayingView.includes('aria-hidden={!queueOpen || chromeMode === "immersive"}'));

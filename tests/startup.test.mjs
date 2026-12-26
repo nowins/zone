@@ -28,6 +28,7 @@ await build({ entryPoints: ["src/App.tsx", "src/components/StartupView.tsx", "sr
     builder.onResolve({ filter: /^@tauri-apps\/api\// }, args => ({ path: args.path, namespace: "native-host" }));
     builder.onLoad({ filter: /.*/, namespace: "native-host" }, () => ({ contents: `
       export const invoke = (command, args) => window.zoneInvoke(command, args);
+      export const emit = (name, value) => window.zoneInvoke(name, value);
       export const isTauri = () => false;
       export const convertFileSrc = path => "asset://" + path;
       export class Channel {}
@@ -294,7 +295,11 @@ test("an in-flight edit, failed retry and reversion compare against the last com
 });
 
 test("tray controls stay attached through real progress events and invoke only the current action", async t => {
-  const env = environment(t);
+  const env = environment(t, {
+    music_session_end: ({ session }) => ({
+      trackId:session.trackId, activity:{}, outcome:session.outcome, countedPlay:true, countedComplete:false,
+    }),
+  });
   await env.mount();
   globalThis.requestAnimationFrame = window.requestAnimationFrame;
   globalThis.cancelAnimationFrame = window.cancelAnimationFrame;
@@ -306,7 +311,7 @@ test("tray controls stay attached through real progress events and invoke only t
   audio.play = async () => { plays++; paused = false; };
   audio.pause = () => { paused = true; };
   const fire = () => act(async () => { for (const handler of window.zoneTray.get("zone://tray-toggle")) handler(); });
-  assert.deepEqual([...window.zoneTray.values()].map(set => set.size), [1, 1, 1]);
+  assert.deepEqual([...window.zoneTray.values()].map(set => set.size), [1, 1, 1, 1]);
   const initial = window.zoneTrayBinds;
   await act(async () => audio.dispatchEvent(new Event("loadedmetadata")));
   await fire();
@@ -360,6 +365,13 @@ test("tray controls stay attached through real progress events and invoke only t
   assert.equal(window.zoneCommits.PlaybackProgress, 1);
   assert.equal(quick.getAttribute("aria-valuenow"), "60.75");
   assert.equal(document.querySelector(".zune-progress input").value, "60.75");
+  const quit = [...window.zoneTray.get("zone://tray-quit")][0];
+  await act(async () => { await quit(); await quit(); });
+  assert.equal(paused, true);
+  assert.deepEqual(env.calls.filter(c => c.command === "music_session_end").map(c => c.args.session.outcome), ["stopped"]);
+  const ack = env.commands.indexOf("zone://tray-flushed");
+  assert.equal(env.calls[ack].args,true);
+  assert.ok(ack > env.commands.indexOf("music_session_end") && ack > env.commands.lastIndexOf("music_save_playback_state"));
 });
 
 test("restoration is read-only and a user edit writes only the affected state", async t => {

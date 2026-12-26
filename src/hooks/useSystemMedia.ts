@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { PlaybackPosition } from "./usePlaybackPosition";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen } from "../app/nativeEvents";
 type SystemMediaCommand = {
   action: "play" | "pause" | "toggle" | "previous" | "next" | "seek" | "favorite";
   positionSeconds?: number | null;
@@ -18,6 +18,7 @@ type SystemMediaCallbacks = {
 };
 
 type SystemMediaOptions = SystemMediaCallbacks & {
+  ready?: boolean;
   media: {
     id: string;
     title: string;
@@ -34,6 +35,7 @@ type SystemMediaOptions = SystemMediaCallbacks & {
 };
 
 export function useSystemMedia({
+  ready = true,
   media,
   isPlaying,
   canPrevious,
@@ -121,6 +123,7 @@ export function useSystemMedia({
   }, []);
 
   useEffect(() => {
+    if (!ready) return;
     void invoke("update_system_media", {
       state: {
         track: media
@@ -138,9 +141,10 @@ export function useSystemMedia({
         isFavorite,
       },
     }).catch(() => undefined);
-  }, [media, isPlaying, canPrevious, canNext, isFavorite]);
+  }, [ready, media, isPlaying, canPrevious, canNext, isFavorite]);
 
   useEffect(() => {
+    if (!ready) return;
     const update = () => {
       const now = performance.now();
       const trackChanged = lastTimelineTrackRef.current !== (media?.id ?? null);
@@ -156,5 +160,5 @@ export function useSystemMedia({
     };
     update();
     if (typeof position !== "number") return position.subscribe(update);
-  }, [media, duration, position]);
+  }, [ready, media, duration, position]);
 }

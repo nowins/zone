@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemMediaTrack {
     pub id: String,
@@ -24,7 +24,10 @@ pub struct SystemMediaState {
 mod windows_impl;
 
 #[cfg(target_os = "windows")]
-pub use windows_impl::{initialize, set_process_app_id, update, update_timeline};
+pub use windows_impl::{
+    attach_window, can_detach, detach_window, initialize, set_process_app_id, shutdown,
+    update, update_background, update_timeline,
+};
 
 #[cfg(not(target_os = "windows"))]
 pub fn update(_state: SystemMediaState) -> Result<(), String> {

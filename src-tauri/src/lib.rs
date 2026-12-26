@@ -15,6 +15,8 @@ mod podcast;
 mod provider_health;
 mod qrc;
 mod system_media;
+#[cfg(windows)]
+mod tray;
 mod window_mode;
 #[cfg(target_os = "windows")]
 mod webview_runtime;
@@ -35,6 +37,68 @@ fn update_system_media_timeline(
   system_media::update_timeline(duration_seconds, position_seconds)
 }
 
+
+struct TransportRequest {
+  app: tauri::AppHandle,
+  action: &'static str,
+  position: Option<f64>,
+  tray: bool,
+  received: std::time::Instant,
+}
+
+type TransportQueue = tokio::sync::mpsc::UnboundedSender<TransportRequest>;
+
+fn dispatch_transport(app: &tauri::AppHandle, action: &'static str, position: Option<f64>, tray: bool) {
+  if let Some(queue) = app.try_state::<TransportQueue>() {
+    let _ = queue.send(TransportRequest {
+      app: app.clone(), action, position, tray, received: std::time::Instant::now(),
+    });
+  }
+}
+
+// Preserve input order across the tray, taskbar and system media callbacks.
+// None of these callbacks may block on IPC or on a player acknowledgement.
+fn setup_transport(app: &tauri::App) {
+  let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TransportRequest>();
+  app.manage(tx);
+  tauri::async_runtime::spawn(async move {
+    let mut last: Option<(&str, std::time::Instant)> = None;
+    while let Some(TransportRequest { app, action, position, tray, received }) = rx.recv().await {
+      if !tray {
+        if matches!(action, "next" | "previous" | "toggle" | "favorite") &&
+          last.is_some_and(|(name, at)| name == action && received.saturating_duration_since(at).as_millis() < 120) {
+          continue;
+        }
+        last = Some((action, received));
+      }
+      #[cfg(windows)]
+      if app.state::<playback::Host>().transport(action, position).await { continue; }
+      if tray {
+        let name = match action {
+          "toggle" => "zone://tray-toggle",
+          "previous" => "zone://tray-previous",
+          _ => "zone://tray-next",
+        };
+        if let Some(window) = app.get_webview_window("main") { let _ = window.emit(name, ()); }
+      } else {
+        let _ = app.emit("system-media-command", serde_json::json!({
+          "action": action, "positionSeconds": position,
+        }));
+      }
+    }
+  });
+}
+
+fn show_main(app: &tauri::AppHandle) {
+  #[cfg(windows)]
+  tray::activate(app, true);
+  #[cfg(not(windows))]
+  if let Some(window) = app.get_webview_window("main") {
+    let _ = window.show();
+    let _ = window.unminimize();
+    let _ = window.set_focus();
+  }
+}
 
 fn setup_system_tray(app: &tauri::App) {
   use tauri::{
@@ -91,25 +155,16 @@ fn setup_system_tray(app: &tauri::App) {
     .tooltip("Zone")
     .on_menu_event(|app, event| {
       match event.id.as_ref() {
-        "show" => {
-          if let Some(window) = app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.set_focus();
-          }
-        }
+        "show" => show_main(app),
         "quit" => {
+          #[cfg(windows)]
+          tray::quit(app);
+          #[cfg(not(windows))]
           app.exit(0);
         }
-        "toggle" | "previous" | "next" => {
-          if let Some(window) = app.get_webview_window("main") {
-            let event_name = match event.id.as_ref() {
-              "toggle" => "zone://tray-toggle",
-              "previous" => "zone://tray-previous",
-              _ => "zone://tray-next",
-            };
-            let _ = window.emit(event_name, ());
-          }
-        }
+        "toggle" => dispatch_transport(app, "toggle", None, true),
+        "previous" => dispatch_transport(app, "previous", None, true),
+        "next" => dispatch_transport(app, "next", None, true),
         _ => {}
       }
     })
@@ -120,17 +175,16 @@ fn setup_system_tray(app: &tauri::App) {
         ..
       } = event
       {
-        let app = tray.app_handle();
-        if let Some(window) = app.get_webview_window("main") {
-          let _ = window.show();
-          let _ = window.set_focus();
-        }
+        show_main(tray.app_handle());
       }
     })
     .build(app);
 
   if let Err(error) = tray_result {
     eprintln!("[tray] unavailable: {error}");
+  } else {
+    #[cfg(windows)]
+    app.state::<tray::Tray>().registered();
   }
 }
 
@@ -151,7 +205,9 @@ pub fn run() {
     .on_page_load(move |webview, payload| {
       #[cfg(windows)]
       if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
-        if let Some(host) = webview.try_state::<playback::Host>() { host.reset(); }
+        if webview.try_state::<tray::Tray>().is_some_and(|t| t.attached()) {
+          if let Some(host) = webview.try_state::<playback::Host>() { host.reset(); }
+        }
       }
       if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Finished
         && payload.url().scheme() != "about"
@@ -163,13 +219,7 @@ pub fn run() {
         }
       }
     })
-    .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-      if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.unminimize();
-        let _ = window.set_focus();
-      }
-    }))
+    .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
     .plugin(tauri_plugin_opener::init())
     .manage(library::LibraryWatcherState::default())
     .manage(window_mode::CompactWindowState::default())
@@ -233,7 +283,10 @@ pub fn run() {
       app.manage(music_state);
       #[cfg(windows)]
       app.manage(playback::Host::default());
+      #[cfg(windows)]
+      app.manage(tray::Tray::default());
       music::start_feature_worker(app.handle().clone(), app.state::<music::MusicState>().inner().clone());
+      setup_transport(app);
       setup_system_tray(app);
 
       #[cfg(target_os = "windows")]
@@ -272,6 +325,10 @@ pub fn run() {
       playback::music_transport,
       #[cfg(windows)]
       playback::music_transport_status,
+      #[cfg(windows)]
+      tray::music_transport_detach,
+      #[cfg(windows)]
+      tray::music_transport_reconnect,
       #[cfg(windows)]
       playback::music_transport_spectrum,
       music::music_decode_beat_window,
@@ -396,6 +453,12 @@ pub fn run() {
       podcast::podcast_load_active_episode,
       podcast::podcast_save_active_episode,
     ])
-    .run(context)
-    .expect("error while running Zone");
+    .build(context)
+    .expect("error while building Zone")
+    .run(|app, event| {
+      #[cfg(windows)]
+      tray::on_event(app, &event);
+      #[cfg(not(windows))]
+      let _ = (app, event);
+    });
 }

@@ -41,6 +41,18 @@ export function useCollectionNavigation() {
     const surface = capture();
     commit(current => ({ ...current, animate: false, entries: current.entries.map((entry, i) => i === current.cursor ? { ...entry, surface } : entry) }));
   }, [capture, commit]);
+  const snapshot = useCallback((): CollectionHistory => {
+    const current = historyRef.current;
+    const surface = capture();
+    return { ...current, animate: false, entries: current.entries.map((entry, i) =>
+      i === current.cursor ? { ...entry, surface } : entry) };
+  }, [capture]);
+  const resume = useCallback((saved: CollectionHistory) => {
+    if (!saved.entries?.[saved.cursor] || saved.entries.length > 60) return;
+    lastFocus.current = saved.entries[saved.cursor].surface.focus;
+    historyRef.current = { ...saved, animate: false };
+    setHistory(historyRef.current);
+  }, []);
   const patch = useCallback((values: Partial<CollectionLocation>, animate?: boolean) => {
     commit(current => ({ ...current, animate: animate ?? current.animate,
       entries: current.entries.map((entry, i) => i === current.cursor ? { ...entry, ...values } : entry) }));
@@ -99,6 +111,6 @@ export function useCollectionNavigation() {
     if (target instanceof HTMLElement) lastFocus.current = target.closest<HTMLElement>("[data-collection-focus]")?.dataset.collectionFocus;
   }, []);
   return { history, location: history.entries[history.cursor], rootRef, open, openIndex, patch, remember, travel,
-    setPlaylistId, setQuery, restore, recordFocus };
+    setPlaylistId, setQuery, restore, recordFocus, snapshot, resume };
 }
 export type CollectionNavigation = ReturnType<typeof useCollectionNavigation>;

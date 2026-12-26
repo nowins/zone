@@ -6,7 +6,7 @@ import { SurfaceTransition } from "../motion/surfaceTransition";
 import { resolveSearchSurface } from "../utils/collectionSearch";
 import { useCollectionNavigation } from "./useCollectionNavigation";
 import type { CollectionEntityRef } from "../utils/collectionEntities";
-import type { CollectionLocation } from "../utils/collectionNavigation";
+import type { CollectionHistory, CollectionLocation } from "../utils/collectionNavigation";
 import type { PlaylistDialogState } from "../components/PlaylistDialog";
 import type {
   AppPage,
@@ -24,6 +24,15 @@ export type NowPlayingTargets = {
 };
 
 type NowPlayingFocus = { attribute: string; value: string; keyboard: boolean };
+
+type TrayScene = {
+  page: "quickplay" | "collection" | "nowPlaying";
+  previous: keyof typeof pageReturnLabels;
+  origin: NowPlayingFocus | null;
+  collection: CollectionHistory;
+  quickplay?: CollectionLocation["origin"];
+  stage?: { lyrics: boolean; queueVisible: boolean };
+};
 
 const pageReturnLabels = {
   quickplay: "返回首页",
@@ -52,6 +61,7 @@ export function useNavigation({
   nowPlayingTargetsRef,
 }: UseNavigationParams) {
   const previousPageRef = useRef<"quickplay" | "collection" | "podcasts" | "settings">("quickplay");
+  const resumedStage = useRef<TrayScene["stage"]>();
   const nowPlayingFocus = useRef<NowPlayingFocus | null>(null);
   const pendingNowPlayingFocus = useRef<"stage" | "origin" | null>(null);
   const pageRef = useRef<AppPage>("quickplay");
@@ -135,7 +145,7 @@ export function useNavigation({
     const target = [...document.querySelectorAll<HTMLElement>("[data-collection-focus]")]
       .find(node => node.dataset.collectionFocus === focus);
     (target?.matches('button,a[href],[tabindex]') ? target : target?.querySelector<HTMLElement>('button,a[href]'))?.focus({ preventScroll: true });
-  }, [page]);
+  }, [page, navigationRevision]);
 
   useEffect(() => {
     if (page !== "collection" || !focusSearchPendingRef.current) return;
@@ -157,6 +167,7 @@ export function useNavigation({
   function requestNavigation(next: AppPage, rememberCollection = true, animate = true) {
     const from = pageRef.current;
     if (next === from) return;
+    if (from === "nowPlaying") resumedStage.current = undefined;
     if (next !== "collection") focusSearchPendingRef.current = false;
     if (from === "collection" && rememberCollection) collection.remember();
     const transition = resolvePageTransition(from, next);
@@ -270,6 +281,42 @@ export function useNavigation({
     requestNavigation(previousPageRef.current);
   }
 
+  // In-process view state only. No track objects, paths or rendered media.
+  function snapshotScene() {
+    const page = pageRef.current;
+    if (page !== "quickplay" && page !== "collection" && page !== "nowPlaying") return null;
+    const stage = document.querySelector<HTMLElement>(".now-playing-stage");
+    const scene: TrayScene = {
+      page, previous: previousPageRef.current, origin: nowPlayingFocus.current,
+      collection: collection.snapshot(),
+      quickplay: page === "quickplay" ? {
+        page,
+        focus: document.activeElement?.closest<HTMLElement>("[data-collection-focus]")?.dataset.collectionFocus,
+        scrolls: [...document.querySelectorAll<HTMLElement>(".quickplay-viewport,.quick-section-scroll")]
+          .map(area => ({ top: area.scrollTop, left: area.scrollLeft })),
+      } : undefined,
+      stage: stage ? { lyrics: stage.classList.contains("lyrics-mode"), queueVisible: stage.dataset.queueVisible === "true" } : undefined,
+    };
+    return JSON.stringify(scene);
+  }
+
+  function resumeScene(value: string) {
+    try {
+      const scene = JSON.parse(value) as TrayScene;
+      if (!["quickplay", "collection", "nowPlaying"].includes(scene.page)) return;
+      collection.resume(scene.collection);
+      previousPageRef.current = scene.previous;
+      nowPlayingFocus.current = scene.origin;
+      resumedStage.current = scene.stage;
+      pendingReturn.current = scene.quickplay;
+      setQuickplayEntrance(false);
+      setNavigationRevision(revision => revision + 1);
+      requestNavigation(scene.page, false, false);
+    } catch {
+      // A view that cannot be restored must never interrupt the live device.
+    }
+  }
+
   return {
     query,
     searchMode,
@@ -287,6 +334,9 @@ export function useNavigation({
     navigationAnimated,
     quickplayEntrance,
     previousPageRef,
+    snapshotScene,
+    resumeScene,
+    resumedStage: resumedStage.current,
     nowPlayingBackLabel: pageReturnLabels[previousPageRef.current],
     returnFromNowPlaying,
     requestNavigation,

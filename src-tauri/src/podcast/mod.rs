@@ -136,6 +136,12 @@ pub struct PodcastState {
 }
 
 impl PodcastState {
+  #[cfg(windows)]
+  pub(crate) fn has_pending_transfer(&self) -> bool {
+    [&self.active_downloads, &self.active_refreshes].iter()
+      .any(|jobs| jobs.lock().map_or(true, |jobs| !jobs.is_empty()))
+  }
+
   pub fn initialize(app: &AppHandle) -> Result<Self, String> {
     let app_data_dir = app
       .path()

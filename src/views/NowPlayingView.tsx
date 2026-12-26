@@ -31,6 +31,7 @@ const IDLE_CHROME_DELAY = 5_000;
 const STAGE_ENTRANCE_MS = NOW_PLAYING_MOTION.nowStage;
 
 export function NowPlayingView({
+  initialSurface,
   collectionIndex,
   track,
   tracks,
@@ -58,6 +59,7 @@ export function NowPlayingView({
   onOpenArtist,
   onOpenAlbum,
 }: {
+  initialSurface?: { lyrics: boolean; queueVisible: boolean };
   track: Track | null;
   tracks: Track[];
   collectionIndex: CollectionIndex;
@@ -87,13 +89,13 @@ export function NowPlayingView({
 }) {
   const progress = usePlaybackPosition(position);
   const [chromeMode, setChromeMode] = useState<"active" | "immersive">("active");
-  const [surfaceMode, setSurfaceMode] = useState<"ambient" | "lyrics">("ambient");
+  const [surfaceMode, setSurfaceMode] = useState<"ambient" | "lyrics">(initialSurface?.lyrics ? "lyrics" : "ambient");
   const [keyboardSurfaceChange, setKeyboardSurfaceChange] = useState(false);
   const [wallRevealStarted, setWallRevealStarted] = useState(false);
   const [artistOpaque, setArtistOpaque] = useState(false);
   const isEntering = !useEntranceCompletion(wallRevealStarted, STAGE_ENTRANCE_MS);
   const [flipCoverActive, setFlipCoverActive] = useState(false);
-  const [queueVisible, setQueueVisible] = useState(true);
+  const [queueVisible, setQueueVisible] = useState(initialSurface?.queueVisible ?? true);
   const fullscreen = useNowPlayingFullscreen();
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [playlistNameDraft, setPlaylistNameDraft] = useState("正在播放");
@@ -324,6 +326,7 @@ export function NowPlayingView({
   return (
     <section
       ref={stageRef}
+      data-queue-visible={queueVisible}
       className={`now-playing-stage chrome-${chromeMode} ${isEntering ? "stage-entering" : ""} ${
         wallRevealStarted ? "wall-reveal-started" : ""
       } ${

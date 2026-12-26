@@ -5,7 +5,8 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import { MetroLoader } from "./components/MetroLoader";
 import { StartupView } from "./components/StartupView";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { emit } from "@tauri-apps/api/event";
+import { bindNative, listen } from "./app/nativeEvents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Titlebar } from "./components/Titlebar";
 import { useCompactMode } from "./hooks/useCompactMode";
@@ -39,6 +40,7 @@ import { normalizePlaylists } from "./utils/music";
 import { seedFromTracks } from "./utils/smartDj";
 import { customizeHomePin, homePinStateForPayload, moveHomePin, normalizeHomePins, setHomePinSize, shiftHomePin } from "./utils/homePins";
 import { useSystemMedia } from "./hooks/useSystemMedia";
+import { reconnectNative } from "./hooks/nativePlayback";
 import { useAppHotkeys } from "./hooks/useAppHotkeys";
 import { referenceForPayload, albumReference, artistReference, sameCollectionEntity, type CollectionEntityRef } from "./utils/collectionEntities";
 import { useNavigation, type NowPlayingTargets } from "./hooks/useNavigation";
@@ -147,6 +149,8 @@ export default function App() {
     nowPlayingBackLabel,
     returnFromNowPlaying,
     requestNavigation,
+    resumeScene,
+    resumedStage,
     clearCollectionSearch,
     setCollectionSearchQuery,
     navigatePage,
@@ -256,6 +260,8 @@ export default function App() {
     playNext,
     startSmartDj,
     restoreMusicPosition,
+    restoreNative,
+    finishWindowPlayback,
     getMusicPosition,
     dislikeSmartDjTrack,
     queueInsertMode,
@@ -495,6 +501,8 @@ export default function App() {
           repeat: snapshot.playback.repeat ?? "off",
           selectedPlaylistId,
         };
+        const live = await reconnectNative();
+        if (cancelled) return;
         musicPersistence.current = createMusicPersistence(playback, playlists, pins);
         libraryPersistenceReadyRef.current = true;
         setLibraryPersistenceReady(true);
@@ -503,20 +511,31 @@ export default function App() {
 
         setFolders(snapshot.folders ?? []);
         setTracks(snapshot.tracks ?? []);
-        restoreMusicPosition(playback.activeTrackId, playback.positionSeconds);
-        setActiveTrackId(playback.activeTrackId);
-        setQueue(playback.queue);
-        setPlayHistory(playback.playHistory);
+        if (live) {
+          podcastTransport.cancelPodcastSessionRestore();
+          restoreNative(live.source);
+        } else {
+          restoreMusicPosition(playback.activeTrackId, playback.positionSeconds);
+          setActiveTrackId(playback.activeTrackId);
+          setQueue(playback.queue);
+          setPlayHistory(playback.playHistory);
+          setVolume(playback.volume);
+          setShuffle(playback.shuffle);
+          setRepeat(playback.repeat);
+        }
         setTrackActivity(snapshot.trackActivity ?? {});
-        setVolume(playback.volume);
-        setShuffle(playback.shuffle);
-        setRepeat(playback.repeat);
         setPlaylists(playlists);
         setSelectedPlaylistId(selectedPlaylistId);
+        if (live) resumeScene(live.scene);
         setHomePins(pins);
         setNeedsMetadataRefresh(false);
       } catch (error) {
         if (cancelled) return;
+        if ("__ZONE_RESUME__" in window) {
+          // An active host must never compete with a cold legacy restore.
+          setLibraryRestoreFailed(true);
+          return;
+        }
         let recoveredLegacy = libraryDegraded;
         if (import.meta.env.DEV) console.warn("[library] restore failed", error);
         // Fallback to legacy localStorage if DB path is unavailable.
@@ -754,6 +773,22 @@ export default function App() {
     if (activePodcastEpisode) playNextPodcastEpisode();
     else move(1);
   });
+  const onTrayQuit = useEvent(async () => {
+    try {
+      const pending: Promise<unknown>[] = [finishWindowPlayback()];
+      const persistence = musicPersistence.current;
+      if (persistence && libraryPersistenceReadyRef.current && !clearingLibraryRef.current) {
+        pending.push(
+          ...pendingMusicWritesRef.current,
+          persistence.playback(playbackSnapshot()), persistence.playlists(playlists), persistence.pins(homePins),
+        );
+      }
+      const results = await Promise.allSettled(pending);
+      await emit("zone://tray-flushed", results.every(result => result.status === "fulfilled"));
+    } catch {
+      await emit("zone://tray-flushed", false).catch(() => {});
+    }
+  });
 
   useEffect(() => {
     const unlisteners: Array<() => void> = [];
@@ -764,6 +799,7 @@ export default function App() {
           ["zone://tray-toggle", onTrayToggle],
           ["zone://tray-previous", onTrayPrevious],
           ["zone://tray-next", onTrayNext],
+          ["zone://tray-quit", onTrayQuit],
         ];
         for (const [eventName, handler] of pairs) {
           const unlisten = await listen(eventName, handler);
@@ -782,7 +818,7 @@ export default function App() {
       cancelled = true;
       for (const unlisten of unlisteners) unlisten();
     };
-  }, [onTrayToggle, onTrayPrevious, onTrayNext]);
+  }, [onTrayToggle, onTrayPrevious, onTrayNext, onTrayQuit]);
 
 
   useEffect(() => {
@@ -797,8 +833,7 @@ export default function App() {
         cancelled = true;
       };
     }
-    void appWindow
-      .onCloseRequested(async (event) => {
+    void bindNative(() => appWindow.onCloseRequested(async (event) => {
         // Must prevent immediately; async work happens after.
         event.preventDefault();
         try {
@@ -812,7 +847,7 @@ export default function App() {
             await appWindow.close();
           }
         }
-      })
+      }))
       .then((stop) => {
         if (cancelled) stop();
         else unlisten = stop;
@@ -848,6 +883,7 @@ export default function App() {
   }, startupReady);
 
   useSystemMedia({
+    ready: startupReady,
     media: systemMediaItem,
     isPlaying,
     canPrevious: activePodcastEpisode ? true : canMovePrevious,
@@ -1270,6 +1306,7 @@ export default function App() {
             /></Suspense>
           ) : (
             <NowPlayingView
+              initialSurface={resumedStage}
               collectionIndex={collectionIndex}
               track={activeTrack}
               tracks={tracks}

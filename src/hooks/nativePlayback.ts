@@ -8,7 +8,7 @@ export type NativeProgram = {
   repeat: RepeatMode;
   adaptivePrevious: boolean;
   history: string[];
-  radio: boolean;
+  radio: string | null;
 };
 
 type Continuation = {
@@ -24,13 +24,48 @@ export type Status = {
   id: string;
   key: string;
   revision: number;
+  sequence?: number;
   duration: number;
   position: number;
+  volume?: number;
   playing: boolean;
   managed?: boolean;
-  event: "position" | "ended" | "device" | "error" | "track" | "fallback" | "stopped";
-  change?: { history: string[]; shuffled?: string[]; continuing?: Continuation };
+  event: "position" | "ended" | "device" | "error" | "track" | "fallback" | "stopped" | "transport";
+  change?: {
+    history: string[];
+    shuffled?: string[];
+    continuing?: Continuation;
+    refill?: { session: string; departed: string | null; skip: boolean };
+  };
 };
+
+type Attachment = {
+  lease: string;
+  state: Status;
+  queue: string[];
+  repeat: RepeatMode;
+  adaptivePrevious: boolean;
+};
+
+export type NativeConnection = Attachment & {
+  events: Channel<Status>;
+  pending: Status[];
+};
+
+// The host swaps the listener and captures the clock under the same lock.
+// Events may overtake the IPC response, including an end at the track boundary.
+export async function reconnectNative() {
+  if (!nativeMusicAvailable() || !("__ZONE_RESUME__" in window)) return null;
+  const events = new Channel<Status>();
+  const pending: Status[] = [];
+  events.onmessage = event => {
+    if (event.event === "position" && pending[pending.length - 1]?.event === "position") pending.pop();
+    pending.push(event);
+  };
+  const result = await invoke<{ source: Attachment; scene: string } | null>("music_transport_reconnect", { events });
+  if (!result) return null;
+  return { scene: result.scene, source: { ...result.source, events, pending } };
+}
 
 type Callbacks = {
   loaded(duration: number): number;
@@ -118,6 +153,7 @@ export class NativePlayback {
   private position = 0;
   private received = 0;
   private revision = -1;
+  private sequence = 0;
   private seeking = 0;
   private closed = false;
   private failed = false;
@@ -133,12 +169,30 @@ export class NativePlayback {
     previous: NativeRelease | null,
     private callbacks: Callbacks,
     program?: NativeProgram,
+    connection?: NativeConnection,
   ) {
+    if (connection) {
+      const { state, pending, events } = connection;
+      this.lease = connection.lease;
+      this.key = state.key;
+      this.sequence = state.sequence ?? 0;
+      this.loaded = this.managed = true;
+      this.paused = !state.playing;
+      this.apply(state);
+      this.tail = Promise.resolve().then(() => {
+        if (this.closed) return;
+        events.onmessage = event => this.receive(event);
+        if (state.event === "fallback") this.receive({ ...state, sequence: undefined });
+        for (const event of pending.splice(0)) this.receive(event);
+      });
+      return;
+    }
     if (previous) previous.successor = this;
     this.tail = (previous?.done ?? Promise.resolve()).then(async () => {
       if (this.closed) return;
       const events = new Channel<Status>();
-      events.onmessage = event => this.receive(event);
+      const pending: Status[] = [];
+      events.onmessage = event => pending.push(event);
       const state = await invoke<Status>("music_transport_load", {
         key: this.key, previousKey: this.previousKey, previousLease: this.previousLease,
         trackId: id, volume, events, program,
@@ -149,6 +203,8 @@ export class NativePlayback {
       this.apply(state);
       const start = callbacks.loaded(state.duration);
       if (start && !this.seeking) await this.command({ kind: "seek", value: start });
+      events.onmessage = event => this.receive(event);
+      for (const event of pending) this.receive(event);
     }).catch(() => this.fail());
   }
 
@@ -183,6 +239,18 @@ export class NativePlayback {
 
   private receive(event: Status) {
     if (this.closed || this.failed) return;
+    if (event.sequence) {
+      if (event.sequence <= this.sequence) return;
+      this.sequence = event.sequence;
+    }
+    if (this.managed && event.event === "transport") {
+      if (event.key !== this.key || event.id !== this.id || event.revision < this.revision) return;
+      this.seeking = 0;
+      this.paused = !event.playing;
+      this.apply(event);
+      this.callbacks.track(event);
+      return;
+    }
     if (this.managed && (event.event === "track" || event.event === "fallback")) {
       if (event.key === this.key && event.revision < this.revision) return;
       const same = event.id === this.id;
@@ -204,6 +272,7 @@ export class NativePlayback {
       this.paused = true;
       this.seeking = 0;
       this.apply(event);
+      if (event.change?.refill) this.callbacks.track(event);
       this.callbacks.stopped(event.position, event.duration);
       if (event.event === "ended") this.callbacks.ended();
       return;
@@ -251,6 +320,13 @@ export class NativePlayback {
   }
 
   get currentTime() { return this.position; }
+  async releaseView(scene: string) {
+    await this.tail;
+    if (this.closed || this.failed || !this.managed || this.paused || this.seeking || this.fallback) return false;
+    return invoke<boolean>("music_transport_detach", {
+      key: this.key, lease: this.lease, revision: this.revision, scene,
+    });
+  }
   set currentTime(value: number) {
     this.position = value;
     const seek = ++this.seeking;

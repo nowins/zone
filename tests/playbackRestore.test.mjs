@@ -286,6 +286,16 @@ test("a managed queue changes source without reloading, double counting or losin
     assert.deepEqual(history, ["two", "one"]);
     assert.deepEqual(analyses, ["one", "two"]);
     assert.deepEqual(actions, ["load", "play", "next"]);
+    await act(async () => events.onmessage({ ...live, event: "transport", sequence: 4, revision: 2,
+      playing: false, position: 22, change: { history } }));
+    assert.equal(controls.isPlaying, false);
+    assert.equal(controls.progress, 22);
+    await act(async () => events.onmessage({ ...retired, event: "track", sequence: 3, change: { history: ["one"] } }));
+    assert.equal(controls.activeTrack.id, "two", "an older change from another key is ignored");
+    live.revision = 3;
+    await act(async () => events.onmessage({ ...live, event: "transport", sequence: 5, position: 23, change: { history } }));
+    assert.equal(controls.isPlaying, true);
+    assert.equal(controls.progress, 23);
     await act(async () => events.onmessage({ ...live, event: "fallback", playing: false, position: 24,
       change: { history, continuing: { sessionId: "native-listen", startPosition: 0, durationHint: 120,
         maxProgress: 24, listenedMs: 18300, source: "queue" } } }));
@@ -297,6 +307,75 @@ test("a managed queue changes source without reloading, double counting or losin
     assert.deepEqual(starts, [], "the controller already started both listens");
     await act(async () => controls.handleLoadedMetadata(audio));
     assert.equal(audio.currentTime, 24);
+  } finally {
+    await act(async () => root.unmount()); dom.window.close();
+    for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+  }
+});
+
+test("reconnect keeps a shuffled live session, drains in-flight events and rotates the view lease", async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: "https://zone.test" });
+  Object.defineProperty(dom.window.navigator, "platform", { value: "Win32" });
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT: true });
+  const noop = () => {};
+  const audio = { paused: true, src: "", load: noop, pause: noop, removeAttribute: noop, hasAttribute: () => false };
+  const engine = { cancelBeatAnalysis: noop, resumeAudioGraph: noop, preAnalyzeBeatGrid: noop,
+    publishIdleBeatFrame: noop, publishPodcastVisualizerReset: noop, visualizerUnavailableRef: {}, realtimeBeatRef: {}, offlineBeatGridRef: {}, beatFrameRef: {} };
+  const events = {}, actions = [], radios = [], programs = [];
+  const state = { id: "one", key: "same-source", playing: true, duration: 140, volume: .4, position: 37, revision: 4,
+    managed: true, event: "track", sequence: 20, change: { history: ["one","two"], shuffled: ["two", "one"] } };
+  window.__TAURI_INTERNALS__ = { invoke: async (name, args) => {
+    if (name === "music_upsert_radio_session") radios.push(args.session);
+    if (name === "music_transport" && args.action.kind === "configure") programs.push(args.action.value);
+    if (name === "music_transport" || name === "music_transport_load") {
+      actions.push([args.action?.kind ?? "load", args.lease]);
+    }
+  } };
+  let controls, hydrate;
+  function Fixture() {
+    const [activeTrackId, setActiveTrackId] = useState(null), [queue, setQueue] = useState([]);
+    const [library, setLibrary] = useState([]), [playHistory, setPlayHistory] = useState([]);
+    controls = usePlaybackControls({ audioRef: { current: audio }, playbackSessionRef: {current: null}, audioEngineRef: { current: engine },
+      showActionNotice: noop, tracks: library, restored: true, setTrackActivity: noop, activeTrackId, setActiveTrackId, queue, setQueue, playHistory, setPlayHistory,
+      podcast: { activePodcastEpisode: null, podcastSessionHydrated: true, setPodcastPlaybackStatus: noop, cancelPendingAutofill: noop,
+        cancelPendingPodcastAutofill: noop, cancelPodcastSessionRestore: noop, flushPodcastProgress: noop } });
+    hydrate = () => {
+      setLibrary(tracks);
+      controls.restoreNative({ state, events, pending: [
+        { ...state, sequence: 19, position: 1, event: "position" },
+        { ...state, sequence: 21, position: 37.5, event: "position" },
+      ], lease: "new-view", queue: ["one", "two"], adaptivePrevious: true, repeat: "off" });
+    };
+    return null;
+  }
+  const root = createRoot(document.getElementById("root"));
+  try {
+    await act(async () => root.render(React.createElement(React.StrictMode, null, React.createElement(Fixture))));
+    await act(async () => hydrate());
+    assert.equal(controls.isPlaying, true);
+    assert.equal(controls.getMusicPosition(), 37.5);
+    assert.equal(controls.volume, .4);
+    assert.deepEqual(controls.playbackQueueIds, ["two","one"], "the current song stays second");
+    assert.deepEqual(actions, []);
+    await act(async () => events.onmessage({ ...state, sequence: 22, playing: false, position: 38, event: "transport" }));
+    assert.equal(controls.isPlaying, false);
+    await act(async () => controls.move(-1));
+    assert.deepEqual(actions, [["previous", "new-view"]]);
+    await act(async () => controls.startSmartDj({ kind:"track", id:"one", label:"一", tracks:[tracks[0]] }));
+    const sessionId = radios[0].id;
+    assert.equal(programs.at(-1).radio, sessionId);
+    await act(async () => controls.move(1));
+    assert.equal(actions.at(-1)[0], "next", "the same native cursor advances a recommendation queue");
+    const advanced = { ...state, key:"next", id:"two", position:.2, event:"track" };
+    const refill = session => ({ history:["two","one"], refill: {session, departed:"one", skip:true} });
+    await act(async () => events.onmessage({ ...advanced, sequence:23, change:refill("expired") }));
+    assert.equal(radios.length,1,"a stale provider response must not change the session");
+    await act(async () => events.onmessage({ ...advanced, sequence:24, event:"transport", change:refill(sessionId) }));
+    assert.equal(radios.length,2);
+    assert.deepEqual(radios[1].bannedIds,["one"]);
+    assert.equal(radios[1].queuedIds[0],"two");
+    assert.equal(controls.activeTrack.id,"two");
+    assert.equal(actions.filter(([op])=>op==="load").length,0);
   } finally {
     await act(async () => root.unmount()); dom.window.close();
     for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];

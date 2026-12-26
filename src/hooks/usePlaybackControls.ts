@@ -1,6 +1,6 @@
 import { cancelPodcastNetworkRequest, newPodcastNetworkRequestId, podcastProtocolRequestUrl } from "../utils/podcastNetwork.js";
 import { recordDiagnostic } from "../utils/diagnostics";
-import { NativePlayback, nativeMusicAvailable, type NativeRelease, type Status } from "./nativePlayback";
+import { NativePlayback, nativeMusicAvailable, type NativeConnection, type NativeRelease, type Status } from "./nativePlayback";
 import { usePodcastRecovery } from "./usePodcastRecovery";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -208,6 +208,8 @@ export function usePlaybackControls({
 
   const analysisSourceRef = useRef<string | null>(null);
   const nativeRef = useRef<NativePlayback | null>(null);
+  const connectionRef = useRef<NativeConnection | null>(null);
+  const restoredOrderRef = useRef<string[] | null>(null);
   const releaseRef = useRef<NativeRelease | null>(null);
   const live = useRef({ handleTimeUpdate, onEnded, acceptNativeTrack });
   live.current = { handleTimeUpdate, onEnded, acceptNativeTrack };
@@ -294,7 +296,7 @@ export function usePlaybackControls({
   function nativeProgram() {
     return {
       queue: baseQueueIds, shuffled: shuffle ? playbackQueueIds : null, repeat, adaptivePrevious,
-      history: playHistory, radio: Boolean(smartDjSessionRef.current),
+      history: playHistory, radio: smartDjSessionRef.current?.id ?? null,
     };
   }
 
@@ -312,6 +314,10 @@ export function usePlaybackControls({
     if (state.change) {
       setPlayHistory(state.change.history);
       if (state.change.shuffled) setShuffleOrder(state.change.shuffled);
+      const refill = state.change.refill;
+      if (refill && smartDjSessionRef.current?.id === refill.session) {
+        maintainSmartDjAfterMove(refill.skip ? "user" : "ended", refill.departed, state.id);
+      }
       const ongoing = state.change.continuing;
       if (fallback && same && ongoing) {
         // The element continues the same listen. Its eventual end is deduplicated by ID.
@@ -324,6 +330,11 @@ export function usePlaybackControls({
     setProgress(state.position);
     setDuration(state.duration);
     setIsPlaying(state.playing);
+    if (state.event === "transport" && same && state.playing && activeTrack &&
+        analysisSourceRef.current !== activePlaybackSourceKey) {
+      analysisSourceRef.current = activePlaybackSourceKey;
+      void audioEngineRef.current?.preAnalyzeBeatGrid(activeTrack);
+    }
   }
 
   const activePlaybackIndex = useMemo(() => playbackQueueIds.indexOf(activeTrackId ?? ""),
@@ -351,6 +362,9 @@ export function usePlaybackControls({
   }, [restored, tracks]);
 
   useEffect(() => {
+    const order = restoredOrderRef.current;
+    restoredOrderRef.current = null;
+    if (shuffle && order && haveSameQueueItems(order, baseQueueIds)) return;
     if (!shuffle) {
       setShuffleOrder([]);
       return;
@@ -499,6 +513,8 @@ export function usePlaybackControls({
     const playAttempt = beginPlayAttempt();
     activeAudioSourceKeyRef.current = sourceKey;
     const existing = nativeRef.current;
+    const connection = activePlayback?.kind === "music" && connectionRef.current?.state.id === activePlayback.track.id
+      ? connectionRef.current : undefined;
     const adopting = existing && activePlayback?.kind === "music" && existing.id === activePlayback.track.id;
     const compatible = adopting && existing.fallback;
     if (existing && (!adopting || compatible)) retireNative();
@@ -616,7 +632,11 @@ export function usePlaybackControls({
         },
       };
       const source = adopting ? existing : new NativePlayback(activePlayback.track.id, volume,
-        releaseRef.current, callbacks, persistenceReadyRef.current ? nativeProgram() : undefined);
+        releaseRef.current, callbacks, persistenceReadyRef.current ? nativeProgram() : undefined, connection);
+      if (connection) {
+        connectionRef.current = null;
+        setDuration(source.duration);
+      }
       if (adopting) {
         source.rebind(callbacks);
         setDuration(source.duration);
@@ -637,9 +657,10 @@ export function usePlaybackControls({
       cancelSourceRequest();
     };
 
-    if (adopting && !compatible) {
-      setIsPlaying(!existing.paused);
-      if (!existing.paused && activePlayback.kind === "music") {
+    if ((adopting && !compatible) || connection) {
+      const playing = nativeRef.current?.paused === false;
+      setIsPlaying(playing);
+      if (playing && activePlayback.kind === "music") {
         analysisSourceRef.current = sourceKey;
         void audioEngineRef.current?.preAnalyzeBeatGrid(activePlayback.track);
       }
@@ -812,6 +833,7 @@ export function usePlaybackControls({
     smartDjVectors.current = undefined;
     const current = smartDjSessionRef.current;
     smartDjSessionRef.current = null;
+    if (current) nativeRef.current?.configure(nativeProgram());
     if (persistenceReadyRef.current && options?.persistStop !== false) {
       void musicStopRadioSession(current?.id ?? null).catch((error) => {
         if (import.meta.env.DEV) console.warn("[smartdj] stop session failed", error);
@@ -847,7 +869,7 @@ export function usePlaybackControls({
     return true;
   }
 
-  function maintainSmartDjAfterMove(reason: "user" | "ended", skippedTrackId: string | null) {
+  function maintainSmartDjAfterMove(reason: "user" | "ended", skippedTrackId: string | null, cursor = activeTrackId) {
     const session = smartDjSessionRef.current;
     if (!session || session.status === "stopped") return;
     const context = smartDjContext();
@@ -860,15 +882,15 @@ export function usePlaybackControls({
     nextSession = syncSmartDjSessionWithQueue(
       nextSession,
       queue.length > 0 ? queue : playbackQueueIds,
-      activeTrackId,
+      cursor,
       context,
     );
     // Append only newly suggested upcoming tracks, keep current queue head stable.
     const trackMap = new Map(context.tracks.map((track) => [track.id, track]));
-    const upcoming = nextSession.queuedIds.filter((id) => id !== activeTrackId);
+    const upcoming = nextSession.queuedIds.filter((id) => id !== cursor);
     setQueue((current) => {
       const base = current.length > 0 ? current : playbackQueueIds;
-      const activeIndex = activeTrackId ? base.indexOf(activeTrackId) : -1;
+      const activeIndex = cursor ? base.indexOf(cursor) : -1;
       const head = activeIndex >= 0 ? base.slice(0, activeIndex + 1) : base;
       const merged = [...head];
       for (const id of upcoming) {
@@ -959,7 +981,7 @@ export function usePlaybackControls({
     const durationMs = Math.round((session.durationHint ?? duration ?? 0) * 1000);
     const persisted = persistedMusicSessionIdsRef.current.delete(session.sessionId);
     if (!persistenceReadyRef.current || !persisted) return;
-    void musicSessionEnd({
+    return musicSessionEnd({
       sessionId: session.sessionId,
       trackId: session.trackId,
       startPositionMs: Math.round(session.startPosition * 1000),
@@ -984,6 +1006,7 @@ export function usePlaybackControls({
       }
     }).catch((error) => {
       if (import.meta.env.DEV) console.warn("[stats] session end failed", error);
+      if (outcome === "stopped") throw error;
     });
   }
 
@@ -1053,7 +1076,7 @@ export function usePlaybackControls({
     cancelPodcastSessionRestore();
     if (activePodcastEpisode) return { kind: "boundary" };
     if (baseQueueIds.length === 0) return { kind: "empty" };
-    if (nativeRef.current?.managed && !smartDjSessionRef.current && reason === "user") {
+    if (nativeRef.current?.managed && reason === "user") {
       musicPlaybackIntentRef.current = true;
       nativeRef.current.advance(delta === 1 ? "next" : "previous");
       return;
@@ -1087,7 +1110,7 @@ export function usePlaybackControls({
       setActiveTrackId(result.trackId);
       if (smartDjSessionRef.current) {
         // Defer maintenance until state settles.
-        window.setTimeout(() => maintainSmartDjAfterMove(reason, reason === "user" ? skippedTrackId : skippedTrackId), 0);
+        window.setTimeout(() => maintainSmartDjAfterMove(reason, skippedTrackId, result.trackId), 0);
       }
     }
     if ((result.kind === "boundary" || result.kind === "empty") && smartDjSessionRef.current) {
@@ -1311,11 +1334,49 @@ export function usePlaybackControls({
     musicPositionRef.current = restored;
   }
 
+  function restoreNative(connection: NativeConnection) {
+    const { state, queue, repeat, adaptivePrevious } = connection;
+    const order = state.change?.shuffled;
+    connectionRef.current = connection;
+    restoredOrderRef.current = order ?? null;
+    musicPlaybackIntentRef.current = state.playing || state.event === "fallback";
+    pendingMusicResumeRef.current = null;
+    musicPositionRef.current = { trackId: state.id, position: state.position };
+    setActiveTrackId(state.id);
+    setQueue(queue);
+    setPlayHistory(state.change?.history ?? []);
+    setShuffle(Boolean(order));
+    setShuffleOrder(order ?? []);
+    setRepeat(repeat);
+    setAdaptivePrevious(adaptivePrevious);
+    setVolume(state.volume ?? 0.8);
+    setProgress(state.position);
+    setDuration(state.duration);
+    setIsPlaying(state.playing);
+  }
+
   function getMusicPosition() {
     return musicPositionRef.current?.trackId === activeTrackId ? musicPositionRef.current.position : 0;
   }
 
+  async function finishWindowPlayback() {
+    if (nativeRef.current?.managed) return;
+    const episode = activePodcastEpisodeRef.current;
+    const session = playbackSessionRef.current;
+    const audio = audioRef.current;
+    if (!episode && session && !session.finalized && session.trackId === activeTrackId &&
+        audio && audio.readyState >= 1 && Number.isFinite(audio.currentTime)) {
+      session.maxProgress = Math.max(session.maxProgress, audio.currentTime);
+      musicPositionRef.current = { trackId: session.trackId, position: audio.currentTime };
+    }
+    beginPlayAttempt();
+    audio?.pause();
+    if (episode) await flushPodcastProgress();
+    else if (session) await finalizeSession(session, "stopped");
+  }
+
   return {
+    finishWindowPlayback,
     nativeRef,
     currentMedia,
     isPlaying,
@@ -1344,6 +1405,7 @@ export function usePlaybackControls({
     startSmartDj,
     clearSmartDjSession,
     restoreMusicPosition,
+    restoreNative,
     getMusicPosition,
     dislikeSmartDjTrack,
     getIsSmartDjActive: () => Boolean(smartDjSessionRef.current && smartDjSessionRef.current.status === "playing"),

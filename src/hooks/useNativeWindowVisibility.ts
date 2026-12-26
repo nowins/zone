@@ -1,13 +1,19 @@
 import { useEffect } from "react";
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { listen } from "../app/nativeEvents";
 import { WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 
 const WINDOW_CHANGED = "zone-window-changed";
+export const TRAY_REQUESTED = "zone-close-to-tray";
 const IDLE_MEMORY_DELAY_MS = 15_000;
 
 export function refreshWindowVisibility() {
   window.dispatchEvent(new window.Event(WINDOW_CHANGED));
+}
+
+export function closedToTray() {
+  refreshWindowVisibility();
+  window.dispatchEvent(new window.Event(TRAY_REQUESTED));
 }
 
 /** WebView2 may remain document-visible when its native window is hidden. */
