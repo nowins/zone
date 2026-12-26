@@ -28,6 +28,13 @@ export async function checkMosaicFrames({ command, report }) {
     assert.ok(stats.full.every(draws => draws > 1));
     assert.ok(stats.passes.some((draws, i) => draws > 1 && draws < stats.full[i]), 'A turn must repaint a subset of the wall.');
     assert.equal(stats.entrance.length, 11);
+    if (stats.version === 2) {
+      assert.deepEqual(stats.format.bits, [8, 0, 0, 0]);
+      assert.deepEqual(stats.format.reference, [8, 8, 8, 8]);
+      assert.equal(stats.format.frames, stats.frames + stats.entrance.length);
+      assert.equal(stats.format.unlit, 0, 'Every reference wall pixel must be opaque and match the single channel.');
+      assert.equal(stats.format.lit, 0, 'Every RGBA output pixel must match the full-color control.');
+    }
     assert.ok(stats.entrance.every(f => f.compared > 0 && f.wall === 0 && f.lit === 0), 'Entry must match the uncropped full grid.');
     assert.ok(stats.entrance.every(f => f.draws <= f.full) && stats.entrance.some(f => f.draws < f.full / 2),
       'Settled faces stay in place while the last groups reveal.');

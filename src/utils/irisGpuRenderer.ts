@@ -178,14 +178,14 @@ vec4 lightField(vec4 image) {
   return vec4(field, 800.0 / 1050.0 + uHighlight1.a * first + uHighlight2.a * second + uPrimary.a);
 }`;
 
-const WALL_SHADER = `
+const wallShader = (mono: boolean) => `
 precision highp float;
 varying vec2 vUv;
 uniform sampler2D uImage;
 uniform float uOpacity;
 ${LIGHTING_FUNCTIONS}
 void main() {
-  vec4 destination = texture2D(uImage, vUv);
+  vec4 destination = texture2D(uImage, vUv)${mono ? ".rrra" : ""};
   vec4 field = lightField(vec4(1.0));
   vec3 lit = overlayColor(destination.rgb, field.rgb);
   gl_FragColor = vec4(mix(destination.rgb, lit, clamp(field.a * uOpacity, 0.0, 1.0)), destination.a);
@@ -231,9 +231,9 @@ void main() {
   gl_FragColor = vec4(color, glyph.a * uOpacity);
 }`;
 
-/** A bounded media renderer; it has no clock and performs no GPU readback. */
 type IrisScene = "wall" | "artist" | "both";
 
+/** A bounded media renderer; it has no clock and performs no GPU readback. */
 export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX_TEXTURES, scene: IrisScene = "both"): IrisGpuRenderer | null {
   const canvas = ownerDocument.createElement("canvas");
   let gl: Gl | null = null;
@@ -278,7 +278,10 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
   let disposed = false, lost = false, started = false;
   let frame: IrisFrame = { width: 1, height: 1, rasterScale: 1, dpiScale: 1 };
   let raster: IrisRasterSize = { width: 1, height: 1, rasterScale: 1 };
-  let targetAllocated = false;
+  // Only the opaque unlit wall has three identical channels and constant
+  // destination alpha. Decoded artwork and the final light pass stay RGBA.
+  let mono = version2 && scene === "wall" ? context as WebGL2RenderingContext : null;
+  let storage: "r8" | "rgba" | null = null;
   const maximumEdge = Math.min(context.getParameter(context.MAX_TEXTURE_SIZE) as number,
     context.getParameter(context.MAX_RENDERBUFFER_SIZE) as number);
   const textures = new Map<IrisMediaImage, WebGLTexture>();
@@ -328,7 +331,7 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
 
   const wall = scene !== "artist", artist = scene !== "wall";
   const coverProgram = wall && compileProgram(COVER_SHADER);
-  const wallProgram = wall && compileProgram(WALL_SHADER);
+  const wallProgram = wall && compileProgram(wallShader(!!mono));
   const photoProgram = artist && compileProgram(PHOTO_SHADER);
   const copyProgram = artist && compileProgram(COPY_SHADER);
   const textProgram = artist && compileProgram(TEXT_SHADER);
@@ -345,6 +348,15 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
   context.disable(context.DEPTH_TEST); context.disable(context.CULL_FACE); context.disable(context.DITHER);
 
   function available() { return !disposed && !lost && !context.isContextLost(); }
+  function allocateTarget(next: IrisRasterSize, red: WebGL2RenderingContext | null): boolean {
+    context.bindTexture(context.TEXTURE_2D, targetTexture);
+    setTextureParameters(context);
+    context.texImage2D(context.TEXTURE_2D, 0, red?.R8 ?? context.RGBA, next.width, next.height, 0,
+      red?.RED ?? context.RGBA, context.UNSIGNED_BYTE, null);
+    if (context.getError() !== context.NO_ERROR) return false;
+    context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT0, context.TEXTURE_2D, targetTexture, 0);
+    return context.checkFramebufferStatus(context.FRAMEBUFFER) === context.FRAMEBUFFER_COMPLETE;
+  }
   function location(program: Program, name: string) {
     if (!program.uniforms.has(name)) program.uniforms.set(name, context.getUniformLocation(program.program, name));
     return program.uniforms.get(name) ?? null;
@@ -432,22 +444,25 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
       try {
         positive(nextFrame.dpiScale);
         const nextRaster = irisBoundedRasterSize(nextFrame.width, nextFrame.height, nextFrame.rasterScale, maximumEdge);
-        if ((clip || clears) && (!targetAllocated || nextRaster.width !== raster.width || nextRaster.height !== raster.height)) return false;
+        const red = nextFrame.transparent ? null : mono;
+        const allocate = storage !== (red ? "r8" : "rgba") || nextRaster.width !== raster.width || nextRaster.height !== raster.height;
+        if ((clip || clears) && allocate) return false;
         frame = { ...nextFrame };
         if (canvas.width !== nextRaster.width || canvas.height !== nextRaster.height) {
           canvas.width = nextRaster.width; canvas.height = nextRaster.height;
         }
-        // Allocate on the first frame or a genuine size change, never per draw.
-        if (raster.width !== nextRaster.width || raster.height !== nextRaster.height || !targetAllocated) {
-          context.bindTexture(context.TEXTURE_2D, targetTexture); setTextureParameters(context);
-          context.texImage2D(context.TEXTURE_2D, 0, context.RGBA, nextRaster.width, nextRaster.height, 0,
-            context.RGBA, context.UNSIGNED_BYTE, null);
-          targetAllocated = true;
+        context.bindFramebuffer(context.FRAMEBUFFER, framebuffer);
+        if (allocate) {
+          storage = null;
+          if (allocateTarget(nextRaster, red)) storage = red ? "r8" : "rgba";
+          else {
+            if (!red || !available()) return false;
+            mono = null;
+            if (!allocateTarget(nextRaster, null)) return false;
+            storage = "rgba";
+          }
         }
         raster = nextRaster;
-        context.bindFramebuffer(context.FRAMEBUFFER, framebuffer);
-        context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT0, context.TEXTURE_2D, targetTexture, 0);
-        if (context.checkFramebufferStatus(context.FRAMEBUFFER) !== context.FRAMEBUFFER_COMPLETE) return false;
         context.viewport(0, 0, raster.width, raster.height); context.disable(context.BLEND);
         if (nextFrame.transparent) context.clearColor(0, 0, 0, 0);
         else context.clearColor(3 / 255, 3 / 255, 3 / 255, 1);

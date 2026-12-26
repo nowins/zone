@@ -104,6 +104,52 @@ test("an unavailable or rejected browser context returns null for the existing C
   assert.equal(createIrisGpuRenderer({ createElement() { return { getContext() { throw new Error("GPU policy disabled"); } }; } }), null);
 });
 
+test("only an opaque WebGL 2 wall stores its unlit image in a single 8-bit channel", () => {
+  const size = { width: 1180, height: 760, rasterScale: 2, dpiScale: 2 };
+  for (const [version2, scene, transparent, compact] of [
+    [true, "wall", false, true], [true, "wall", true, false], [true, "artist", true, false],
+    [true, "both", false, false], [false, "wall", false, false],
+  ]) {
+    const { document, calls, gl } = recordingGpu(version2);
+    const renderer = createIrisGpuRenderer(document, 40, scene);
+    const storage = () => calls.filter(c => c.name === "texImage2D" && c.args.length === 9);
+    assert.ok(renderer.begin({ ...size, transparent }));
+    const format = compact ? gl.R8 : gl.RGBA;
+    assert.deepEqual(storage()[0].args.slice(2), [format, 2360, 1520, 0, compact ? gl.RED : gl.RGBA, gl.UNSIGNED_BYTE, null]);
+    assert.ok(renderer.begin({ ...size, transparent }));
+    assert.equal(storage().length, 1);
+    if (compact) {
+      assert.ok(!renderer.begin({...size, transparent: true}, { x: 0, y: 0, width: 18, height: 21 }));
+      assert.ok(renderer.begin({...size, transparent: true}));
+      assert.equal(storage().at(-1).args[2], gl.RGBA);
+      assert.ok(renderer.begin(size));
+      assert.equal(storage().at(-1).args[2], gl.R8);
+    }
+    renderer.dispose();
+  }
+});
+
+test("a driver rejecting R8 retries RGBA once and never relies on an incomplete target", () => {
+  const size = { width: 200, height: 100, rasterScale: 2, dpiScale: 2 };
+  for (const failure of ["format", "attachment", "both"]) {
+    const { document, gl, calls } = recordingGpu(true);
+    let errors = 0, checks = 0;
+    gl.getError = () => failure === "format" && ++errors === 1 ? gl.INVALID_ENUM : gl.NO_ERROR;
+    gl.checkFramebufferStatus = () => failure === "both" || (failure === "attachment" && ++checks === 1)
+      ? gl.FRAMEBUFFER_UNSUPPORTED : gl.FRAMEBUFFER_COMPLETE;
+    const gpu = createIrisGpuRenderer(document, 40, "wall");
+    assert.equal(gpu.begin(size), failure !== "both");
+    const storage = () => calls.filter(c => c.name === "texImage2D" && c.args.length === 9).map(c => c.args[2]);
+    assert.deepEqual(storage(), [gl.R8, gl.RGBA]);
+    if (failure !== "both") {
+      assert.ok(gpu.begin(size, undefined, [{ x: 0, y: 0, width: 18, height: 21 }]));
+      assert.ok(gpu.begin({ ...size, width: 240 }));
+      assert.deepEqual(storage(), [gl.R8, gl.RGBA, gl.RGBA]);
+    }
+    gpu.dispose();
+  }
+});
+
 test("wall and artist surfaces link only their own programs on both GL versions", () => {
   for (const version2 of [false, true]) {
     for (const [scene, expected] of [["wall", 2], ["artist", 3]]) {

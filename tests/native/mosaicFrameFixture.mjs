@@ -7,11 +7,11 @@ import { mosaicCoverVertexAlpha } from "../../src/utils/mosaicCoverMaterial.ts";
 import { WALL_MAX_IMAGE_CACHE } from "../../src/utils/nowPlayingWall.ts";
 import { drawGpuWall } from "../../src/utils/mosaicGpuWall.ts";
 
-function renderer(version) {
+function renderer(version, scene) {
   const canvas = document.createElement("canvas");
   const get = canvas.getContext.bind(canvas);
   if (version === 1) canvas.getContext = (kind, ...rest) => kind === "webgl2" ? null : get(kind, ...rest);
-  const gpu = createIrisGpuRenderer({ createElement: () => canvas }, WALL_MAX_IMAGE_CACHE);
+  const gpu = createIrisGpuRenderer({ createElement: () => canvas }, WALL_MAX_IMAGE_CACHE, scene);
   const gl = get(version === 2 ? "webgl2" : "webgl");
   if (!gl || !gpu) throw Error("WebGL " + version + " unavailable");
   let draws = 0, wall = null;
@@ -24,6 +24,15 @@ function renderer(version) {
   gl.drawElements = (...args) => { draws++; draw(...args); };
   return {
     gpu, count() { return draws; },
+    bits() {
+      if (!wall || version !== 2) throw Error("Missing WebGL 2 target");
+      bind(gl.FRAMEBUFFER, wall);
+      const layout = ["RED", "GREEN", "BLUE", "ALPHA"].map(channel => gl.getFramebufferAttachmentParameter(
+        gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl["FRAMEBUFFER_ATTACHMENT_" + channel + "_SIZE"]));
+      bind(gl.FRAMEBUFFER, null);
+      if (gl.getError() !== gl.NO_ERROR) throw Error("Cannot inspect attachment");
+      return layout;
+    },
     pixels(buffer, unlit) {
       if (!wall) throw Error("Missing wall texture");
       gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, buffer);
@@ -39,11 +48,13 @@ function renderer(version) {
 }
 
 export function compare(width, height, dpiScale, version) {
-  const work = renderer(version);
+  const work = renderer(version, "wall");
+  let rgba;
   // Use independent damage histories with the very same context and shaders.
   // The reference overwrites the texture only after we have read both layers.
   const reference = Object.create(work.gpu);
   try {
+    if (version === 2) rgba = renderer(version, "both");
     const size = { width, height, dpiScale, dpr: Math.min(2, dpiScale) };
     const camera = createMosaicCamera(width, height, 1, 0, 0, dpiScale);
     const tiles = buildCanvasMosaicTiles(width, height, []);
@@ -86,12 +97,33 @@ export function compare(width, height, dpiScale, version) {
       return changed;
     }
     const palette = [{r:210,g:68,b:123}, {r:68,g:196,b:76}, {r:112,g:221,b:252}];
+    // Compare to a separate, full-size RGBA8 context as well as to the
+    // unconditional redraw in the same context. Only the raw red channel
+    // expands to RGB. Never adjust the measured post-lighting bytes.
+    function compareFormat(next, light, clock) {
+      if (!rgba) return;
+      if (!drawGpuWall(rgba.gpu, {...size}, camera, next, light)) throw Error("RGBA8 control failed");
+      rgba.pixels(second, unlitB);
+      const format = stats.format ??= { bits: work.bits(), reference: rgba.bits(), frames: 0,
+        compared: 0, unlit: 0, lit: 0 };
+      for (let i = 0; i < unlitA.length; i += 4) {
+        const gray = unlitA[i];
+        if (gray !== unlitB[i] || gray !== unlitB[i + 1] || gray !== unlitB[i + 2] || unlitB[i + 3] !== 255) {
+          if (!format.unlit) format.first = { clock, pixel: i / 4, gray, rgba: Array.from(unlitB.slice(i, i + 4)) };
+          ++format.unlit;
+        }
+      }
+      format.lit += differences("format-lit", clock, a, b);
+      format.compared += area;
+      ++format.frames;
+    }
     // Establish repeatability before comparing two algorithms. On a cold
     // WebGL device even identical full draws can differ in the lighting pass.
     // Keep the control samples separate. No measured pair is retried.
     const fixedLight = { palette, timeSeconds: 6.55, pathIndex: 2, opacity: 1 };
     for (let i = 0; i < 16; i++) {
       if (!drawGpuWall(reference, {...size}, camera, cells, fixedLight)) throw Error("Control fallback");
+      if (rgba && !drawGpuWall(rgba.gpu, {...size}, camera, cells, fixedLight)) throw Error("RGBA8 warmup fallback");
       work.pixels(second, unlitB);
       if (i > 0) {
         calibration.push({
@@ -120,6 +152,7 @@ export function compare(width, height, dpiScale, version) {
       const next = cells.slice();
       if (!drawGpuWall(work.gpu, size, camera, next, light)) throw Error("Renderer fallback");
       work.pixels(first, unlitA);
+      compareFormat(next, light, stats.frames);
       const base = work.count();
       // A fresh viewport forces a full clear and redraw for the reference.
       if (!drawGpuWall(reference, {...size}, camera, next, light)) throw Error("Reference fallback");
@@ -165,6 +198,7 @@ export function compare(width, height, dpiScale, version) {
       const start = work.count();
       if (!drawGpuWall(work.gpu, size, camera, next, light)) throw Error("Entrance fallback");
       work.pixels(first, unlitA);
+      compareFormat(next, light, "enter-" + elapsed);
       const base = work.count();
       if (!reference.begin({ width, height, dpiScale, rasterScale: size.dpr })) throw Error("Clear failed");
       for (const { tile, revealScale: scale, tileReveal, frame: { image } } of next) {
@@ -181,5 +215,5 @@ export function compare(width, height, dpiScale, version) {
         wall: differences("enter-unlit", elapsed, rawA, rawB), lit: differences("enter-lit", elapsed, a, b) });
     }
     return stats;
-  } finally { work.close(); }
+  } finally { rgba?.close(); work.close(); }
 }

@@ -20,7 +20,7 @@ type Damage = "full" | "light" | {
   needs(index: number, tile: MosaicTile): boolean;
 };
 
-// The renderer already owns the unlit RGBA8 texture. Keep only the last
+// The renderer already owns the unlit texture. Keep only the last
 // successful inputs, never a second texture or a saved copy of its pixels.
 const presented = new WeakMap<IrisGpuRenderer, Wall>();
 
