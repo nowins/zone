@@ -62,6 +62,8 @@ pub enum Command {
     Analyze(bool),
     #[cfg(test)]
     ResetDevice,
+    #[cfg(test)]
+    DelayRefill,
     Close,
 }
 

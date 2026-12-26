@@ -3,6 +3,7 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RenderTiming {
+    pub scheduled: bool,
     pub capacity_frames: u32,
     pub minimum_padding_frames: Option<u32>,
     pub writes: u64,
@@ -14,6 +15,7 @@ pub struct RenderTiming {
     pub max_start_us: u64,
     pub last_empty_gap_us: u64,
     pub last_empty_wait_us: u64,
+    pub late_fills: u32,
 }
 
 pub(crate) fn micros(value: Duration) -> u64 {

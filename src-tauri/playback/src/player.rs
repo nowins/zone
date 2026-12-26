@@ -1,7 +1,7 @@
 use crate::{
     spectrum::Monitor,
     timing::micros,
-    windows::{Apartment, Output, Wake},
+    windows::{Apartment, AudioTask, Output, Wake},
     Command, Event, Failure, Result, Snapshot, Spectrum, Stream,
 };
 use std::{
@@ -119,6 +119,7 @@ struct Session {
     state: Snapshot,
     stream: Stream,
     output: Option<Output>,
+    audio_task: Option<AudioTask>,
     buffer: Vec<[f32; 2]>,
     eof: bool,
     analyze: bool,
@@ -128,6 +129,8 @@ struct Session {
     last_recovery: Option<Instant>,
     #[cfg(test)]
     reset_device: bool,
+    #[cfg(test)]
+    delay_refill: bool,
 }
 
 impl Engine {
@@ -275,6 +278,7 @@ impl Engine {
                 state,
                 stream,
                 output: None,
+                audio_task: None,
                 buffer: vec![],
                 eof: false,
                 analyze: false,
@@ -284,6 +288,8 @@ impl Engine {
                 last_recovery: None,
                 #[cfg(test)]
                 reset_device: false,
+                #[cfg(test)]
+                delay_refill: false,
             });
             return Ok(());
         }
@@ -344,6 +350,8 @@ impl Engine {
             }
             #[cfg(test)]
             Command::ResetDevice => s.reset_device = true,
+            #[cfg(test)]
+            Command::DelayRefill => s.delay_refill = true,
             Command::Close => {
                 if s.output.is_some() {
                     self.standby = s.standby();
@@ -374,6 +382,8 @@ impl Session {
 
     fn stop(&mut self, monitor: &Monitor) {
         self.output = None;
+        self.audio_task = None;
+        self.state.timing.scheduled = false;
         self.state.playing = false;
         monitor.clear();
     }
@@ -421,6 +431,8 @@ impl Session {
             if !has_samples {
                 return Err(Failure::Seek);
             }
+            self.audio_task = AudioTask::register();
+            self.state.timing.scheduled = self.audio_task.is_some();
             self.output.as_ref().ok_or(Failure::Device)?.start()
         });
         if let Err(error) = result {
@@ -478,9 +490,6 @@ impl Session {
         if count == 0 {
             return Ok(pending > 0);
         }
-        if pending == 0 && self.state.playing {
-            self.state.underruns += 1;
-        }
         let frames = &mut self.buffer[..count];
         if self.state.volume != 1.0 {
             for frame in &mut *frames {
@@ -488,13 +497,36 @@ impl Session {
                 frame[1] *= self.state.volume;
             }
         }
+        #[cfg(test)]
+        if pending > 0 && std::mem::take(&mut self.delay_refill) {
+            let capacity = output.capacity() as f64 / self.state.rate as f64;
+            thread::sleep(Duration::from_secs_f64(capacity + 0.05));
+        }
+        // The endpoint can drain during I/O or a deschedule. Re-sample before
+        // submitting if a refill consumed a significant part of the budget.
+        let before_write = if pending > 0
+            && at.elapsed().as_secs_f64() * self.state.rate as f64 >= pending as f64 * 0.5
+        {
+            output.pending()?
+        } else {
+            pending
+        };
+        if before_write == 0 && self.state.playing {
+            self.state.underruns += 1;
+            self.state.timing.late_fills += u32::from(pending > 0);
+        }
         output.write(frames)?;
+        if before_write != pending {
+            let submitted = self.stream.position().saturating_sub(count as u64);
+            self.state.position =
+                submitted.saturating_sub(before_write as u64) as f64 / self.state.rate as f64;
+        }
         let stats = &mut self.state.timing;
         stats.max_packet_us = self.stream.max_packet_us;
         stats.max_decode_us = self.stream.max_decode_us;
         if self.state.playing {
             stats.refill(
-                pending as u32,
+                before_write as u32,
                 at.duration_since(self.last_write),
                 self.last_wait,
                 at.elapsed(),
@@ -502,7 +534,7 @@ impl Session {
         }
         self.last_write = at;
         if self.analyze {
-            monitor.push(frames, pending, self.state.position);
+            monitor.push(frames, before_write, self.state.position);
         }
         Ok(true)
     }

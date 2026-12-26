@@ -25,6 +25,28 @@ use windows::{
 
 pub(crate) struct Wake(OwnedHandle);
 
+// A thread-scoped MMCSS registration. The handle must be reverted (not
+// CloseHandle'd) on the registering thread, before that thread goes idle.
+pub(crate) struct AudioTask(HANDLE);
+
+impl AudioTask {
+    pub fn register() -> Option<Self> {
+        let mut index = 0;
+        // SAFETY: the task name is static and the index is writable for this
+        // call. Unsupported or disabled MMCSS leaves normal playback available.
+        unsafe { AvSetMmThreadCharacteristicsW(windows::core::w!("Audio"), &mut index) }
+            .ok()
+            .map(Self)
+    }
+}
+
+impl Drop for AudioTask {
+    fn drop(&mut self) {
+        // SAFETY: HANDLE is !Send; the engine owns this registration exclusively.
+        let _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
+    }
+}
+
 impl Wake {
     pub fn new() -> Result<Self> {
         // SAFETY: anonymous auto-reset event, no inherited handles. Transfer ownership once.

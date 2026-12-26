@@ -340,6 +340,11 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
             state.rate, state.position, signal.rate, state.underruns, state.recoveries
         );
         assert!(state.position > 0.665 && state.position < 1.1);
+        assert!(state.timing.writes > 0);
+        assert!(state.timing.capacity_frames > 0);
+        assert!(state.timing.minimum_padding_frames.is_some_and(|n| n > 0));
+        assert!(state.timing.max_gap_us > 0 && state.timing.max_start_us > 0);
+        eprintln!("device timings: {:?}", state.timing);
         assert_eq!(state.underruns, 0);
     }
     let key = "vbr";
@@ -356,6 +361,7 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
     assert!(playing.playing && playing.position >= 24.);
     delay(180);
     let paused = vbr(Command::Pause);
+    assert!(!paused.timing.scheduled);
     assert!(paused.position > 24. && paused.position < paused.duration);
     let resumed = vbr(Command::Play);
     assert!((resumed.position - paused.position).abs() < 1. / 44100.);
@@ -394,4 +400,35 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
     assert!(request("end", Command::Close).unwrap().is_none());
     assert!(player.snapshot().is_none());
     assert!(player.spectrum("end").is_none());
+
+    // A stalled refill starts with positive padding. A counter sampled
+    // exclusively before decoding used to miss the resulting starvation.
+    let file = wave(2, 44100 * 2);
+    request(
+        "late",
+        Command::Load {
+            track: Track {
+                id: "late".into(),
+                path: file.0.clone(),
+            },
+            volume: 0.,
+        },
+    )
+    .unwrap();
+    request("late", Command::Play).unwrap();
+    request("late", Command::DelayRefill).unwrap();
+    let state = loop {
+        let (event, state) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        if state.key != "late" {
+            continue;
+        }
+        assert!(state.playing, "no delayed refill: {:?}", state.timing);
+        if event == Event::Position && state.timing.late_fills > 0 {
+            break state;
+        }
+    };
+    assert_eq!(state.timing.late_fills, 1);
+    assert_eq!(state.underruns, 1);
+    assert_eq!(state.timing.minimum_padding_frames, Some(0));
+    request("late", Command::Close).unwrap();
 }
