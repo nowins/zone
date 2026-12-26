@@ -5,6 +5,26 @@ import { execFileSync } from 'node:child_process';
 import { dirname } from 'node:path';
 import { resolve, join } from 'node:path';
 import { hash, validateArtifact, verifyShellIsolation, writeWave, within } from './native/artifactSupport.mjs';
+import { resourceSummary } from './native/foreground.mjs';
+
+test('foreground counters measure one core over a fixed process tree and keep GPU and private memory separate', () => {
+  const rows = [3,1,5,2].map((size,i) => ({pids:[1,2],time:i*2000,cpuSeconds:i*.25,
+    workingSetPrivate:size*2**20,privateBytes:size*2**21,dedicatedBytes:size*2**19}));
+  assert.deepEqual(resourceSummary(rows),{cpuOneCorePct:12.5, workingSetPrivateMiB:2.5, privateMiB:5, dedicatedMiB:1.25});
+  assert.throws(()=>resourceSummary(rows.slice(0,2)),/Insufficient/);
+  rows[2].pids=[1,3];
+  assert.throws(()=>resourceSummary(rows),/Process set/);
+});
+
+test('foreground sweep exercises independent channels and repeats exactly over the observation window', async () => {
+  const parent = resolve('.tmp/ci-artifact-guard'); await mkdir(parent, { recursive: true });
+  const path = join(await mkdtemp(join(parent, 'sweep-')), 'sweep.wav');
+  const digest = await writeWave(path,{seconds:8,channels:2,sweep:true});
+  const pcm = await readFile(path);
+  assert.equal(digest, hash(pcm));
+  assert.notEqual(pcm.readInt16LE(48),pcm.readInt16LE(50));
+  assert.deepEqual(pcm.subarray(44,44+4*22050*4), pcm.subarray(44+4*22050*4));
+});
 
 test('Shell guard rejects production-entry changes and a shared CI shortcut identity', () => {
   const executable = resolve('.tmp/fixture/zone-player.exe');

@@ -7,6 +7,7 @@ import { createInterface } from "node:readline";
 import { access, copyFile, mkdir, readFile, writeFile, appendFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { checkGallery, exerciseForeground, measureForeground, resourceSummary } from "../../tests/native/foreground.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const folder = join(root, ".tmp/background-qa");
@@ -43,7 +44,7 @@ async function build() {
     await mkdir(dirname(join(workspace, file)), {recursive:true});
     await copyFile(join(src,file),join(workspace,file));
   }
-  for (const name of ["background.rs","background.js"]) {
+  for (const name of ["background.rs","background.js","foreground.js"]) {
     await copyFile(join(root,"tests/native",name), join(workspace,name));
   }
   const original = await read(join(src,"Cargo.toml"));
@@ -114,7 +115,12 @@ async function exercise(mode) {
   const artifact = JSON.parse(await read(manifest));
   const nonce = suffix(), id = artifact.id + "-" + nonce;
   const report = join(folder, id);
-  const library = join(report, "music");
+  const foreground = mode === "foreground";
+  const gallery = process.argv.includes("--gallery");
+  const sweep = process.argv.includes("--sweep");
+  if (sweep) assert.ok(foreground && !gallery);
+  const library = gallery ? join(folder,"calibration") : join(report,"music");
+  const tail = Number(option("tail","60"));
   const cycles = Number(option("cycles", "1"));
   const idle = Number(option("idle", "30000"));
   const seconds = Number(option("seconds","5"));
@@ -130,14 +136,20 @@ async function exercise(mode) {
   const slowLyrics = indexReuse || process.argv.includes("--slow-lyrics");
   if (indexReuse) assert.ok(["repeat","keep"].includes(mode) && prime && cycles>1);
   const counters = process.argv.includes("--resources");
-  if (counters) assert.ok(seconds>=30 && ["exit","background","keep"].includes(mode),"Use at least 30 seconds of steady playback");
+  if (counters) assert.ok(foreground ? seconds>=12 : seconds>=30 && ["exit","background","keep"].includes(mode),
+    "Use at least 12 seconds per foreground phase or 30 seconds of steady playback");
   const librarySize = Number(option("tracks", mode==="queue" ? "32" : "3"));
+  if (gallery) assert.ok(foreground || mode==="repeat" || mode==="keep");
+  if (foreground) {
+    assert.ok(passive && settled && !prime && !coldStart && [0,5,15,60].includes(tail));
+    assert.ok(cycles*5+seconds*4+tail<1000,"Use a shorter foreground run");
+  }
   assert.ok(Number.isInteger(librarySize) && librarySize>=3 && librarySize<=999);
   if (prime) assert.ok(passive && ["exit","background","repeat","keep","paused","ended"].includes(mode));
   if (mode==="paused") assert.ok(passive,"Use --passive to exercise a real reopen without taking focus");
   if (mode==="ended") assert.equal(librarySize,3);
   const compatibility = mode === "fallback" || mode === "fallback-skip";
-  assert.ok(compatibility || ["listener","background","repeat","keep","queue","exit","system","collection","stage","activation","locked","paused","ended"].includes(mode));
+  assert.ok(compatibility || foreground || ["listener","background","repeat","keep","queue","exit","system","collection","stage","activation","locked","paused","ended"].includes(mode));
   assert.ok(Number.isInteger(cycles) && cycles >= 1 && cycles <= 200);
   assert.ok(Number.isInteger(idle) && idle >= 200 && idle <= 60000);
   assert.ok(Number.isInteger(seconds) && seconds >= 1 && seconds <= 7200);
@@ -148,18 +160,19 @@ async function exercise(mode) {
   const db = join(process.env.APPDATA, id, "zone.sqlite");
   const prod = join(process.env.APPDATA,"com.zone.player","zone.sqlite");
   const production = async () => await exists(prod) ? hash(prod) : null;
-  const obs = { artifact, id, mode, cycles, idle, seconds, passive, coldStart, burst, prime, settled, librarySize, slowLyrics, indexReuse,
+  const obs = { artifact, id, mode, cycles, idle, seconds, passive, coldStart, burst, prime, settled, librarySize, slowLyrics, indexReuse, sweep,
     pre:await production(), shellBefore:shell(id),
     fixtures:[], transitions:[], samples:[], restore:[], coldTrees:[], success:false };
-  await mkdir(library,{recursive:true});
+  await mkdir(gallery ? report : library,{recursive:true});
   const save = async () => writeFile(join(report,"report.json"),JSON.stringify(obs,null,2));
   console.log(report);
   const first = join(library,"Song 000.wav");
-  if (mode === "system" || prime) await copyFile(join(root,"app-icon.png"),join(library,"cover.png"));
-  const length = mode === "queue" ? 5 : cycles > 1 || mode === "repeat" ? 1800
+  if (!gallery && (mode === "system" || prime || foreground)) await copyFile(join(root,"app-icon.png"),join(library,"cover.png"));
+  const length = mode === "queue" ? 5 : cycles > 1 || mode === "repeat" || foreground ? 1800
     : Math.max(180,seconds + Math.ceil(idle / 1000) + (settled ? 200 : 70));
-  obs.fixtures.push(await writeWave(first, {seconds:length,channels:2}));
-  for (let i=1;i<librarySize;i++) {
+  if (gallery) obs.gallery=await checkGallery(library,librarySize);
+  else obs.fixtures.push(await writeWave(first, {seconds:length,channels:2,sweep}));
+  for (let i=1;!gallery && i<librarySize;i++) {
     const path = join(library, "Song " + String(i).padStart(3,"0") + ".wav");
     if (compatibility && i === 1) obs.fixtures.push(await writeWave(path, {seconds:60, channels:4}));
     else if (i>=3 && mode!=="queue") obs.fixtures.push(await writeWave(path,{seconds:.25}));
@@ -279,7 +292,7 @@ async function exercise(mode) {
     assert.ok(cold.player.managed && cold.player.volume<.001);
     assert.ok(cold.canDetach,"independent SMTC owner");
     await until(isReady,"music UI");
-    if (prime) {
+    if (prime || foreground) {
       assert.ok(await send("passive"));
       assert.ok(await send("web","frame"));
     }
@@ -376,6 +389,7 @@ async function exercise(mode) {
         await send(visible && !passive ? "show" : "warm");
       }
       if (passive) await until(()=>send("passive"),"passive window",12000,8);
+      const shown = Date.now() - origin;
       const dom = await until(()=>notices.find(item=>item.notice==="dom"),"replacement DOM",16000,10);
       const web = await until(isReady,"replacement UI",16000,25);
       const resumed=await waitStatus(s=>s.attached && s.views===1 && s.player?.playing===playing,"reattach");
@@ -391,7 +405,8 @@ async function exercise(mode) {
       if (!playing) assert.equal(resumed.player.position,before.position);
       assert.ok(resumed.player.position>=before.position && resumed.player.position-before.position <= elapsed/1000+.1);
       assert.equal(resumed.player.recoveries,before.recoveries);
-      obs.restore.push({ready,elapsed,visible,frame});
+      obs.restore.push({ready,elapsed,visible,frame,shown,origin,
+        document:dom.origin-origin,response:dom.response,parsed:dom.parsed,loaded:dom.loaded});
       trace("restored", [Math.round(ready),Math.round(elapsed),resumed.player.position]);
       assert.ok(await send("web","stale",{key:initial.key,lease:initial.key}));
       return web;
@@ -445,7 +460,7 @@ async function exercise(mode) {
     if (mode==="listener") {
       assert.ok(await send("detach-listener"));
       assert.equal((await status()).views,1);
-    } else await closeView(idle);
+    } else if (!foreground) await closeView(idle);
     if (settled) {
       const connection = new DatabaseSync(db,{readOnly:true});
       try {
@@ -459,7 +474,12 @@ async function exercise(mode) {
     const steady=performance.now();
     const usage = [];
     let measureAt = steady + 4000;
-    while (performance.now()-steady<seconds*1000) {
+    if (foreground) {
+      const exercise = () => exerciseForeground({send,status,initial,cycles,seconds,tail,trace,until,obs});
+      if (counters) await measureForeground(obs,exercise);
+      else await exercise();
+    }
+    while (!foreground && performance.now()-steady<seconds*1000) {
       const s=mode==="queue"
         ? await waitStatus(s=>s.player?.playing,"next track after natural end",500,12)
         : await status();
@@ -474,26 +494,20 @@ async function exercise(mode) {
       await delay(950);
     }
     trace("steady-end",seconds);
-    const retained = ["listener","keep"].includes(mode);
+    const retained = foreground || ["listener","keep"].includes(mode);
     obs.background = await until(() => {
       const tree = processes();
       return (tree.webviews > 0) === retained && tree;
     }, "WebView2 process tree",12000,300);
     trace("tree",obs.background);
-    if (counters) {
-      const first = usage[0], last = usage.at(-1);
-      assert.ok(usage.length>=3);
-      for (const row of usage) assert.deepEqual(row.pids,first.pids,"Process set changed during CPU sample");
-      const median = key => {
-        const sizes = usage.map(row=>row[key]).sort((a,b)=>a-b);
-        return (sizes[Math.floor((sizes.length-1)/2)] + sizes[Math.floor(sizes.length/2)]) / (2*1024**2);
-      };
+    if (counters && !foreground) {
       obs.usage=usage;
-      obs.metrics={cpuOneCorePct:(last.cpuSeconds-first.cpuSeconds)*100000/(last.time-first.time),
-        workingSetPrivateMiB:median("workingSetPrivate"), privateMiB:median("privateBytes"), dedicatedMiB:median("dedicatedBytes")};
+      obs.metrics=resourceSummary(usage);
       trace("metrics",obs.metrics);
     }
-    if (mode==="collection" || mode==="stage" || mode==="activation") {
+    if (foreground) {
+      assert.equal(obs.phases.at(-1).page,"quickplay");
+    } else if (mode==="collection" || mode==="stage" || mode==="activation") {
       if (mode==="collection") {
         // This change happens without a single live view listener.
         await copyFile(first, join(library,"WhileAway.wav"));
@@ -655,7 +669,7 @@ async function exercise(mode) {
     const rows = obs.final.sessions;
     assert.equal(new Set(rows.map(s=>s.id)).size,rows.length);
     if (["background","listener"].includes(mode)) assert.equal(rows.length,4);
-    if (["repeat","exit","keep","collection","stage","activation","locked","paused"].includes(mode)) assert.equal(rows.length,1);
+    if (foreground || ["repeat","exit","keep","collection","stage","activation","locked","paused"].includes(mode)) assert.equal(rows.length,1);
     if (mode==="ended") {
       const ordered = rows.slice().sort((a,b)=>a.started_at-b.started_at);
       assert.deepEqual(ordered.map(s=>s.track_id),[...queue,queue[2]]);
@@ -697,6 +711,7 @@ async function exercise(mode) {
     await save();
     assert.equal(obs.post,obs.pre,"Production DB changed");
     assert.deepEqual(obs.shellAfter,obs.shellBefore,"Shell changed");
+    if (gallery) assert.equal(await checkGallery(library,librarySize),obs.gallery);
     for(let i=0;i<obs.fixtures.length;i++) {
       assert.equal(await hash(join(library,"Song "+String(i).padStart(3,"0")+".wav")),obs.fixtures[i]);
     }

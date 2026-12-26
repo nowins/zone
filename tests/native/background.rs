@@ -55,7 +55,11 @@ fn inspect_background(app: tauri::AppHandle) {
                     if let Some(window) = window {
                         let task = json!({"nonce":input["nonce"], "operation":input["operation"],
                             "library": std::env::var("ZONE_QA_LIBRARY").unwrap(), "value":input["value"]});
-                        let driver = include_str!("background.js");
+                        let driver = if input["operation"] == "profile" {
+                            include_str!("foreground.js")
+                        } else {
+                            include_str!("background.js")
+                        };
                         result = json!(window.eval(&format!("({driver})({task})")).is_ok());
                     }
                 }

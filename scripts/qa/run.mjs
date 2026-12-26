@@ -29,7 +29,7 @@ export function selectLayers(files) {
   const mosaic = paths.some(path => /^src\/utils\/(irisGpuRenderer|mosaicGpuWall|nowPlayingWall)\.ts$/.test(path)
     || path === 'src/components/NowPlayingMosaicCanvas.tsx' || /^tests\/native\/mosaicFrame(s|Fixture)\.mjs$/.test(path));
   if (mosaic || paths.some(path => /^src\/(views|components|styles|motion)\//.test(path) || path === 'src/styles.css')) recommended.add('visual');
-  const background = paths.some(path => /^src-tauri\/src\/tray(\.rs|\/)|^src\/(hooks\/useTrayRelease|app\/(nativeEvents|viewRequests)|lyrics\/amllResume)\.ts$|^tests\/native\/background/.test(path)
+  const background = paths.some(path => /^src-tauri\/src\/tray(\.rs|\/)|^src\/(hooks\/useTrayRelease|app\/(nativeEvents|viewRequests)|lyrics\/amllResume)\.ts$|^tests\/native\/(background|foreground)/.test(path)
     || path === 'scripts/qa/background.mjs');
   if (mosaic || background || paths.some(path => /useCollection|collectionEntities|useNativeWindowVisibility|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
   if (background || paths.some(path => /useAudioEngine|usePlaybackControls|nativePlayback|audio_protocol|audio_transcode|system_media/.test(path)

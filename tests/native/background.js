@@ -8,7 +8,11 @@ async ({ nonce, operation, library, value }) => {
     const ready = Boolean(find('.workspace[aria-busy="false"]'));
     if (operation === "observe") {
       if (!("__ZONE_RESUME__" in window)) return;
-      const notify = type => invoke("plugin:event|emit", { event:"zone-qa", payload:{ notice:type, time:Date.now() } });
+      const navigation = performance.getEntriesByType("navigation")[0];
+      const notify = type => invoke("plugin:event|emit", { event:"zone-qa", payload:{
+        notice:type,time:Date.now(),origin:performance.timeOrigin, response:navigation?.responseEnd,
+        parsed:navigation?.domContentLoadedEventEnd,loaded:navigation?.loadEventEnd,
+      } });
       const check = () => {
         if (!find('.workspace[aria-busy="false"]') || !find(".quickplay,.collection-band,.now-playing-stage") ||
             !find("button:not(:disabled)")) return;
@@ -35,6 +39,7 @@ async ({ nonce, operation, library, value }) => {
         row: find(".collection-track-main")?.dataset.collectionFocus });
     } else if (operation === "scene") {
       if (value === "nowPlaying") find(".player-cover").click();
+      if (value === "back") find(".now-back").click();
       if (value === "collapse") find('button[title="隐藏正在播放列表"]').click();
       if (value === "lyrics") find('button[title="显示歌词"]').click();
       if (value === "collection" || value === "songs") {

@@ -1,8 +1,15 @@
-param([Parameter(Mandatory=$true)][int]$ProcessId, [switch]$Counters)
+param([Parameter(Mandatory=$true)][int]$ProcessId, [switch]$Counters, [switch]$Observe)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
 $hostProcess = Get-Process -Id $ProcessId -ErrorAction Stop
 if ($hostProcess.ProcessName -ne 'zone-background-qa') { throw 'Invalid QA host' }
+if ($Observe) {
+  while (-not $hostProcess.HasExited) {
+    & $PSCommandPath -ProcessId $ProcessId -Counters
+    Start-Sleep -Milliseconds 300
+  }
+  return
+}
 # Restrict the tree to this binary and its WebView2 descendants. An unrelated
 # developer browser, console host or desktop application is never a sample.
 $parents = @($ProcessId)

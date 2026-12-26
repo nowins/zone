@@ -25,7 +25,7 @@ test('risk selection retains specialized persistence, device and installer requi
   assert.ok(required(['src/hooks/useNativeWindowVisibility.ts']).includes('performance'));
   for (const file of ['src-tauri/src/tray.rs', 'src-tauri/src/tray/media.rs', 'src/hooks/useTrayRelease.ts',
     'src/app/nativeEvents.ts', 'src/app/viewRequests.ts', 'src/lyrics/amllResume.ts',
-    'tests/native/background.js', 'scripts/qa/background.mjs']) {
+    'tests/native/background.js', 'tests/native/foreground.js', 'tests/native/foreground.mjs', 'scripts/qa/background.mjs']) {
     const risk = required([file]);
     assert.ok(['artifact','performance','hardware'].every(layer => risk.includes(layer)), file);
   }

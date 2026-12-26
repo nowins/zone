@@ -108,6 +108,7 @@ node scripts/qa/background.mjs --case repeat --cycles 10 --cold --idle 650 --pas
 node scripts/qa/background.mjs --case repeat --cycles 100 --cold --idle 650 --passive --prime --tracks 429 --index-reuse
 node scripts/qa/background.mjs --case repeat --cycles 4 --burst --passive --prime --tracks 429 --settled --index-reuse --seconds 3
 node scripts/qa/background.mjs --case queue --seconds 900
+node scripts/qa/background.mjs --case foreground --passive --settled --tracks 429 --cycles 30 --seconds 24 --tail 60 --resources
 ```
 
 - 默认按正式 30 秒释放。传 `--idle` 只在测试文档替换关闭后的计时，适合放大连接竞态。保留至少一轮真实计时。`--cold` 每次重建前等待 WebView2 进程退出，`--passive` 让测试窗口在后台显示并检查前台归属，`--prime` 会先显示播放页。首帧以控件可用后的两次动画帧作为近似，不能证明屏幕实际呈现时刻。
@@ -115,6 +116,8 @@ node scripts/qa/background.mjs --case queue --seconds 900
 - `paused` 验证暂停关闭、提前重新显示均保留原页面，释放后在托盘暂停和定位再重连仍保持暂停。`ended` 验证队列最后一首自然结束后重新建窗不会自动重播。两种情况都通过界面按钮明确恢复并核对收听记录。
 - `repeat --burst` 使用正式计时。首次销毁后短时间连续三次关闭约 34 秒再重开，应复用同一界面，最后一次留在托盘约 60 秒后应释放全部 WebView2。百轮压力测试使用 `--idle 650` 缩短两档计时，逐轮检验销毁和重建。
 - `--resources` 配合至少 30 秒的 `keep`、`background` 或 `exit`。记录同一进程集合的单核 CPU 时间比、Windows 私有工作集、私有提交和 GPU 专用内存。观察端不计入播放器。私有工作集与逐页计算的独占驻留分列，不混为同一指标。CPU 需分开看稳定段和重建成本。
+- `foreground` 在分析完成后连续进出正在播放，记录首页、播放、暂停、返回四个稳定段，退场后按 0、1、5、15、60 秒采样，`--tail` 可截到 0、5 或 15 秒。仅测试宿主记录已有动画帧、WebGL 绘制和上传次数，不能由此推断实际呈现帧数。加 `--resources` 时每段至少 12 秒，报告里有进程树时序和分段统计。重建测试另记文档开始、加载到控件就绪的耗时。
+- 默认自动生成测试音频和共享封面。前台模式可加 `--sweep` 生成左右相反的扫频和可复现的宽带噪声，以免只测恒定音调。可选 `--gallery` 在 `foreground`、`repeat` 或 `keep` 复用 `.tmp/background-qa/calibration/000/Song 000.wav` 等编号目录和各自的 `cover.png` 或 `cover.jpg`。仅使用自备的隔离测试夹具，首曲需覆盖整个测试。相邻 `calibration.json` 是以正斜线分隔的相对文件名到 SHA-256 十六进制字符串的映射。执行前后核对所有文件和曲目数，不访问正式媒体库。
 - 补充 `--case system` 通过系统媒体会话接口仅操作本次 AppUserModelID。另有 `activation`、`stage`、`collection`、`fallback`、`fallback-skip`、`exit` 分别覆盖二次启动、播放页、收藏焦点与文件重放、提前兼容接管、手动跳转和无窗口退出。二次启动默认会聚焦，使用 `--passive` 时仅替换最后的显示动作。真机媒体键、拔插设备、睡眠唤醒和任务栏原始鼠标交互仍需单独检查。
 
 ## NSIS 独立分发
