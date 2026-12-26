@@ -9,12 +9,17 @@ use std::{
     },
 };
 use windows::{
+    core::{factory, IInspectable, Interface},
     Foundation::TypedEventHandler,
-    Media::Devices::MediaDevice,
+    Media::Devices::{DefaultAudioRenderDeviceChangedEventArgs, IMediaDeviceStatics, MediaDevice},
     Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Media::Audio::*,
-        System::{Com::*, Threading::*},
+        System::{
+            Com::*,
+            Threading::*,
+            WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
+        },
     },
 };
 
@@ -50,25 +55,52 @@ impl Wake {
 
 pub(crate) struct Apartment {
     changed: Arc<AtomicBool>,
-    cookie: Option<i64>,
+    notification: Option<(IMediaDeviceStatics, i64)>,
 }
 
 impl Apartment {
     pub fn new(wake: Arc<Wake>) -> Result<Self> {
-        // SAFETY: dedicated thread; Apartment outlives every COM interface on this thread.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .map_err(|_| Failure::Device)?;
+        // SAFETY: this dedicated thread uses both WinRT device events and
+        // WASAPI. Apartment outlives all registration and output handles.
+        unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| Failure::Device)?;
         let changed = Arc::new(AtomicBool::new(false));
         let flag = changed.clone();
-        let cookie =
-            MediaDevice::DefaultAudioRenderDeviceChanged(&TypedEventHandler::new(move |_, _| {
-                flag.store(true, Ordering::Release);
-                wake.signal();
-                Ok(())
-            }))
+        let callback =
+            TypedEventHandler::<IInspectable, DefaultAudioRenderDeviceChangedEventArgs>::new(
+                move |_, _| {
+                    flag.store(true, Ordering::Release);
+                    wake.signal();
+                    Ok(())
+                },
+            );
+        // The generated MediaDevice static methods cache the interface
+        // across destruction of the last apartment. Acquire our own factory
+        // and retain it only for the lifetime of this subscription.
+        let notification = factory::<MediaDevice, IMediaDeviceStatics>()
+            .and_then(|api| {
+                let mut cookie = 0;
+                // SAFETY: both typed interfaces are live in this apartment.
+                // A successful registration keeps a reference to the handler.
+                unsafe {
+                    (api.vtable().DefaultAudioRenderDeviceChanged)(
+                        api.as_raw(),
+                        callback.as_raw(),
+                        &mut cookie,
+                    )
+                }
+                .ok()?;
+                Ok((api, cookie))
+            })
             .ok();
-        Ok(Self { changed, cookie })
+        Ok(Self {
+            changed,
+            notification,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn subscribed(&self) -> bool {
+        self.notification.is_some()
     }
 
     pub fn device_changed(&self) -> bool {
@@ -78,11 +110,14 @@ impl Apartment {
 
 impl Drop for Apartment {
     fn drop(&mut self) {
-        if let Some(cookie) = self.cookie.take() {
-            let _ = MediaDevice::RemoveDefaultAudioRenderDeviceChanged(cookie);
+        if let Some((api, cookie)) = self.notification.take() {
+            // SAFETY: remove exactly our token on the same live interface.
+            let _ = unsafe {
+                (api.vtable().RemoveDefaultAudioRenderDeviceChanged)(api.as_raw(), cookie)
+            };
         }
-        // SAFETY: balances this thread's successful CoInitializeEx.
-        unsafe { CoUninitialize() };
+        // SAFETY: balances the successful RoInitialize on this same thread.
+        unsafe { RoUninitialize() };
     }
 }
 

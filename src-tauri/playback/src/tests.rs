@@ -207,6 +207,46 @@ fn variable_bitrate_seek_uses_decoded_frames() {
 
 #[cfg(windows)]
 #[test]
+#[ignore = "Initializes and tears down Windows device notifications without opening an output"]
+fn device_notifications_survive_recreating_the_last_player() {
+    use crate::windows::{Apartment, Wake};
+    use std::{sync::mpsc, time::Duration};
+    let file = wave(2, 44100);
+    for cycle in 0..100 {
+        // A permanently unavailable subscription must not count as a fix.
+        let notification = Apartment::new(std::sync::Arc::new(Wake::new().unwrap())).unwrap();
+        assert!(
+            notification.subscribed(),
+            "missing subscription on cycle {cycle}"
+        );
+        drop(notification);
+        let player = Player::new(|_, _| {}).unwrap();
+        let (send, response) = mpsc::channel();
+        player
+            .submit(
+                cycle.to_string(),
+                Command::Load {
+                    track: Track {
+                        id: "one".into(),
+                        path: file.0.clone(),
+                    },
+                    volume: 0.,
+                },
+                move |state| send.send(state).unwrap(),
+            )
+            .unwrap();
+        let state = response
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!state.playing && state.key == cycle.to_string());
+        drop(player);
+    }
+}
+
+#[cfg(windows)]
+#[test]
 #[ignore = "Uses the default audio output at low gain and the generated ZONE_AUDIO_FIXTURES files"]
 fn output_tracks_the_device_clock_and_owns_only_one_stream() {
     use std::{sync::mpsc, thread, time::Duration};
