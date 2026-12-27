@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { retireAfterDeparture } from "../motion/surfaceSnapshot";
 import { NOW_PLAYING_MOTION } from "../motion/tokens";
 import { useReducedMotion } from "../motion/useReducedMotion";
 import { getVisualizerFrame, isDocumentVisible, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
@@ -107,6 +108,10 @@ export function AudioGlowCanvas({ isPlaying, volume }: { isPlaying: boolean; vol
       invalidateRef.current = () => {};
       if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
+      retireAfterDeparture(canvas, () => {
+        // StrictMode can replay cleanup while the live canvas is still mounted.
+        if (!canvas.isConnected) canvas.width = canvas.height = 0;
+      });
     };
   }, []);
 

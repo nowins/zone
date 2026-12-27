@@ -58,14 +58,27 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
   };
   const enter = async () => {
     await keyboardMode();
-    await script(() => {
+    const entry = await asynchronous(async () => {
       const trigger = document.querySelector('.shell:not(.shell-now-playing) .player-cover');
+      const viewport = document.querySelector('.quickplay-viewport');
+      const glow = document.querySelector('.shell > .audio-glow-canvas');
       trigger.focus();
+      viewport.scrollLeft = 120;
+      const left = viewport.scrollLeft;
       trigger.click();
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+      await frame();
+      const departure = viewport.closest('.motion-departure');
+      const frozen = departure?.contains(glow) && glow.width > 0 && glow.height > 0 &&
+        viewport.scrollLeft === left;
+      while (departure?.isConnected) await frame();
+      return { left, frozen, retired: !glow.isConnected && !glow.width && !glow.height };
     });
+    assert.ok(entry.frozen && entry.retired, JSON.stringify(entry));
     await until(() => script(() => document.activeElement?.matches('.now-back') &&
       document.querySelector('.workspace .now-mosaic-canvas')?.width > 0 && !document.querySelector('.motion-departure')),
     'Keyboard arrival with a wall');
+    return entry;
   };
   const home = () => until(() => script(() => document.activeElement?.matches('.player-cover') &&
     !document.querySelector('.motion-departure,.now-playing-stage,[data-cover-flight]')), 'Focus returned to the player cover');
@@ -80,7 +93,7 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
     assert.equal(glow.differences, 0, 'Glow damage must match full clearing at every pixel');
     for (const [width, height] of [[1180, 760], [920, 620]]) {
       await resize(width, height);
-      await enter();
+      const entry = await enter();
       await delay(2400);
       const presentation = await script(() => {
         const stage = document.querySelector('.now-playing-stage');
@@ -120,13 +133,18 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
       });
       await screenshot('departure-' + width);
       assert.deepEqual(evidence, { inert: true, stage: true, wall: true, glow: true, alpha: '1', audio: 1, paused: true, fadeOnly: true });
-      await script(() => {
+      const retired = await asynchronous(async () => {
         const shell = document.querySelector('.motion-departure > .shell');
+        const glow = shell.querySelector('.audio-glow-canvas');
+        const intact = glow.width > 0 && glow.height > 0;
         for (const animation of shell.getAnimations()) animation.play();
+        while (shell.isConnected) await new Promise(resolve => requestAnimationFrame(resolve));
+        return intact && !glow.isConnected && !glow.width && !glow.height;
       });
+      assert.ok(retired, 'The stage glow must survive the fade and release its backing on removal');
       await home();
       const pixels = await compareWall(width);
-      sizes.push({ width, height, presentation, evidence, pixels });
+      sizes.push({ width, height, entry, presentation, evidence, retired, pixels });
       await save(sizes);
       assert.ok(pixels.area > 0 && pixels.varied > 0, 'Non-blank wall');
       assert.equal(pixels.changed, 0, 'The departing wall retained exactly the previous frame');

@@ -556,6 +556,7 @@ test("a single turn repairs only intersecting covers and a resize redraws every 
 
 test("a paused GPU wall wakes on context loss and presents the complete fallback before sleeping", async () => {
   const fixture = await createWallFixture({ gpu: true });
+  let fallback;
   try {
     await fixture.render({ playing: false });
     fixture.step(2000);
@@ -571,7 +572,10 @@ test("a paused GPU wall wakes on context loss and presents the complete fallback
     assert.equal(document.querySelectorAll(".now-mosaic-canvas").length, 1);
     fixture.step(2000);
     assert.equal(fixture.frameCount(), 0);
+    fallback = document.querySelector(".now-mosaic-canvas");
+    assert.ok(fallback.width && fallback.height);
   } finally { await fixture.dispose(); }
+  assert.equal(fallback.width + fallback.height, 0);
 });
 
 for (const failure of ["cover", "finish", "begin", "context loss"]) {

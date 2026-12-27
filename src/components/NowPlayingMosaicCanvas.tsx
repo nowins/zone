@@ -381,6 +381,7 @@ export function NowPlayingMosaicCanvas({
           gpu = null;
         } else releaseGpu();
         surface.replaceChildren();
+        if (fallback) fallback.width = fallback.height = 0;
         fallback = null;
       });
     };
