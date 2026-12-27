@@ -5,7 +5,7 @@ export type IrisProjectedVertex = { x: number; y: number; w: number };
 export type IrisTextureCoordinate = { u: number; v: number };
 /** Clockwise order: top-left, top-right, bottom-right, bottom-left. */
 export type IrisQuad<T> = readonly [T, T, T, T];
-export type IrisMediaImage = HTMLImageElement | HTMLCanvasElement;
+export type IrisMediaImage = HTMLImageElement | HTMLCanvasElement | ImageBitmap;
 /** Decoded dimensions must not depend on an image's optional CSS size. */
 export function irisMediaImageSize(image: IrisMediaImage) {
   return "naturalWidth" in image

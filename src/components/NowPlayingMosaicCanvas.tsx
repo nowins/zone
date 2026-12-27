@@ -855,6 +855,15 @@ async function loadAndResizeWallImage(url: string) {
     context.imageSmoothingQuality = "high";
     context.drawImage(image, 0, 0, canvas.width, canvas.height);
     image.src = "";
+    // Resize once with the original high-quality filter. Keep the immutable
+    // result usable by both renderers, without a live canvas per cover.
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bitmap = await createImageBitmap(canvas, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+        canvas.width = canvas.height = 0;
+        return bitmap;
+      } catch { /* Keep the complete raster if snapshotting is unavailable. */ }
+    }
     return canvas;
   } catch {
     image.src = "";

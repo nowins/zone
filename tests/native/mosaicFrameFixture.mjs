@@ -47,7 +47,7 @@ function renderer(version, scene) {
   };
 }
 
-export function compare(width, height, dpiScale, version) {
+export async function compare(width, height, dpiScale, version) {
   const work = renderer(version, "wall");
   let rgba;
   // Use independent damage histories with the very same context and shaders.
@@ -71,6 +71,12 @@ export function compare(width, height, dpiScale, version) {
       g.fillStyle = "white"; g.fillRect(i * 8, 8 + i * 2, 15, 11);
       return canvas;
     });
+    // Compare the actual straight-alpha snapshots with their original canvas
+    // sources, including filtered, partially transparent and dissolving faces.
+    const snapshots = new Map(await Promise.all(images.map(async source => [source,
+      await createImageBitmap(source, { premultiplyAlpha: "none", colorSpaceConversion: "none" })])));
+    const cached = cells => cells.map(cell => ({ ...cell, frame: { ...cell.frame,
+      image: snapshots.get(cell.frame.image), previous: snapshots.get(cell.frame.previous) ?? null } }));
     const cells = tiles.map((tile, i) => ({ tile, flip: null, tileReveal: 1, revealScale: 1,
       frame: { image: images[i % images.length], previous: null, mix: 1 } }));
     const area = Math.floor(width * size.dpr) * Math.floor(height * size.dpr);
@@ -150,7 +156,7 @@ export function compare(width, height, dpiScale, version) {
       const start = work.count();
       const light = { palette, timeSeconds: stats.frames * 1.31, pathIndex: 2, opacity: 1 };
       const next = cells.slice();
-      if (!drawGpuWall(work.gpu, size, camera, next, light)) throw Error("Renderer fallback");
+      if (!drawGpuWall(work.gpu, size, camera, cached(next), light)) throw Error("Renderer fallback");
       work.pixels(first, unlitA);
       compareFormat(next, light, stats.frames);
       const base = work.count();
@@ -196,7 +202,7 @@ export function compare(width, height, dpiScale, version) {
         revealScale: mosaicTileRevealScale(c.tile.seed, elapsed) }));
       const light = { palette, timeSeconds: elapsed / 1000, pathIndex: 2, opacity: 1 };
       const start = work.count();
-      if (!drawGpuWall(work.gpu, size, camera, next, light)) throw Error("Entrance fallback");
+      if (!drawGpuWall(work.gpu, size, camera, cached(next), light)) throw Error("Entrance fallback");
       work.pixels(first, unlitA);
       compareFormat(next, light, "enter-" + elapsed);
       const base = work.count();

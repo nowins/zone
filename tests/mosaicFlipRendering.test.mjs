@@ -711,6 +711,36 @@ test("oversized wall covers downsample within 384 pixels, release the original a
   } finally { await fixture.dispose(); }
 });
 
+test("oversized covers share one immutable raster across re-entry and renderer failure", async () => {
+  const original = globalThis.createImageBitmap;
+  const sources = [], snapshots = [];
+  globalThis.createImageBitmap = async (canvas, options) => {
+    assert.deepEqual(options, { premultiplyAlpha: "none", colorSpaceConversion: "none" });
+    sources.push(canvas);
+    const image = { width:canvas.width, height:canvas.height, cover:canvas.cover };
+    snapshots.push(image);
+    return image;
+  };
+  let fixture;
+  try {
+    fixture = await createWallFixture({ gpu: true, imageSize: [600,600] });
+    fixture.step(2400);
+    assert.equal(sources.length, 3);
+    assert.ok(sources.every(canvas => !canvas.width && !canvas.height));
+    assert.ok(fixture.gpu.frames.at(-1).covers.every(c => snapshots.includes(c.image)));
+    await fixture.depart(false);
+    await fixture.render();
+    fixture.step(2400);
+    assert.equal(sources.length, 3);
+    fixture.gpu.failFinish = true;
+    assert.ok(fixture.step(16).some(draw => draw.material));
+  } finally {
+    if (original) globalThis.createImageBitmap = original;
+    else delete globalThis.createImageBitmap;
+    await fixture?.dispose();
+  }
+});
+
 test("a failed oversized wall raster releases its source and leaves the grid without invalid GPU covers", async () => {
   const fixture = await createWallFixture({ gpu: true, imageSize: [768, 192], rasterFailure: true });
   try {
