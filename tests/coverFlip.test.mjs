@@ -31,19 +31,19 @@ test("all player bar entry actions capture decoded cover art and mount attaches 
 
 test("now playing overlaps the copy reveal with its flight and returns before navigation", () => {
   assert.ok(nowPlayingSource.includes("takeFlipSource(`cover:${track.id}`)"));
-  assert.ok(nowPlayingSource.includes("setFlipCoverActive(Boolean(flip))"));
-  assert.ok(nowPlayingSource.includes('flipCoverActive ? "flip-cover-active" : ""'));
+  assert.ok(!nowPlayingSource.includes("flipCoverActive"), "flight does not control text timing");
   const back = nowPlayingSource.match(/function handleBack\(\) \{([\s\S]*?)\n  \}/)[1];
   const flight = back.indexOf("startCoverReturn(`cover:${track.id}`, target)");
   assert.ok(flight >= 0 && flight < back.indexOf("onBack()"));
-  assert.ok(animationCss.includes(".stage-entering.flip-cover-active .now-track-copy"));
+  assert.ok(animationCss.includes(".stage-entering .now-track-copy"));
   assert.ok(animationCss.includes("var(--motion-coverInfo) var(--motion-coverInfoDelay)"));
   assert.ok(!animationCss.includes("flip-docked"), "text must not wait for a dock event");
   assert.ok(nowPlayingSource.includes("useReducedMotion"));
 });
 
 test("quickplay captures only the live music cover with real artwork", () => {
-  assert.ok(quickplaySource.includes("handleContinueActivate"));
+  assert.equal(quickplaySource.match(/onClick=\{handleContinueActivate\}/g)?.length, 2);
+  assert.ok(quickplaySource.includes('continueCover.current?.querySelector<HTMLElement>(".cover")'));
   assert.ok(quickplaySource.includes("continueTrack.cover_path"));
   assert.ok(quickplaySource.includes("registerCoverFlipSource(`cover:${continueTrack.id}`, cover)"));
 });

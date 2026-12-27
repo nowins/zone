@@ -108,7 +108,4 @@
   .collection-track-list { --track-columns: 28px minmax(80px, 1.5fr) minmax(54px, 0.9fr) minmax(64px, 1fr) 36px; }
   .collection-track-head, .collection-track-row, .collection-track-main { column-gap: 8px; }
 }
-.now-track-copy .now-entity-link { display: inline; border: 0; padding: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.now-track-copy .now-entity-link:hover { text-decoration: underline; text-underline-offset: 4px; }
-.now-track-copy .now-entity-link:focus-visible { outline: 1px solid currentColor; outline-offset: 3px; }
 .info-metadata-applied > .cover { width: 112px; height: 112px; }

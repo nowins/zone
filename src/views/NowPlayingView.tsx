@@ -25,11 +25,6 @@ import type { CollectionIndex } from "../utils/collectionEntities";
 import type { RepeatMode, Track } from "../types";
 
 const IDLE_CHROME_DELAY = 5_000;
-// Total stage-entrance budget: the wall reveal plus the track card's delayed
-// entrance must settle before `stage-entering` clears (see
-// animations-responsive.css for the paired keyframes).
-const STAGE_ENTRANCE_MS = NOW_PLAYING_MOTION.nowStage;
-
 export function NowPlayingView({
   initialSurface,
   collectionIndex,
@@ -91,10 +86,9 @@ export function NowPlayingView({
   const [chromeMode, setChromeMode] = useState<"active" | "immersive">("active");
   const [surfaceMode, setSurfaceMode] = useState<"ambient" | "lyrics">(initialSurface?.lyrics ? "lyrics" : "ambient");
   const [keyboardSurfaceChange, setKeyboardSurfaceChange] = useState(false);
-  const [wallRevealStarted, setWallRevealStarted] = useState(false);
   const [artistOpaque, setArtistOpaque] = useState(false);
-  const isEntering = !useEntranceCompletion(wallRevealStarted, STAGE_ENTRANCE_MS);
-  const [flipCoverActive, setFlipCoverActive] = useState(false);
+  // Keep controls awake through the last tile, independent of artwork readiness.
+  const isEntering = !useEntranceCompletion(true, NOW_PLAYING_MOTION.nowStage);
   const [queueVisible, setQueueVisible] = useState(initialSurface?.queueVisible ?? true);
   const fullscreen = useNowPlayingFullscreen();
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
@@ -156,10 +150,6 @@ export function NowPlayingView({
     setQueueVisible(lyricsOpen || !queueVisible);
     wakeChrome();
   }
-
-  const handleInitialWallRevealStart = useCallback(() => {
-    setWallRevealStarted(true);
-  }, []);
 
   function openSaveDialog() {
     if (queue.length === 0) return;
@@ -226,7 +216,6 @@ export function NowPlayingView({
     const target = card?.querySelector<HTMLElement>(".mini-cover");
     if (!card || !target) return;
     const flip = playCoverFlip({ id: `cover:${track.id}`, source, target });
-    setFlipCoverActive(Boolean(flip));
     return () => flip?.cancel();
   }, []);
 
@@ -328,12 +317,9 @@ export function NowPlayingView({
       ref={stageRef}
       data-queue-visible={queueVisible}
       className={`now-playing-stage chrome-${chromeMode} ${isEntering ? "stage-entering" : ""} ${
-        wallRevealStarted ? "wall-reveal-started" : ""
-      } ${
         isPlaying ? "wall-playing" : "wall-paused"
       } ${lyricsOpen ? "lyrics-mode" : "ambient-mode"} ${keyboardSurfaceChange ? "keyboard-surface-change" : ""} ${
-        flipCoverActive ? "flip-cover-active" : ""
-      } ${fullscreen.active ? "now-fullscreen" : ""}`}
+        fullscreen.active ? "now-fullscreen" : ""}`}
       onMouseMove={wakeChrome}
       onPointerDownCapture={() => { pointerHeld.current = true; wakeChrome(); }}
       onMouseEnter={wakeChrome}
@@ -348,7 +334,6 @@ export function NowPlayingView({
         activeTrack={track}
         queue={wallQueue}
         isPlaying={isPlaying && !artistOpaque}
-        onInitialRevealStart={handleInitialWallRevealStart}
       />
       <NowPlayingArtistCanvas collectionIndex={collectionIndex} tracks={tracks} activeTrack={track} isPlaying={isPlaying} onOpaqueChange={setArtistOpaque} />
       <div className="now-canvas-grade" />

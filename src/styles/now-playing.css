@@ -214,7 +214,36 @@
   white-space: nowrap;
 }
 
-.now-track-card button {
+.now-track-copy .now-entity-link {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  text-transform: inherit;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.now-track-copy .now-entity-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.now-track-copy .now-entity-link:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: -1px;
+}
+
+.now-track-card .now-favorite {
   margin-top: clamp(12px, 0.8vw, 18px);
   width: 30px;
   height: 30px;
@@ -229,18 +258,18 @@
   transition: background var(--motion-micro) var(--motion-ease-standard), border-color var(--motion-micro) var(--motion-ease-standard), color var(--motion-micro) var(--motion-ease-standard), transform var(--motion-micro) var(--motion-ease-standard);
 }
 
-.now-track-card button:hover:not(:disabled),
+.now-track-card .now-favorite:hover:not(:disabled),
 .now-track-card .favorite-active {
   color: #ff2cae;
   border-color: rgba(255, 255, 255, 0.92);
   background: rgba(0, 0, 0, 0.34);
 }
 
-.now-track-card button:disabled {
+.now-track-card .now-favorite:disabled {
   opacity: 0.4;
 }
 
-.now-track-card button svg {
+.now-track-card .now-favorite svg {
   width: 16px;
   height: 16px;
 }

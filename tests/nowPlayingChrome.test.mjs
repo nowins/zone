@@ -14,7 +14,7 @@ bootstrap.window.close();
 
 // Isolate media/network leaves while exercising the real view, queue and controls.
 const leaves = {
-  NowPlayingMosaicCanvas: `import React, {useEffect} from 'react'; export function NowPlayingMosaicCanvas({onInitialRevealStart,isPlaying}) { useEffect(onInitialRevealStart, [onInitialRevealStart]); return React.createElement('canvas', {'data-mosaic-playing':String(isPlaying)}); }`,
+  NowPlayingMosaicCanvas: `import React from 'react'; export function NowPlayingMosaicCanvas({isPlaying}) { return React.createElement('canvas', {'data-mosaic-playing':String(isPlaying)}); }`,
   NowPlayingArtistCanvas: `import React,{useEffect} from 'react'; export function NowPlayingArtistCanvas({onOpaqueChange}) { useEffect(()=>{window.artistOpaqueChange=onOpaqueChange;return()=>{delete window.artistOpaqueChange;};},[onOpaqueChange]); return React.createElement('canvas'); }`,
   AudioGlowCanvas: "export function AudioGlowCanvas() { return null; }",
   Cover: `import React from 'react'; export function Cover() { return React.createElement('div', {className:'mini-cover'}); }`,
@@ -96,7 +96,7 @@ test("an opaque artist photo sleeps the covered mosaic while preserving music an
   } finally { await env.close(); }
 });
 
-test("the delayed track card completes before the idle countdown starts", async () => {
+test("the stage stays awake through the last tile even without a canvas callback", async () => {
   const env = await fixture(tracks, { settle: false });
   try {
     await env.advance(1699);

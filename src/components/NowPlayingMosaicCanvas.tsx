@@ -105,14 +105,12 @@ export function NowPlayingMosaicCanvas({
   queue = EMPTY_QUEUE,
   activeTrack,
   isPlaying,
-  onInitialRevealStart,
 }: {
   collectionIndex?: CollectionIndex;
   tracks: Track[];
   queue?: Track[];
   activeTrack: Track | null;
   isPlaying: boolean;
-  onInitialRevealStart?: () => void;
 }) {
   const surfaceRef = useRef<HTMLDivElement | null>(null);
   const sizeRef = useRef({ width: 0, height: 0, dpr: 1, dpiScale: 1 });
@@ -172,13 +170,12 @@ export function NowPlayingMosaicCanvas({
     if (!wallEntranceStartedRef.current) {
       wallEntranceStartedRef.current = true;
       wallRevealStartedAtRef.current = performance.now();
-      onInitialRevealStart?.();
     }
     invalidateRef.current();
 
     cacheRef.current = wallCache;
     return preloadWallImagesProgressively(wallAlbums, wallCache);
-  }, [onInitialRevealStart, wallKey, wallCache]);
+  }, [wallKey, wallCache]);
 
   useEffect(() => {
     motionEnabledRef.current = !reducedMotion;

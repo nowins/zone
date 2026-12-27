@@ -24,34 +24,14 @@
   animation: now-queue-enter var(--motion-nowQueue) var(--motion-nowQueueDelay) var(--motion-ease-entrance) both;
 }
 
-/* Hidden only by opacity: the 12px rise lives in the animation's from frame
-   (fill backwards pre-stages it during the delay), so a cover FLIP measuring
-   the card at mount sees the final resting rect. */
-.stage-entering .now-track-card {
-  animation: none;
-  opacity: 0;
-}
-
-.stage-entering.wall-reveal-started .now-track-card {
-  animation: now-track-info-enter var(--motion-nowCard) var(--motion-nowCardDelay) var(--motion-ease-entrance) both;
+/* The card keeps its final geometry for FLIP. Copy never waits on artwork. */
+.stage-entering .now-track-copy {
+  animation: now-track-info-enter var(--motion-coverInfo) var(--motion-coverInfoDelay) var(--motion-ease-standard) both;
 }
 
 .stage-entering .now-transport {
   opacity: 1;
   transform: none;
-}
-
-/* Hold the landing geometry still; copy arrives during the flight tail.
-   The flight owns only artwork visibility and its short outline hand-off. */
-.stage-entering.flip-cover-active .now-track-card {
-  animation: none;
-  opacity: 1;
-  transform: none;
-  transition: none;
-}
-
-.stage-entering.flip-cover-active .now-track-copy {
-  animation: now-track-info-enter var(--motion-coverInfo) var(--motion-coverInfoDelay) var(--motion-ease-standard) both;
 }
 
 @media (max-height: 800px) {

@@ -182,14 +182,13 @@ test("queue and shared bottom controls follow the compact Zune layout", () => {
 
 test("now playing enters in layered Zune order without delaying transport", () => {
   assert.ok(nowPlayingView.includes('isEntering ? "stage-entering"'));
-  assert.ok(nowPlayingView.includes('wallRevealStarted ? "wall-reveal-started"'));
-  assert.ok(nowPlayingView.includes("onInitialRevealStart={handleInitialWallRevealStart}"));
+  assert.ok(!nowPlayingView.includes("onInitialRevealStart"), "metadata is independent of canvas startup");
   assert.ok(animationCss.includes(".stage-entering .now-side-panel"));
-  assert.ok(cssRule(animationCss, ".stage-entering .now-track-card").includes("opacity: 0"));
-  assert.ok(animationCss.includes(".stage-entering.wall-reveal-started .now-track-card"));
+  assert.ok(!animationCss.includes(".stage-entering .now-track-card"), "the FLIP target always has final geometry");
+  assert.ok(cssRule(animationCss, ".stage-entering .now-track-copy").includes("now-track-info-enter"));
   assert.ok(animationCss.includes(".stage-entering .now-transport"));
   assert.ok(animationCss.includes("animation: now-queue-enter var(--motion-nowQueue) var(--motion-nowQueueDelay)"));
-  assert.ok(animationCss.includes("animation: now-track-info-enter var(--motion-nowCard) var(--motion-nowCardDelay)"));
+  assert.ok(animationCss.includes("animation: now-track-info-enter var(--motion-coverInfo) var(--motion-coverInfoDelay)"));
 });
 
 test("lyrics word fill follows the media clock at animation-frame cadence", () => {

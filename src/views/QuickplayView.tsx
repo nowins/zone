@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
 import { usePlaybackPosition, type PlaybackPosition } from "../hooks/usePlaybackPosition";
 import type { MouseEvent } from "react";
 import { ChevronLeft, ChevronRight, Play } from "lucide-react";
@@ -106,6 +106,7 @@ export function QuickplayView({
   onTogglePodcastPin?: (feedId: string) => void;
 }) {
   const reducedMotion = useReducedMotion();
+  const continueCover = useRef<HTMLButtonElement>(null);
   // A podcast owns the shared audio element. Continue must not treat the
   // leftover music track as a live session, or resume would restart the show.
   const musicActiveTrack = podcastActive ? null : activeTrack;
@@ -338,12 +339,12 @@ export function QuickplayView({
   // Cover and caption share one action: resume the live music session, or
   // start the fallback album. Never restart an album just because the
   // current track happens to be its first song.
-  function handleContinueActivate(event?: MouseEvent<HTMLButtonElement>) {
+  function handleContinueActivate() {
     if (!continueItem) return;
     if (continueTrack) {
       onResumePlayback();
-      if (!reducedMotion && continueTrack.cover_path && event) {
-        const cover = event.currentTarget.querySelector<HTMLElement>(".cover");
+      if (!reducedMotion && continueTrack.cover_path) {
+        const cover = continueCover.current?.querySelector<HTMLElement>(".cover");
         if (cover) registerCoverFlipSource(`cover:${continueTrack.id}`, cover);
       }
       onOpenNowPlaying();
@@ -412,6 +413,7 @@ export function QuickplayView({
                 }}
               >
               <button
+                ref={continueCover}
                 className="quick-cover-button"
                 data-collection-focus="quick-continue"
                 onClick={handleContinueActivate}
@@ -424,7 +426,7 @@ export function QuickplayView({
                 />
                 <span className="quick-play-cue"><Play size={25} fill="currentColor" /></span>
               </button>
-              <button className="quick-caption" data-collection-focus="quick-continue-caption" title={`${continueTitle}\n${continueSubtitle}`} onClick={() => handleContinueActivate()}>
+              <button className="quick-caption" data-collection-focus="quick-continue-caption" title={`${continueTitle}\n${continueSubtitle}`} onClick={handleContinueActivate}>
                 <strong>{continueTitle}</strong>
                 <span>{continueSubtitle}</span>
               </button>
