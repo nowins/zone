@@ -99,6 +99,15 @@ type MosaicFlipArtwork = {
 
 type MosaicTileArtwork = { image: IrisMediaImage | null; previous: IrisMediaImage | null; mix: number };
 
+type PreparedCell = {
+  tile: MosaicTile;
+  tileReveal: number;
+  revealScale: number;
+  flip: TileFlip;
+  frame: MosaicTileArtwork;
+};
+type PreparedGrid = { settled: PreparedCell[] | null };
+
 export function NowPlayingMosaicCanvas({
   collectionIndex,
   tracks,
@@ -243,6 +252,7 @@ export function NowPlayingMosaicCanvas({
     // Undefined until the first visible frame, null after a rejected context.
     let gpu: IrisGpuRenderer | null | undefined;
     let fallback: HTMLCanvasElement | null = null;
+    const grid: PreparedGrid = { settled: null };
     const releaseGpu = () => {
       gpu?.canvas.removeEventListener("webglcontextlost", invalidate);
       gpu?.dispose();
@@ -295,6 +305,7 @@ export function NowPlayingMosaicCanvas({
           flipArtworkRef,
           gpu,
           cacheRef.current.images,
+          grid,
         );
         if (wall) {
           if (gpu && wall !== gpu.canvas) releaseGpu();
@@ -304,6 +315,7 @@ export function NowPlayingMosaicCanvas({
           }
         }
         if (flipRef.current.tileIndex < 0 && pendingAlbumsRef.current) {
+          grid.settled = null;
           albumsRef.current = pendingAlbumsRef.current;
           pendingAlbumsRef.current = null;
           flipRef.current = createMosaicFlipState();
@@ -318,7 +330,7 @@ export function NowPlayingMosaicCanvas({
         return;
       }
       if (isDocumentVisible() && ((isPlayingRef.current && motionEnabledRef.current) || flipRef.current.tileIndex >= 0
-        || time < settleUntilRef.current || artworkRef.current.some(state => state.previous)
+        || (!grid.settled && (time < settleUntilRef.current || artworkRef.current.some(state => state.previous)))
         || (motionEnabledRef.current && time < wallRevealStartedAtRef.current + NOW_PLAYING_MOTION.mosaicLightReveal))) {
         frameRef.current = window.requestAnimationFrame(draw);
       } else {
@@ -339,6 +351,8 @@ export function NowPlayingMosaicCanvas({
       }
     };
     const invalidate = () => {
+      // Decode, album, viewport, motion and visibility changes all arrive here.
+      grid.settled = null;
       settleUntilRef.current = performance.now() + NOW_PLAYING_MOTION.canvasSettle;
       sync();
     };
@@ -393,12 +407,11 @@ function drawMosaic(
   flipArtworkRef: { current: MosaicFlipArtwork | null },
   gpu: IrisGpuRenderer | null,
   imageCache: Map<string, IrisMediaImage>,
+  grid: PreparedGrid,
 ) {
   const { width, height, dpr } = size;
   if (width <= 1 || height <= 1) return null;
 
-  const readyAlbums = albums.filter(album => album.coverPath && imageCache.has(album.coverPath));
-  const fallbackImages = readyAlbums.map(album => imageCache.get(album.coverPath!)!);
   updateMosaicFlipState(flipState, tiles, {
     isPlaying: isPlaying && motionEnabled,
     albums,
@@ -413,6 +426,7 @@ function drawMosaic(
   });
   if (flipArtworkRef.current && (flipState.tileIndex !== flipArtworkRef.current.tileIndex
     || flipState.startedAt !== flipArtworkRef.current.startedAt)) {
+    grid.settled = null;
     const completed = flipArtworkRef.current;
     const state = artwork[completed.tileIndex];
     if (state) {
@@ -434,7 +448,10 @@ function drawMosaic(
 
   // Advance artwork once before choosing a renderer. A rejected GPU frame can
   // then redraw every tile without retargeting a dissolve or changing a turn.
-  const prepared = tiles.map((tile, index) => {
+  const base = grid.settled;
+  const fallbackImages = base ? [] : albums.flatMap(album =>
+    album.coverPath ? imageCache.get(album.coverPath) ?? [] : []);
+  const prepare = (tile: MosaicTile, index: number): PreparedCell => {
     const tileReveal = mosaicTileRevealAmount(tile.seed, revealElapsed, motionEnabled);
     const flip = flipState.tileIndex === index && flipArtworkRef.current
       ? { progress: (time - flipState.startedAt) / flipState.duration, direction: flipState.direction, artwork: flipArtworkRef.current }
@@ -451,7 +468,21 @@ function drawMosaic(
     const image = isFlipping ? (turn.back ? flip.artwork.back : flip.artwork.front) : state.image;
     return { tile, tileReveal, revealScale: mosaicTileRevealScale(tile.seed, revealElapsed, motionEnabled),
       flip, frame: { image, previous: isFlipping ? null : state.previous, mix } };
-  });
+  };
+
+  // A turn changes one face. Keep the unturned inputs immutable for damage
+  // comparison and reuse the exact frame if the GPU rejects a presentation.
+  let prepared = base;
+  if (!prepared) {
+    prepared = tiles.map(prepare);
+    if (flipState.tileIndex < 0 && prepared.every(c => c.tileReveal === 1 && !c.frame.previous)) {
+      grid.settled = prepared;
+    }
+  } else if (flipState.tileIndex >= 0) {
+    const index = flipState.tileIndex;
+    prepared = prepared.slice();
+    prepared[index] = prepare(tiles[index], index);
+  }
 
   if (gpu) {
     try {

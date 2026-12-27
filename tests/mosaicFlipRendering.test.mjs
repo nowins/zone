@@ -461,6 +461,44 @@ test("the GPU wall receives raw covers and matches the settled Canvas tile bound
   }
 });
 
+test("a static pause sleeps after its last frame and wakes on actual changes", async () => {
+  const fixture = await createWallFixture({ gpu: true });
+  try {
+    fixture.step(2400);
+    await fixture.render({ playing: false });
+    fixture.step(16);
+    const before = fixture.gpu.finishes;
+    for (let i = 0; i < 115; i++) fixture.step(16);
+    assert.equal(fixture.gpu.finishes - before, 0);
+    assert.equal(fixture.frameCount(), 0);
+    fixture.resize(920, 620);
+    fixture.step(16);
+    assert.equal(fixture.gpu.finishes, before + 1);
+    assert.equal(fixture.frameCount(), 0);
+    await fixture.render({ playing: true });
+    fixture.step(16);
+    assert.equal(fixture.frameCount(), 1);
+  } finally { await fixture.dispose(); }
+});
+
+test("settled lighting and a turn never recompute unrelated tile artwork", async () => {
+  const fixture = await createWallFixture({ gpu: true });
+  try {
+    fixture.step(2100);
+    const start = fixture.advanceCount(), passes = fixture.gpu.finishes;
+    for (let i = 0; i < 110; i++) fixture.step(40);
+    assert.equal(fixture.gpu.finishes - passes, 110, "all light samples still reach the output");
+    assert.ok(fixture.observedFlip().tileIndex >= 0, "the test includes both lighting and a turn");
+    assert.equal(fixture.advanceCount() - start, 0, "only the turning face can change");
+    fixture.step(2900);
+    assert.ok(fixture.advanceCount() > start, "landing resolves the new album assignment");
+    const landed = fixture.advanceCount();
+    fixture.changeDpi(1.5);
+    fixture.step(16);
+    assert.ok(fixture.advanceCount() > landed, "a new raster cannot reuse stale coverage");
+  } finally { await fixture.dispose(); }
+});
+
 test("unchanged covers reuse the unlit texture while the light pass continues", async () => {
   const fixture = await createWallFixture({ gpu: true });
   try {
@@ -626,8 +664,8 @@ test("GPU rejection during a back-face fade retains its decoded face and animati
     assert.deepEqual(fallback.map(draw => draw.cover), [back.cover]);
     assert.equal(fallback[0].alpha, gpuFace.opacity / (89 / 255), "the same quantized alpha is applied once to the flattened fallback");
     assert.equal(fixture.observedFlip().startedAt, turning.startedAt);
-    assert.equal(fixture.advanceCount() - before, buildCanvasMosaicTiles(1180, 760, []).length - 1,
-      "the captured turn never enters a replacement dissolve");
+    assert.equal(fixture.advanceCount() - before, 0,
+      "neither the captured turn nor cached neighbours re-enter replacement during fallback");
     await fixture.render({ playing: false });
     fixture.finishTurn({ slot }, back.cover);
     fixture.step(2000);

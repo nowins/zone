@@ -41,10 +41,12 @@ function project({ tile, flip, revealScale }: Cell, camera: MosaicCamera) {
 function damage(gpu: IrisGpuRenderer, size: Viewport, camera: MosaicCamera, cells: Cell[]): Damage {
   const old = presented.get(gpu);
   if (!old || old.size !== size || old.cells.length !== cells.length) return "full";
+  if (old.cells === cells) return "light";
   let dirty: number[] | undefined;
   let turning = false;
   for (let i = 0; i < cells.length; i++) {
     const a = old.cells[i], b = cells[i];
+    if (a === b) continue;
     if (a.tile !== b.tile) return "full";
     if (a.flip || b.flip || a.tileReveal !== b.tileReveal || a.revealScale !== b.revealScale ||
         a.frame.image !== b.frame.image || a.frame.previous !== b.frame.previous || a.frame.mix !== b.frame.mix) {
