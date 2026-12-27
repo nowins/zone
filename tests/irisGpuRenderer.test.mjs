@@ -174,6 +174,29 @@ test("wall and artist surfaces link only their own programs on both GL versions"
   }
 });
 
+test("only an opaque Windows Chromium wall requests retained low-latency presentation", () => {
+  for (const [scene, windows, supported] of [["opaque-wall", true, true], ["opaque-wall", true, false],
+    ["opaque-wall", false, true], ["wall", true, true], ["artist", true, true], ["both", true, true]]) {
+    const env = recordingGpu(true);
+    const requested = [];
+    env.document.defaultView = {navigator:{userAgent: windows ? "Windows NT 10.0 Chrome/159" : "Linux Chrome/159"}};
+    const canvas = env.document.createElement("canvas");
+    const get = canvas.getContext;
+    canvas.getContext = (kind, attributes) => {
+      requested.push(attributes);
+      if (attributes.desynchronized && !supported) throw new Error("unsupported");
+      return get(kind, attributes);
+    };
+    const renderer = createIrisGpuRenderer(env.document, 40, scene);
+    assert.ok(renderer);
+    const lowLatency = scene === "opaque-wall" && windows;
+    assert.equal(!!requested[0].desynchronized, lowLatency);
+    assert.equal(requested.at(-1).alpha, !(lowLatency && supported));
+    assert.equal(requested.at(-1).preserveDrawingBuffer, lowLatency && supported);
+    renderer.dispose();
+  }
+});
+
 test("one shared vertex shader per renderer and no synchronous query before the last link", () => {
   for (const webgl2 of [true, false]) {
     for (const [scene, links] of [["wall", 2], ["artist", 3], ["both", 5]]) {

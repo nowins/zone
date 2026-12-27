@@ -276,7 +276,7 @@ export function NowPlayingMosaicCanvas({
           if (returning?.available && returning.canvas.ownerDocument === surface.ownerDocument) gpu = returning;
           else {
             returning?.dispose();
-            try { gpu = createIrisGpuRenderer(surface.ownerDocument, WALL_MAX_IMAGE_CACHE, "wall"); }
+            try { gpu = createIrisGpuRenderer(surface.ownerDocument, WALL_MAX_IMAGE_CACHE, "opaque-wall"); }
             catch { gpu = null; }
           }
           gpu?.canvas.addEventListener("webglcontextlost", invalidate);

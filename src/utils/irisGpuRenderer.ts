@@ -234,7 +234,7 @@ void main() {
   gl_FragColor = vec4(color, glyph.a * uOpacity);
 }`;
 
-type IrisScene = "wall" | "artist" | "both";
+type IrisScene = "wall" | "artist" | "both" | "opaque-wall";
 
 /** A bounded media renderer; it has no clock and performs no GPU readback. */
 export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX_TEXTURES, scene: IrisScene = "both"): IrisGpuRenderer | null {
@@ -246,14 +246,24 @@ export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX
       alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
       preserveDrawingBuffer: false,
     };
-    gl = canvas.getContext("webgl2", attributes);
+    // Only the stage's opaque, single-pass output can bypass the extra
+    // compositor queue. Keep its last frame intact between presentations.
+    const agent = ownerDocument.defaultView?.navigator.userAgent ?? "";
+    if (scene === "opaque-wall" && /Windows NT/.test(agent) && /Chrome\//.test(agent)) {
+      try {
+        gl = canvas.getContext("webgl2", {
+          ...attributes, alpha: false, desynchronized: true, preserveDrawingBuffer: true,
+        });
+      } catch { /* Retry with the portable context below. */ }
+    }
+    gl ??= canvas.getContext("webgl2", attributes);
     version2 = Boolean(gl);
     if (!gl) gl = canvas.getContext("webgl", attributes);
   } catch { return null; }
   if (!gl) return null;
   let renderer: IrisGpuRenderer | null = null;
   try {
-    renderer = initializeRenderer(canvas, gl, version2, sourceLimit, scene);
+    renderer = initializeRenderer(canvas, gl, version2, sourceLimit, scene === "opaque-wall" ? "wall" : scene);
     return renderer;
   } finally {
     if (!renderer) retireContext(canvas, gl);

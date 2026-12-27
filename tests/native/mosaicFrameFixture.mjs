@@ -11,7 +11,7 @@ function renderer(version, scene) {
   const canvas = document.createElement("canvas");
   const get = canvas.getContext.bind(canvas);
   if (version === 1) canvas.getContext = (kind, ...rest) => kind === "webgl2" ? null : get(kind, ...rest);
-  const gpu = createIrisGpuRenderer({ createElement: () => canvas }, WALL_MAX_IMAGE_CACHE, scene);
+  const gpu = createIrisGpuRenderer({ createElement: () => canvas, defaultView: window }, WALL_MAX_IMAGE_CACHE, scene);
   const gl = get(version === 2 ? "webgl2" : "webgl");
   if (!gl || !gpu) throw Error("WebGL " + version + " unavailable");
   let draws = 0, wall = null;
@@ -48,7 +48,7 @@ function renderer(version, scene) {
 }
 
 export async function compare(width, height, dpiScale, version) {
-  const work = renderer(version, "wall");
+  const work = renderer(version, "opaque-wall");
   let rgba;
   // Use independent damage histories with the very same context and shaders.
   // The reference overwrites the texture only after we have read both layers.
