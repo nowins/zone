@@ -22,6 +22,16 @@ const lyricsSourceBrowserSource = readFileSync("src/components/lyricsStage/Lyric
 const lyricsHookSource = readFileSync("src/hooks/useLyrics.ts", "utf8");
 const lyricsCss = readFileSync("src/styles/lyrics.css", "utf8");
 
+test("vector surfaces stay local to playback controls and never promote an entire list", () => {
+  const selectors = [...baseCss.matchAll(/([^{}]+)\{\s*will-change:\s*transform;\s*\}/g)]
+    .map(match => match[1].replace(/\/\*[\s\S]*?\*\//g, "").trim()).filter(selector => selector.includes("svg"));
+  assert.equal(selectors.length, 1);
+  const [scope] = selectors;
+  assert.match(scope, /\.shell:has\(> \.workspace:is\(\[data-page="quickplay"\], \[data-page="nowPlaying"\]\)\)/);
+  assert.match(scope, /\.now-panel-current/);
+  assert.doesNotMatch(scope, /(?:\.shell|\.quickplay|\.queue-row|\.now-panel-tracks|\.now-playing-stage)\s+svg\b/);
+});
+
 test("the empty artist canvas keeps its layout box without painting or filtering", () => {
   const body = nowPlayingCss.match(/\.now-artist-canvas\[width="0"\]\s*\{([^}]*)\}/)?.[1] ?? "";
   assert.match(body, /visibility:\s*hidden/);

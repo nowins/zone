@@ -56,6 +56,20 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
   };
+  const checkIcons = async selectors => {
+    const result = await script(selectors => {
+      const isolated = icon => getComputedStyle(icon).willChange.includes('transform');
+      return {
+        controls: selectors.map(selector => {
+          const icon = document.querySelector(selector);
+          return !!icon && isolated(icon) && getComputedStyle(icon).visibility === 'visible';
+        }),
+        otherRows: [...document.querySelectorAll('.now-panel-tracks button:not(.now-panel-current) svg')].filter(isolated).length,
+      };
+    }, selectors);
+    assert.deepEqual(result, { controls: selectors.map(() => true), otherRows: 0 },
+      'Only the visible controls and the current row need separate vector surfaces');
+  };
   const enter = async () => {
     await keyboardMode();
     const entry = await asynchronous(async () => {
@@ -93,6 +107,7 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
     assert.equal(glow.differences, 0, 'Glow damage must match full clearing at every pixel');
     for (const [width, height] of [[1180, 760], [920, 620]]) {
       await resize(width, height);
+      await checkIcons(['.titlebar .window-controls svg', '.player .zune-play svg']);
       const entry = await enter();
       await delay(2400);
       const presentation = await script(() => {
@@ -104,6 +119,7 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
           settled: getComputedStyle(stage).opacity === '1' && !stage.getAnimations().some(a => a.animationName === 'now-stage-dissolve') };
       });
       assert.deepEqual(presentation, { blank: true, measured: true, hidden: true, settled: true });
+      await checkIcons(['.now-back svg', '.now-transport .zune-play svg']);
       await screenshot('stage-' + width);
       const evidence = await asynchronous(async () => {
         const stage = document.querySelector('.now-playing-stage');
@@ -208,6 +224,8 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
       .find(button => button.textContent === '收藏').click());
     await until(() => script(() => !!document.querySelector('.workspace .collection-connected') &&
       !document.querySelector('.motion-departure')), 'Library ready for handoff');
+    assert.equal(await script(() => getComputedStyle(document.querySelector('.player .zune-play svg')).willChange),
+      'auto', 'Other browsing pages keep their existing layer policy');
     await keyboardMode();
     const library = await asynchronous(async () => {
       const canvas = document.querySelector('.shell > .audio-glow-canvas');

@@ -176,6 +176,14 @@ input:focus-visible {
   background: linear-gradient(180deg, var(--accent) 0%, #ff198c 42%, var(--accent-orange) 100%);
 }
 
+/* Keep vector antialiasing on small surfaces instead of full-width raster
+   tiles. Limit promotion to fixed controls and the current queue marker. */
+.shell:has(> .workspace:is([data-page="quickplay"], [data-page="nowPlaying"])) > :is(.titlebar, .player) svg,
+.quickplay :is(.quick-pins-empty, .quick-play-cue, .quick-panorama-edges) svg,
+.now-playing-stage :is(.now-back, .now-favorite, .now-transport, .now-panel-current) svg {
+  will-change: transform;
+}
+
 /* Keep the live glow behind both the page and its transport, outside pivots. */
 .shell > .audio-glow-canvas {
   z-index: -1;
