@@ -390,7 +390,9 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
   // This renderer has exclusive use of its context. A lighting-only pass
   // leaves the same program and vertex buffer bound for the next frame.
   let outputProgram: Program | null = null;
+  let outputBound = false;
   function geometry(program: Program, data: Float32Array) {
+    outputBound = false;
     outputProgram = null;
     context.useProgram(program.program);
     context.bindBuffer(context.ARRAY_BUFFER, vertexBuffer);
@@ -418,6 +420,7 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
     if (cached) { cache.delete(source); cache.set(source, cached); return cached; }
     const { width, height } = irisMediaImageSize(source);
     if (failedTextures.has(source) || width < 1 || height < 1 || Math.max(width, height) > maximumEdge) return null;
+    outputBound = false;
     const texture = context.createTexture();
     if (!texture) return null;
     try {
@@ -438,18 +441,31 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
     }
     return texture;
   }
+  const colorNames = ["uPrimary", "uHighlight1", "uHighlight2"];
+  const wallColors: (RgbColor & { a?: number })[] = [];
+  let wallFrame: IrisFrame | null = null;
+  let wallOpacity = -1;
   function lighting(program: Program, palette: IrisPalette, timeSeconds: number, pathIndex = 0) {
     const positions = createMosaicColorFieldMotion(timeSeconds, pathIndex);
     const dpi = Math.max(1, frame.dpiScale);
-    two(program, "uLogicalSize", frame.width, frame.height); two(program, "uRasterSize", raster.width, raster.height);
-    one(program, "uDpi", dpi);
-    for (const [name, color] of [["uPrimary", palette[0]], ["uHighlight1", palette[1]], ["uHighlight2", palette[2]]] as const) {
-      context.uniform4f(location(program, name), unit(color.r / 255), unit(color.g / 255), unit(color.b / 255), unit(color.a ?? 1));
+    // Uniforms belong to the linked program, even across intervening cover draws.
+    if (program !== wallProgram || wallFrame !== frame) {
+      two(program, "uLogicalSize", frame.width, frame.height); two(program, "uRasterSize", raster.width, raster.height);
+      one(program, "uDpi", dpi);
+      if (program === wallProgram) wallFrame = frame;
+    }
+    for (let i = 0; i < colorNames.length; ++i) {
+      const color: RgbColor & { a?: number } = palette[i];
+      const last = program === wallProgram ? wallColors[i] : undefined;
+      if (last && last.r === color.r && last.g === color.g && last.b === color.b && last.a === color.a) continue;
+      context.uniform4f(location(program, colorNames[i]), unit(color.r / 255), unit(color.g / 255), unit(color.b / 255), unit(color.a ?? 1));
+      if (program === wallProgram) wallColors[i] = { ...color };
     }
     two(program, "uLight1", positions.highlight1[0] * frame.width * dpi, positions.highlight1[1] * frame.height * dpi);
     two(program, "uLight2", positions.highlight2[0] * frame.width * dpi, positions.highlight2[1] * frame.height * dpi);
   }
   function outputGeometry(program: Program) {
+    if (outputBound && outputProgram === program) return;
     context.disable(context.SCISSOR_TEST);
     // FBO texture coordinates use GL's lower-left origin.
     if (outputProgram !== program) {
@@ -459,6 +475,7 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
     context.bindFramebuffer(context.FRAMEBUFFER, null); context.viewport(0, 0, raster.width, raster.height);
     context.disable(context.BLEND);
     bindTexture(program, "uImage", targetTexture!, 0);
+    outputBound = true;
   }
 
   return {
@@ -466,6 +483,7 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
     get rasterSize() { return { ...raster }; },
     begin(nextFrame, clip, clears) {
       started = false;
+      outputBound = false;
       if (!available()) return false;
       try {
         positive(nextFrame.dpiScale);
@@ -514,7 +532,8 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
     },
     cover(options) {
       if (!coverProgram || !started || !available()) return false;
-      const image = sourceTexture(options.image), previous = sourceTexture(options.previous ?? options.image);
+      const image = sourceTexture(options.image);
+      const previous = options.previous && options.previous !== options.image ? sourceTexture(options.previous) : image;
       if (!image || !previous) return false;
       try {
         let uv = options.uv, previousUv = options.previousUv;
@@ -543,7 +562,12 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
     finishWall(options) {
       if (!wallProgram || !started || !available()) return null;
       outputGeometry(wallProgram); lighting(wallProgram, options.palette, options.timeSeconds, options.pathIndex);
-      one(wallProgram, "uOpacity", unit(options.opacity)); drawQuad();
+      const opacity = unit(options.opacity);
+      if (opacity !== wallOpacity) {
+        one(wallProgram, "uOpacity", opacity);
+        wallOpacity = opacity;
+      }
+      drawQuad();
       return available() ? canvas : null;
     },
     photo(options) {

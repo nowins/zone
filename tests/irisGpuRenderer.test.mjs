@@ -262,6 +262,39 @@ test("decoded image dimensions are independent of its display size and Canvas ke
   assert.deepEqual(irisMediaImageSize({ width: 1600, height: 900 }), { width: 1600, height: 900 });
 });
 
+test("steady light changes submit only moving positions and one complete draw", () => {
+  for (const version of [true, false]) {
+    const { document, calls } = recordingGpu(version);
+    const renderer = createIrisGpuRenderer(document, 40, "wall");
+    const frame = { width: 64, height: 48, rasterScale: 1, dpiScale: 1 };
+    const light = { palette: [80, 90, 120].map(r => ({ r, g: 20, b: 10 })), timeSeconds: 0, opacity: 1 };
+    try {
+      assert.ok(renderer.begin(frame));
+      assert.ok(renderer.finishWall(light));
+      const start = calls.length;
+      for (let i = 1; i <= 60; i++) assert.ok(renderer.finishWall({ ...light, timeSeconds: i / 60 }));
+      const steady = calls.slice(start);
+      assert.equal(steady.length, 60 * 3);
+      assert.equal(steady.filter(c => c.name === "drawElements").length, 60);
+      for (const name of ["uLight1","uLight2"]) {
+        const path = steady.filter(c => c.name === "uniform2f" && c.args[0].name === name);
+        assert.equal(path.length, 60);
+        assert.notDeepEqual(path[0].args, path[59].args);
+      }
+      light.palette[2].g = 200;
+      assert.ok(renderer.finishWall({ ...light, opacity: .3 }));
+      const last = name => calls.findLast(c => c.args[0]?.name === name).args;
+      assert.equal(last("uHighlight2")[2], 200 / 255);
+      assert.equal(last("uOpacity")[1], .3);
+      assert.ok(renderer.begin({ ...frame, dpiScale: 2, width: 75 }));
+      assert.ok(renderer.finishWall(light));
+      assert.equal(calls.findLast(c => c.name === "bindFramebuffer").args[1], null);
+      assert.deepEqual(last("uLogicalSize").slice(1), [75,48]);
+      assert.equal(last("uDpi")[1], 2);
+    } finally { renderer.dispose(); }
+  }
+});
+
 test("steady lighting reuses the output quad until the next material draw", () => {
   for (const version of [true, false]) {
     const { document, calls } = recordingGpu(version);
