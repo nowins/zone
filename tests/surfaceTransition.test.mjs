@@ -84,6 +84,33 @@ test("entering immersive playback freezes the complete light shell without dupli
   }
 });
 
+test("only a fully covered outgoing stage retires its two redundant backings", t => {
+  const { document, host, motion, mount } = setup(t);
+  const shell = host.closest(".shell");
+  shell.dataset.pageMotion = "managed";
+  shell.classList.add("shell-now-playing");
+  shell.style.backgroundColor = "rgb(10, 11, 12)";
+  for (const [opacity, width, transform, covered] of [
+    ["1", 2360, "none", true], [".5", 2360, "none", false],
+    ["1", 0, "none", false], ["1", 2360, "translateX(8px)", false],
+  ]) {
+    const page = mount("now-playing-stage");
+    page.style.opacity = opacity;
+    page.style.transform = transform;
+    page.innerHTML = '<div class="now-mosaic-surface"><canvas class="now-mosaic-canvas" height="1520"></canvas></div>';
+    page.querySelector("canvas").width = width;
+    motion.prepare("nowPlaying", "quickplay", resolvePageTransition("nowPlaying", "quickplay"), true);
+    assert.equal(page.style.background, "", "do not alter the live page before adoption");
+    mount("quickplay");
+    motion.enter();
+    const exit = document.querySelector(".motion-departure > .shell");
+    assert.equal(exit.style.background === "none", covered);
+    assert.equal(page.style.background === "none", covered);
+    assert.equal(shell.style.backgroundColor, "rgb(10, 11, 12)");
+    motion.stop();
+  }
+});
+
 test("a managed stage hands off its actual pixels only after React detaches it", async t => {
   const { document, host, motion, animations, mount } = setup(t);
   const window = document.defaultView;

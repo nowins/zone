@@ -154,9 +154,17 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
   copy.style.width = `${rect.width}px`;
   copy.style.height = `${rect.height}px`;
   copy.style.margin = "0";
+  // A settled music stage has an opaque, full-bleed canvas (including its
+  // CSS fill). Keep the shell backing for partial arrivals and missing frames.
+  const wall = detachingPage?.matches(".now-playing-stage")
+    ? detachingPage.querySelector<HTMLCanvasElement>(".now-mosaic-surface > canvas.now-mosaic-canvas")
+    : null;
+  const stage = wall?.width && wall.height && detachingPage ? readSurfaceFrame(detachingPage) : null;
+  const covered = stage?.opacity === "1" && stage.transform === "none";
   const surfaceStyle = window.getComputedStyle(node);
   // The background must fade with the animated copy, not its stationary clip.
-  copy.style.backgroundColor = surfaceStyle.backgroundColor === "rgba(0, 0, 0, 0)" ? "var(--app-bg)" : surfaceStyle.backgroundColor;
+  if (covered) copy.style.background = "none";
+  else copy.style.backgroundColor = surfaceStyle.backgroundColor === "rgba(0, 0, 0, 0)" ? "var(--app-bg)" : surfaceStyle.backgroundColor;
   if (node.matches(".shell")) copy.style.color = surfaceStyle.color;
   const layer = document.createElement("div");
   layer.className = "motion-departure";
@@ -198,6 +206,7 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
       source.querySelectorAll("[id],[autofocus],[data-collection-focus]").forEach(removeLiveAttributes);
       slot.replaceWith(source);
     }
+    if (covered && detachingPage) detachingPage.style.background = "none";
     for (const [target, style] of frozen) Object.assign(target.style, style);
     for (const [target, [left, top]] of positions) {
       target.scrollLeft = left;

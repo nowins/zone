@@ -160,14 +160,18 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
           document.querySelector('.now-back').click();
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           const shell = document.querySelector('.motion-departure');
-          return { inert: shell?.inert, stage: shell?.contains(stage), wall: shell?.contains(wall),
+          const singleBacking = [shell.firstElementChild, stage].every(node => {
+            const style = getComputedStyle(node);
+            return style.backgroundImage === 'none' && style.backgroundColor === 'rgba(0, 0, 0, 0)';
+          });
+          return { singleBacking, inert: shell?.inert, stage: shell?.contains(stage), wall: shell?.contains(wall),
             glow: shell?.contains(glow), alpha: shell && getComputedStyle(shell.firstElementChild).opacity,
             audio: document.querySelectorAll('audio').length, paused: fade?.playState === 'paused',
             fadeOnly: fade?.effect.getKeyframes().every(key => !('transform' in key)) };
         } finally { Element.prototype.animate = animate; }
       });
       await screenshot('departure-' + width);
-      assert.deepEqual(evidence, { inert: true, stage: true, wall: true, glow: true, alpha: '1', audio: 1, paused: true, fadeOnly: true });
+      assert.deepEqual(evidence, { singleBacking: true, inert: true, stage: true, wall: true, glow: true, alpha: '1', audio: 1, paused: true, fadeOnly: true });
       const retired = await asynchronous(async () => {
         const shell = document.querySelector('.motion-departure > .shell');
         const glow = shell.querySelector('.audio-glow-canvas');
