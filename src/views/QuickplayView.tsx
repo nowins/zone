@@ -362,7 +362,9 @@ export function QuickplayView({
       event.target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: rect.left + 12, clientY: rect.bottom }));
     }}>
       {showBackdrop && <div className="quickplay-backdrop" ref={panorama.backdropRef} aria-hidden="true" />}
-      <div className="quickplay-ghost" ref={panorama.titleRef} aria-hidden="true">quickplay</div>
+      <div className="quickplay-ghost" ref={panorama.titleRef} aria-hidden="true">
+        <span>qu</span><span>ick</span><span>pl</span><span>ay</span>
+      </div>
       {empty ? (
         <div className="quickplay-empty-content">
           <button onClick={() => onOpenCollection("albums")}>打开收藏并添加音乐</button>

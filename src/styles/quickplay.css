@@ -124,6 +124,23 @@
   pointer-events: none;
 }
 
+/* At high DPI these oversized glyphs are paths. Keep their antialiasing
+   targets local while the parent alone carries the panorama transform. */
+@supports (overflow-clip-margin: 0.1em) {
+  @media (min-resolution: 1.5dppx) {
+    .quickplay-ghost > span {
+      display: inline-block;
+      transform: translateZ(0);
+      /* The 0.8em line box excludes descenders. Keep their ink and the
+         negative letter-spacing overhang without changing the baseline. */
+      padding-bottom: 0.2em;
+      margin-bottom: -0.2em;
+      overflow: clip;
+      overflow-clip-margin: 0.1em;
+    }
+  }
+}
+
 .quick-group {
   position: relative;
   z-index: 1;

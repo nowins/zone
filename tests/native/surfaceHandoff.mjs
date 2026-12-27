@@ -108,6 +108,25 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
     for (const [width, height] of [[1180, 760], [920, 620]]) {
       await resize(width, height);
       await checkIcons(['.titlebar .window-controls svg', '.player .zune-play svg']);
+      const title = await script(() => {
+        const ghost = document.querySelector('.quickplay-ghost');
+        const reference = ghost.cloneNode(false);
+        reference.textContent = 'quickplay';
+        reference.style.visibility = 'hidden';
+        ghost.after(reference);
+        try {
+          const a = ghost.getBoundingClientRect(), b = reference.getBoundingClientRect();
+          const parts = Array.from(ghost.children);
+          const split = matchMedia('(min-resolution: 1.5dppx)').matches && CSS.supports('overflow-clip-margin: 0.1em');
+          return { text: ghost.textContent, hidden: ghost.getAttribute('aria-hidden'),
+            delta: Math.max(...['x', 'y', 'width', 'height'].map(k => Math.abs(a[k] - b[k]))),
+            local: !split || (parts.length === 4 && parts.every(el =>
+              getComputedStyle(el).transform !== 'none' && el.getBoundingClientRect().width < a.width / 2)) };
+        } finally { reference.remove(); }
+      });
+      assert.equal(title.text, 'quickplay');
+      assert.equal(title.hidden, 'true');
+      assert.ok(title.local && title.delta < 1, 'One inert depth plane with the original word geometry');
       const entry = await enter();
       await delay(2400);
       const presentation = await script(() => {
@@ -160,7 +179,7 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
       assert.ok(retired, 'The stage glow must survive the fade and release its backing on removal');
       await home();
       const pixels = await compareWall(width);
-      sizes.push({ width, height, entry, presentation, evidence, retired, pixels });
+      sizes.push({ width, height, title, entry, presentation, evidence, retired, pixels });
       await save(sizes);
       assert.ok(pixels.area > 0 && pixels.varied > 0, 'Non-blank wall');
       assert.equal(pixels.changed, 0, 'The departing wall retained exactly the previous frame');

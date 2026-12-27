@@ -77,6 +77,12 @@ test("quickplay ghost stays stable through cold-start hydration and scroll resto
   const viewportIndex = quickplaySource.indexOf('className="quickplay-viewport"');
   assert.ok(ghostIndex >= 0 && ghostIndex < viewportIndex, "ghost stays outside and before the scroll viewport");
   assert.equal(quickplaySource.match(/quickplay-ghost/g)?.length, 1, "one ghost persists across empty and hydrated states");
+  const title = quickplaySource.slice(ghostIndex, quickplaySource.indexOf("</div>", ghostIndex));
+  const parts = Array.from(title.matchAll(/<span>([a-z]+)<\/span>/g), match => match[1]);
+  assert.equal(parts.join(""), "quickplay");
+  assert.match(title, /aria-hidden="true"/);
+  assert.match(quickplayCss, /@media \(min-resolution: 1\.5dppx\)[^{]*\{\s*\.quickplay-ghost > span/);
+  assert.ok(!ghostRule.includes("overflow: hidden"), "descenders extend beyond the title line box");
 });
 
 test("pins title shares the restrained panorama heading scale", () => {
