@@ -635,6 +635,8 @@ button.tilt-pressed {
   }
 
   .lyrics-line {
+    /* A seek can span many screens. Never sweep the intervening lines. */
+    transition-property: opacity;
     filter: none;
     transform: translate3d(0, var(--lyrics-y), 0);
   }

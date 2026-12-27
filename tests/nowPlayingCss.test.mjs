@@ -191,6 +191,11 @@ test("now playing enters in layered Zune order without delaying transport", () =
   assert.ok(animationCss.includes("animation: now-track-info-enter var(--motion-coverInfo) var(--motion-coverInfoDelay)"));
 });
 
+test("reduced motion positions lyrics immediately after a long seek", () => {
+  const reduced = motionCss.slice(motionCss.indexOf("@media (prefers-reduced-motion: reduce)"));
+  assert.match(reduced, /\.lyrics-line\s*\{[^}]*transition-property:\s*opacity;[^}]*translate3d\(0, var\(--lyrics-y\), 0\)/);
+});
+
 test("lyrics word fill follows the media clock at animation-frame cadence", () => {
   assert.ok(lyricsPaintLoopSource.includes("window.requestAnimationFrame(drawFrame)"));
   assert.ok(lyricsPaintLoopSource.includes("playbackClockRef.current()"));
