@@ -213,6 +213,26 @@ test("decoded image dimensions are independent of its display size and Canvas ke
   assert.deepEqual(irisMediaImageSize({ width: 1600, height: 900 }), { width: 1600, height: 900 });
 });
 
+test("steady lighting reuses the output quad until the next material draw", () => {
+  for (const version of [true, false]) {
+    const { document, calls } = recordingGpu(version);
+    const renderer = createIrisGpuRenderer(document, 40, "wall");
+    const light = { palette: Array(3).fill({ r: 120, g: 80, b: 90, a: 1 }), timeSeconds: 0, opacity: 1 };
+    const uploads = () => calls.filter(c => c.name === "bufferData" && c.args[1] instanceof Float32Array).length;
+    try {
+      assert.ok(renderer.begin({ width: 64, height: 64, rasterScale: 1, dpiScale: 1 }));
+      for (let i = 0; i < 60; i++) assert.ok(renderer.finishWall({ ...light, timeSeconds: i / 60 }));
+      assert.equal(calls.filter(c => c.name === "drawElements").length, 60);
+      assert.equal(uploads(), 1);
+      const image = { width: 8, height: 8 };
+      const vertices = [{x:0,y:0,w:1},{x:64,y:0,w:1},{x:64,y:64,w:1},{x:0,y:64,w:1}];
+      assert.ok(renderer.cover({ image, vertices, opacity: 1 }));
+      assert.ok(renderer.finishWall(light));
+      assert.equal(uploads(), 3, "the output quad must be restored after a cover");
+    } finally { renderer.dispose(); }
+  }
+});
+
 test("both GL versions upload the exact decoded image or Canvas once with straight alpha flags", () => {
   for (const webgl2 of [true, false]) {
     const env = recordingGpu(webgl2);

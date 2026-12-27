@@ -116,6 +116,9 @@ function positive(value: number) {
 
 function unit(value: number) { return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0; }
 
+const OUTPUT_QUAD = new Float32Array([-1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, -1, 1, 1, 0, 1, 0, -1, -1, 1, 0, 0, 0, 0]);
+
 type Gl = WebGLRenderingContext | WebGL2RenderingContext;
 type Program = { program: WebGLProgram; position: number; uv: number; previousUv: number; uniforms: Map<string, WebGLUniformLocation | null> };
 
@@ -367,7 +370,11 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
     context.activeTexture(context.TEXTURE0 + unitIndex); context.bindTexture(context.TEXTURE_2D, texture);
     context.uniform1i(location(program, name), unitIndex);
   }
+  // This renderer has exclusive use of its context. A lighting-only pass
+  // leaves the same program and vertex buffer bound for the next frame.
+  let outputProgram: Program | null = null;
   function geometry(program: Program, data: Float32Array) {
+    outputProgram = null;
     context.useProgram(program.program);
     context.bindBuffer(context.ARRAY_BUFFER, vertexBuffer);
     context.bufferData(context.ARRAY_BUFFER, data, context.DYNAMIC_DRAW);
@@ -428,8 +435,10 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
   function outputGeometry(program: Program) {
     context.disable(context.SCISSOR_TEST);
     // FBO texture coordinates use GL's lower-left origin.
-    geometry(program, new Float32Array([-1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1,
-      1, -1, 1, 1, 0, 1, 0, -1, -1, 1, 0, 0, 0, 0]));
+    if (outputProgram !== program) {
+      geometry(program, OUTPUT_QUAD);
+      outputProgram = program;
+    }
     context.bindFramebuffer(context.FRAMEBUFFER, null); context.viewport(0, 0, raster.width, raster.height);
     context.disable(context.BLEND);
     bindTexture(program, "uImage", targetTexture!, 0);
