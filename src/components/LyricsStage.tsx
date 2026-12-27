@@ -19,7 +19,8 @@ import {
   lyricsTimeToMediaTime,
   mediaTimeToLyricsTime,
 } from "../utils/lyricsTiming";
-import { Presence, useLastNonNull } from "../motion/presence";
+import { usePlaybackPosition, type PlaybackPosition } from "../hooks/usePlaybackPosition";
+import { Presence, useLastNonNull, usePresence } from "../motion/presence";
 import { MOTION_DURATIONS } from "../motion/tokens";
 import {
   BROWSE_RETURN_DELAY,
@@ -42,7 +43,7 @@ export function LyricsStage({
   searchMetadata,
   hasSearchMetadataOverride,
   error,
-  progress,
+  progress: position,
   isPlaying,
   playbackClock,
   duration,
@@ -71,7 +72,7 @@ export function LyricsStage({
   searchMetadata: LyricsSearchMetadata | null;
   hasSearchMetadataOverride: boolean;
   error?: string;
-  progress: number;
+  progress: number | PlaybackPosition;
   isPlaying: boolean;
   playbackClock: () => number;
   duration: number;
@@ -106,6 +107,10 @@ export function LyricsStage({
   const lineButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const lines = document?.lines ?? [];
   const isPlain = document?.format === "plain";
+  // Keep the transition shell, but only materialize words while visible or exiting.
+  const { mounted } = usePresence(visible, MOTION_DURATIONS.page);
+  // Playback already has its own paint clock. Only paused seeks need a subscription.
+  const progress = usePlaybackPosition(typeof position === "number" || (visible && !isPlaying) ? position : position.read());
   const lyricsProgress = mediaTimeToLyricsTime(progress, timingOffsetMs);
   const {
     activeIndex,
@@ -434,7 +439,7 @@ export function LyricsStage({
       {settingsPanelSurface}
       {sourceBrowserSurface}
       <div className="lyrics-lines">
-        {lines.map((line, index) => {
+        {(visible || mounted) && lines.map((line, index) => {
           const offset = index - focusIndex;
           const distance = Math.abs(offset);
           const isPlaybackLine = index === activeIndex;

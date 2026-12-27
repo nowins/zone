@@ -16,7 +16,7 @@ bootstrap.window.close();
 const leaves = {
   NowPlayingMosaicCanvas: `import React from 'react'; export function NowPlayingMosaicCanvas({isPlaying}) { return React.createElement('canvas', {'data-mosaic-playing':String(isPlaying)}); }`,
   NowPlayingArtistCanvas: `import React,{useEffect} from 'react'; export function NowPlayingArtistCanvas({onOpaqueChange}) { useEffect(()=>{window.artistOpaqueChange=onOpaqueChange;return()=>{delete window.artistOpaqueChange;};},[onOpaqueChange]); return React.createElement('canvas'); }`,
-  AudioGlowCanvas: "export function AudioGlowCanvas() { return null; }",
+  AudioGlowCanvas: "export function AudioGlowCanvas() { window.countGlowRender?.(); return null; }",
   Cover: `import React from 'react'; export function Cover() { return React.createElement('div', {className:'mini-cover'}); }`,
   LyricsStage: "export function LyricsStage() { return null; }",
   useLyrics: "export function useLyrics() { return {}; }",
@@ -172,6 +172,21 @@ test("large playback queues preserve position, focus and full ordered actions wi
       assert.ok(calls[0][1].every((item, i) => item === queue[i]));
     } finally { await env.close(); }
   }
+});
+
+test("music clock notifications update the progress bar without traversing the stage", async () => {
+  const env = await fixture();
+  let value = 10, renders = 0;
+  const observers = new Set();
+  const progress = { read: () => value, subscribe: fn => { observers.add(fn); return () => observers.delete(fn); } };
+  try {
+    await env.render({ progress });
+    window.countGlowRender = () => renders++;
+    for (value = 11; value <= 15; value++) await act(() => { for (const notify of observers) notify(); });
+    assert.match(document.querySelector(".zune-progress").textContent, /0:15/);
+    assert.equal(renders, 0);
+  } finally { await env.close(); }
+  assert.equal(observers.size, 0);
 });
 
 test("progress updates reuse long queue elements while handlers keep current playback behavior", async () => {

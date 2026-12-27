@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { flushSync } from "react-dom";
 import { useEntranceCompletion } from "../hooks/useEntranceCompletion";
 import { useNowPlayingFullscreen } from "../hooks/useNowPlayingFullscreen";
-import { usePlaybackPosition, type PlaybackPosition } from "../hooks/usePlaybackPosition";
+import type { PlaybackPosition } from "../hooks/usePlaybackPosition";
 import { useEvent } from "../hooks/useEvent";
 import { NowPlayingQueue } from "../components/NowPlayingQueue";
 import { NOW_PLAYING_WALL_TILE_COUNT } from "../utils/nowPlayingWall";
@@ -82,7 +82,6 @@ export function NowPlayingView({
   onOpenArtist?: () => void;
   onOpenAlbum?: () => void;
 }) {
-  const progress = usePlaybackPosition(position);
   const [chromeMode, setChromeMode] = useState<"active" | "immersive">("active");
   const [surfaceMode, setSurfaceMode] = useState<"ambient" | "lyrics">(initialSurface?.lyrics ? "lyrics" : "ambient");
   const [keyboardSurfaceChange, setKeyboardSurfaceChange] = useState(false);
@@ -348,7 +347,7 @@ export function NowPlayingView({
         searchMetadata={lyrics.searchMetadata}
         hasSearchMetadataOverride={lyrics.hasSearchMetadataOverride}
         error={lyrics.error}
-        progress={progress}
+        progress={position}
         isPlaying={isPlaying}
         playbackClock={playbackClock}
         duration={duration}
@@ -413,7 +412,7 @@ export function NowPlayingView({
         <PlaybackProgress
           mediaKey={track?.id}
           label={track?.title ?? "Zone"}
-          progress={progress}
+          progress={position}
           duration={duration}
           disabled={!track}
           onSeek={onSeek}

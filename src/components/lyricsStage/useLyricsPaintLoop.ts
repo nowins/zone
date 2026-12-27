@@ -105,12 +105,14 @@ export function useLyricsPaintLoop({
   }, [isPlain, lines]);
 
   useEffect(() => {
+    if (!visible) return;
     const nextActiveIndex = isPlain ? -1 : findActiveLine(lines, lyricsProgress);
     activeIndexRef.current = nextActiveIndex;
     setActiveIndex(nextActiveIndex);
-    window.requestAnimationFrame(() => {
+    const initialFrame = window.requestAnimationFrame(() => {
       paintWordProgress(mediaTimeToLyricsTime(playbackClockRef.current(), timingOffsetMs), true);
     });
+    return () => window.cancelAnimationFrame(initialFrame);
   }, [document?.trackId, document?.sourceId, isPlain, visible]);
 
   useEffect(() => {
