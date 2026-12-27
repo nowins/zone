@@ -17,6 +17,7 @@ use zone_playback::transport::{execute, update, Action, Controller, Program, Sto
 pub(crate) use zone_playback::transport::{Attachment, Background, Update};
 type SharedSession = Arc<tokio::sync::Mutex<Controller<store::Writer>>>;
 const FRAME_BYTES: usize = 20 + 4096;
+const STEREO_FRAME_BYTES: usize = 16 + 2048;
 
 #[derive(Default)]
 pub(crate) struct Host(Mutex<Slot>);
@@ -321,6 +322,7 @@ pub(crate) async fn music_transport(
   lease: Option<String>,
   webview: tauri::Webview,
   display: Option<String>,
+  stereo_only: Option<bool>,
 ) -> Result<Option<Update>, String> {
   let Some(engine) = host.engine() else {
     return if matches!(action, Action::Close) {
@@ -343,9 +345,10 @@ pub(crate) async fn music_transport(
       .map(|s| update(s, Event::Position))
   };
   if update_display {
+    let stereo_only = stereo_only.unwrap_or(false);
     let publisher = if subscribe {
       match display {
-        Some(token) if token.len() <= 64 => display_mapping(webview, token).await,
+        Some(token) if token.len() <= 64 => display_mapping(webview, token, stereo_only).await,
         _ => None,
       }
     } else {
@@ -363,7 +366,7 @@ pub(crate) async fn music_transport(
         slot.display = Some(tauri::async_runtime::spawn(async move {
           while signals.changed().await.is_ok() {
             let revision = *signals.borrow_and_update();
-            if let Some(data) = engine.player.spectrum(&key) {
+            if let Some(data) = read_spectrum(&engine.player, &key, stereo_only) {
               publisher.publish(revision as u32, &encode_spectrum(data));
             }
           }
@@ -383,22 +386,28 @@ pub(crate) fn music_transport_status(host: State<'_, Host>) -> Option<Update> {
   })
 }
 
-async fn display_mapping(webview: tauri::Webview, token: String) -> Option<spectrum::Publisher> {
+async fn display_mapping(webview: tauri::Webview, token: String, stereo_only: bool) -> Option<spectrum::Publisher> {
   let (send, receive) = oneshot::channel();
   webview
     .with_webview(move |view| {
-      let _ = send.send(spectrum::Publisher::open(view, &token).ok());
+      let _ = send.send(spectrum::Publisher::open(view, &token, stereo_only).ok());
     })
     .ok()?;
   receive.await.ok().flatten()
 }
 
-// Five little-endian floats, then the 2048 mono and two 1024 stereo bins.
+fn read_spectrum(player: &Player, key: &str, stereo_only: bool) -> Option<Spectrum> {
+  if stereo_only { player.stereo_spectrum(key) } else { player.spectrum(key) }
+}
+
+// Rate, position and per-channel RMS as little-endian floats, then bins.
+// Stereo-only subscriptions omit both the mono RMS and the 2048 mono bins.
 fn encode_spectrum(frame: Spectrum) -> Vec<u8> {
-  let mut bytes = Vec::with_capacity(FRAME_BYTES);
+  let stereo = frame.mono.is_empty();
+  let mut bytes = Vec::with_capacity(if stereo { STEREO_FRAME_BYTES } else { FRAME_BYTES });
   for value in [frame.rate as f32, frame.position as f32]
     .into_iter()
-    .chain(frame.rms)
+    .chain(frame.rms.into_iter().skip(usize::from(stereo)))
   {
     bytes.extend_from_slice(&value.to_le_bytes());
   }
@@ -409,11 +418,15 @@ fn encode_spectrum(frame: Spectrum) -> Vec<u8> {
 }
 
 #[tauri::command]
-pub(crate) async fn music_transport_spectrum(host: State<'_, Host>, key: String) -> Result<Response, String> {
+pub(crate) async fn music_transport_spectrum(
+  host: State<'_, Host>,
+  key: String,
+  stereo_only: Option<bool>,
+) -> Result<Response, String> {
   Ok(Response::new(
     host
       .engine()
-      .and_then(|engine| engine.player.spectrum(&key))
+      .and_then(|engine| read_spectrum(&engine.player, &key, stereo_only.unwrap_or(false)))
       .map(encode_spectrum)
       .unwrap_or_default(),
   ))
@@ -521,5 +534,15 @@ mod tests {
     assert_eq!(bytes[20], 7);
     assert_eq!(bytes[2068], 8);
     assert_eq!(bytes[3092], 9);
+    let stereo = encode_spectrum(Spectrum {
+      rate: 48000,
+      position: 0.5,
+      rms: [0., 1., 0.5],
+      mono: vec![],
+      left: vec![8; 1024],
+      right: vec![9; 1024],
+    });
+    assert_eq!(stereo.len(), STEREO_FRAME_BYTES);
+    assert_eq!(stereo, [&bytes[..8], &bytes[12..20], &bytes[2068..]].concat());
   }
 }

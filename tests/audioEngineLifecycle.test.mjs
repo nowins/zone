@@ -126,10 +126,11 @@ test("shared music sampler keeps one loop across browsing and sleeps on mute, hi
     assert.ok(!commands.includes("music_decode_beat_window"), "opening a visual surface does not start offline analysis");
 
     const subscriptions = [];
+    const stereoRequests = [];
     let resolveFrame;
     const nativeRef = { current: {
       setVolume() {},
-      analyze(enable) { subscriptions.push(enable); },
+      analyze(enable, stereo) { subscriptions.push(enable); if (enable) stereoRequests.push(stereo); },
       spectrum() { return new Promise(resolve => { resolveFrame = resolve; }); },
     } };
     const native = { nativeRef, activePlaybackSourceKey: "music:native" };
@@ -162,6 +163,31 @@ test("shared music sampler keeps one loop across browsing and sleeps on mute, hi
     assertSilent();
     hidden = false;
     await render({ ...native, isPlaying: false });
+
+    const compact = new Uint8Array(2064);
+    compact.set(new Uint8Array(packet, 0, 8));
+    compact.set(new Uint8Array(packet, 12, 8), 8);
+    compact.set(new Uint8Array(packet, 2068), 16);
+    assert.equal(readSpectrum(compact.buffer), null, "full consumers reject compact frames");
+    assert.equal(readSpectrum(packet, true), null);
+    assert.equal(readSpectrum(compact.buffer.slice(0, -1), true), null);
+    const stereo = readSpectrum(compact.buffer, true);
+    assert.equal(stereo.mono, null);
+    for (const field of ["rate", "position", "leftRms", "rightRms", "left", "right"])
+      assert.deepEqual(stereo[field], reading[field]);
+    await render({ ...native, nativeSpectrum: "stereo" });
+    assert.equal(stereoRequests.at(-1), true);
+    await act(async () => resolveFrame(stereo));
+    assert.equal(getVisualizerFrame().glowBands[19], 126 / 255);
+    assert.equal(getVisualizerFrame().glowBands[20], 0);
+    assert.equal(getVisualizerFrame().energy, 0, "no stale mono energy");
+    assert.equal(getVisualizerFrame().sourceKey, "music:native");
+    await render(native);
+    assert.equal(stereoRequests.at(-1), false);
+    await act(async () => resolveFrame(reading));
+    assert.ok(getVisualizerFrame().energy > 0);
+    await render({ ...native, isPlaying: false });
+    assertSilent();
 
     const payloads = [];
     let workers = 0;
@@ -247,5 +273,26 @@ test("display slots validate their source revision, copy before reuse and releas
     assert.equal(first.left[0], 7);
     surface.close(); surface.close();
     assert.deepEqual(released, [buffer]);
+
+    const glow = openSpectrumDisplay(true);
+    const compact = new ArrayBuffer(4140);
+    const compactWords = new Uint32Array(compact);
+    send(glow.token, buffer);
+    assert.equal(glow.read(6), undefined, "incompatible layout uses IPC fallback");
+    send(glow.token, compact);
+    for (const sequence of [1, 2]) {
+      compactWords[0] = sequence;
+      const offset = 4 + (sequence & 1) * 2068;
+      compactWords[offset / 4] = 6;
+      new Uint8Array(compact, offset + 20, 1024).fill(39);
+      new Uint8Array(compact, offset + 1044, 1024).fill(81);
+      assert.equal(glow.read(7), null);
+      const frame = glow.read(6);
+      assert.equal(frame.left[1023], 39);
+      assert.equal(frame.right[1023], 81);
+      assert.equal(frame.mono, null);
+    }
+    glow.close();
+    assert.deepEqual(released, [buffer, buffer, compact]);
   } finally { dom.window.close(); }
 });

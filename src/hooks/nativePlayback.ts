@@ -85,14 +85,19 @@ export function nativeMusicAvailable() {
   return "__TAURI_INTERNALS__" in window && /^Win/.test(window.navigator.platform);
 }
 
-export function readSpectrum(raw: ArrayBuffer) {
-  if (raw.byteLength !== 4116) return null;
-  const [rate, position, monoRms, leftRms, rightRms] = new Float32Array(raw, 0, 5);
+const FULL_BYTES = 4116;
+const STEREO_BYTES = 2064;
+
+export function readSpectrum(raw: ArrayBuffer, stereoOnly = false) {
+  if (raw.byteLength !== (stereoOnly ? STEREO_BYTES : FULL_BYTES)) return null;
+  const header = new Float32Array(raw, 0, stereoOnly ? 4 : 5);
+  const left = raw.byteLength - 2048;
   return {
-    rate, position, monoRms, leftRms, rightRms,
-    mono: new Uint8Array(raw, 20, 2048),
-    left: new Uint8Array(raw, 2068, 1024),
-    right: new Uint8Array(raw, 3092, 1024),
+    rate: header[0], position: header[1], monoRms: stereoOnly ? 0 : header[2],
+    leftRms: header[header.length - 2], rightRms: header[header.length - 1],
+    mono: stereoOnly ? null : new Uint8Array(raw, 20, 2048),
+    left: new Uint8Array(raw, left, 1024),
+    right: new Uint8Array(raw, left + 1024, 1024),
   };
 }
 
@@ -101,7 +106,8 @@ type SpectrumHost = EventTarget & { releaseBuffer(buffer: ArrayBuffer): void };
 
 // Two read-only slots. Copy before decoding so queued frames survive a handoff.
 // A missing mapping (older WebView or another host) keeps the binary IPC path.
-export function openSpectrumDisplay() {
+export function openSpectrumDisplay(stereoOnly = false) {
+  const stride = 4 + (stereoOnly ? STEREO_BYTES : FULL_BYTES);
   const host = (window as Window & { chrome?: { webview?: SpectrumHost } }).chrome?.webview;
   if (!host?.releaseBuffer) return null;
   const token = window.crypto.randomUUID();
@@ -110,7 +116,7 @@ export function openSpectrumDisplay() {
     const shared = event as SharedEvent;
     if (shared.additionalData?.zoneSpectrum !== token) return;
     const incoming = shared.getBuffer();
-    if (buffer || incoming.byteLength !== 8244) host.releaseBuffer(incoming);
+    if (buffer || incoming.byteLength !== 4 + 2 * stride) host.releaseBuffer(incoming);
     else buffer = incoming;
   };
   host.addEventListener("sharedbufferreceived", receive);
@@ -121,10 +127,10 @@ export function openSpectrumDisplay() {
       const words = new Uint32Array(buffer);
       for (let i = 0; i < 2; i++) {
         const sequence = words[0];
-        const offset = 4 + (sequence & 1) * 4120;
+        const offset = 4 + (sequence & 1) * stride;
         if (!sequence || words[offset / 4] !== (revision >>> 0)) return null;
-        const copy = buffer.slice(offset + 4, offset + 4120);
-        if (words[0] === sequence) return readSpectrum(copy);
+        const copy = buffer.slice(offset + 4, offset + stride);
+        if (words[0] === sequence) return readSpectrum(copy, stereoOnly);
       }
       return null;
     },
@@ -160,6 +166,7 @@ export class NativePlayback {
   private loaded = false;
   private previousKey?: string;
   private previousLease?: string;
+  private stereoOnly = false;
   private display: ReturnType<typeof openSpectrumDisplay> = null;
   private tail: Promise<void>;
 
@@ -287,7 +294,8 @@ export class NativePlayback {
 
   private async command(action: Action) {
     const display = action.kind === "analyze" && action.value ? this.display?.token : undefined;
-    const state = await invoke<Status | null>("music_transport", { key: this.key, lease: this.lease, action, display });
+    const stereoOnly = action.kind === "analyze" && action.value ? this.stereoOnly : undefined;
+    const state = await invoke<Status | null>("music_transport", { key: this.key, lease: this.lease, action, display, stereoOnly });
     if (state) this.apply(state);
     return state;
   }
@@ -355,10 +363,11 @@ export class NativePlayback {
     void this.enqueue({ kind: "volume", value }, () => value !== this.volume);
   }
 
-  analyze(value: boolean) {
+  analyze(value: boolean, stereoOnly = false) {
     if (this.closed) return;
     this.display?.close();
-    this.display = value ? openSpectrumDisplay() : null;
+    this.stereoOnly = value && stereoOnly;
+    this.display = value ? openSpectrumDisplay(this.stereoOnly) : null;
     void this.enqueue({ kind: "analyze", value });
   }
 
@@ -366,8 +375,9 @@ export class NativePlayback {
     if (this.closed || this.failed || this.paused || this.seeking) return null;
     const frame = this.display?.read(this.revision);
     if (frame !== undefined) return frame;
-    const raw = await invoke<ArrayBuffer>("music_transport_spectrum", { key: this.key });
-    return this.closed || this.seeking ? null : readSpectrum(raw);
+    const stereoOnly = this.stereoOnly;
+    const raw = await invoke<ArrayBuffer>("music_transport_spectrum", { key: this.key, stereoOnly });
+    return this.closed || this.seeking || stereoOnly !== this.stereoOnly ? null : readSpectrum(raw, stereoOnly);
   }
 
   close(): NativeRelease {

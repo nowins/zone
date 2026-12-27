@@ -10,7 +10,7 @@ import {
   type BeatGrid,
 } from "../utils/beatAnalysis";
 import { AudioVisualizerAnalyzer, createSilentVisualizerFrame } from "../utils/visualizer";
-import { isDocumentVisible, isVisualizerSurfaceActive, publishVisualizerFrame, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
+import { isDocumentVisible, isVisualizerSurfaceActive, publishGlowFrame, publishVisualizerFrame, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 import { useReducedMotion } from "../motion/useReducedMotion";
 import type { NativePlayback } from "./nativePlayback";
 import type { ActivePlayback } from "./usePlaybackControls";
@@ -41,6 +41,7 @@ type UseAudioEngineParams = {
   activePlaybackSourceKey: string | null;
   activeTrackId: string | null;
   visualizerVisible: boolean;
+  nativeSpectrum?: "full" | "stereo";
   podcastAudio?: { rate: number; normalize: boolean; trim: boolean };
   onEnhancementError?: () => void;
 };
@@ -55,6 +56,7 @@ export function useAudioEngine({
   activePlaybackSourceKey,
   activeTrackId,
   visualizerVisible,
+  nativeSpectrum = "full",
   podcastAudio,
   onEnhancementError,
 }: UseAudioEngineParams): AudioEngineHandle {
@@ -144,7 +146,7 @@ export function useAudioEngine({
       document.removeEventListener(WINDOW_VISIBILITY_EVENT, onVisibility);
       stopLoop();
     };
-  }, [activePlaybackSourceKey, audible, activePlayback?.kind, visualizerVisible, reducedMotion]);
+  }, [activePlaybackSourceKey, audible, activePlayback?.kind, visualizerVisible, nativeSpectrum, reducedMotion]);
 
   function ensureAudioGraph() {
     if (visualizerUnavailableRef.current) return;
@@ -348,7 +350,12 @@ export function useAudioEngine({
     const native = nativeRef?.current;
     if (native) {
       let stopped = false, pending = false;
-      native.analyze(true);
+      const glowOnly = nativeSpectrum === "stereo";
+      if (glowOnly) {
+        beatFrameRef.current = createIdleBeatFrame();
+        publishIdleBeatFrame();
+      }
+      native.analyze(true, glowOnly);
       const active = () => !stopped && nativeRef?.current === native && isDocumentVisible();
       const sample = () => {
         if (!active()) return;
@@ -359,7 +366,8 @@ export function useAudioEngine({
           if (!active()) return;
           if (!data) { publishIdleBeatFrame(); return; }
           const glow = createZuneGlowBands(data.left, data.right, data.leftRms, data.rightRms);
-          publish(data.mono, data.monoRms, data.rate, data.position, glow);
+          if (data.mono) publish(data.mono, data.monoRms, data.rate, data.position, glow);
+          else publishGlowFrame(activePlaybackSourceKey, glow);
         }, () => {
           if (active()) publishIdleBeatFrame();
         }).finally(() => { pending = false; });

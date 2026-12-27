@@ -37,6 +37,12 @@ export function publishVisualizerFrame(frame: VisualizerFrameData): void {
   latestFrame = frame;
 }
 
+// A stereo-only frame has no mono envelope. Never carry beat data across sources.
+const idle = createIdleVisualizerFrameData();
+export function publishGlowFrame(sourceKey: string | null, glowBands: readonly number[]): void {
+  publishVisualizerFrame({ ...idle, sourceKey, glowBands });
+}
+
 export function getVisualizerFrame(): VisualizerFrameData {
   return latestFrame;
 }

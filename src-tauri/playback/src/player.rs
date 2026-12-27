@@ -93,6 +93,12 @@ impl Player {
     pub fn spectrum(&self, key: &str) -> Option<Spectrum> {
         self.shared.monitor.read(key)
     }
+
+    /// Use for a display that consumes only the left and right spectra.
+    /// Keep one layout for the subscription so smoothing stays continuous.
+    pub fn stereo_spectrum(&self, key: &str) -> Option<Spectrum> {
+        self.shared.monitor.read_stereo(key)
+    }
 }
 
 impl Drop for Player {
