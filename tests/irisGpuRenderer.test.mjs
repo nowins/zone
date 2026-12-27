@@ -174,6 +174,32 @@ test("wall and artist surfaces link only their own programs on both GL versions"
   }
 });
 
+test("one shared vertex shader per renderer and no synchronous query before the last link", () => {
+  for (const webgl2 of [true, false]) {
+    for (const [scene, links] of [["wall", 2], ["artist", 3], ["both", 5]]) {
+      const { gl, document, calls } = recordingGpu(webgl2);
+      const queries = [];
+      gl.getShaderParameter = () => { queries.push("shader"); return true; };
+      gl.getProgramParameter = () => {
+        queries.push(calls.filter(c => c.name === "linkProgram").length);
+        return true;
+      };
+      const renderer = createIrisGpuRenderer(document, 40, scene);
+      assert.ok(renderer);
+      assert.deepEqual(queries, Array(links).fill(links));
+      assert.equal(calls.filter(c => c.name === "compileShader").length, links + 1);
+      assert.equal(calls.filter(c => c.name === "deleteShader").length, links + 1);
+      renderer.dispose();
+    }
+    const env = recordingGpu(webgl2);
+    let count = 0;
+    env.gl.getProgramParameter = () => ++count !== 2;
+    assert.equal(createIrisGpuRenderer(env.document, 40, "artist"), null);
+    assert.equal(env.calls.filter(c => c.name === "deleteProgram").length, 3);
+    assert.equal(env.calls.filter(c => c.name === "deleteShader").length, 4);
+  }
+});
+
 test("only permanently retired renderers relinquish their GL context, after removing listeners", () => {
   for (const webgl2 of [true,false]) {
     const env = recordingGpu(webgl2);

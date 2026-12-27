@@ -290,7 +290,6 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
   const textures = new Map<IrisMediaImage, WebGLTexture>();
   const textTextures = new Map<IrisMediaImage, WebGLTexture>();
   const failedTextures = new WeakSet<IrisMediaImage>();
-  const programs: Program[] = [];
   const vertexBuffer = context.createBuffer(), indexBuffer = context.createBuffer();
   const targetTexture = context.createTexture(), framebuffer = context.createFramebuffer();
   if (!vertexBuffer || !indexBuffer || !targetTexture || !framebuffer) {
@@ -301,45 +300,53 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
   context.bindBuffer(context.ELEMENT_ARRAY_BUFFER, indexBuffer);
   context.bufferData(context.ELEMENT_ARRAY_BUFFER, QUAD_INDICES, context.STATIC_DRAW);
 
-  function compileProgram(fragmentSource: string): Program | null {
-    const program = context.createProgram();
-    if (!program) return null;
-    const shaders: WebGLShader[] = [];
-    for (const [type, source] of [[context.VERTEX_SHADER, VERTEX_SHADER], [context.FRAGMENT_SHADER, fragmentSource]] as const) {
-      const shader = context.createShader(type);
-      if (!shader) { context.deleteProgram(program); shaders.forEach(value => context.deleteShader(value)); return null; }
-      let compiledSource = source;
-      if (version2) {
-        compiledSource = "#version 300 es\n" + source.replace(/attribute /g, "in ")
-          .replace(/varying /g, type === context.VERTEX_SHADER ? "out " : "in ")
-          .replace(/texture2D\(/g, "texture(").replace(/gl_FragColor/g, "irisFragmentColor");
-        if (type === context.FRAGMENT_SHADER) compiledSource = compiledSource.replace("precision highp float;", "precision highp float;\nout vec4 irisFragmentColor;");
-      }
-      context.shaderSource(shader, compiledSource);
-      context.compileShader(shader);
-      if (!context.getShaderParameter(shader, context.COMPILE_STATUS)) {
-        context.deleteShader(shader); context.deleteProgram(program); shaders.forEach(value => context.deleteShader(value)); return null;
-      }
-      shaders.push(shader); context.attachShader(program, shader);
+  function compileShader(type: number, source: string) {
+    const shader = context.createShader(type);
+    if (!shader) return null;
+    if (version2) {
+      source = "#version 300 es\n" + source.replace(/attribute /g, "in ")
+        .replace(/varying /g, type === context.VERTEX_SHADER ? "out " : "in ")
+        .replace(/texture2D\(/g, "texture(").replace(/gl_FragColor/g, "irisFragmentColor");
+      if (type === context.FRAGMENT_SHADER) source = source.replace("precision highp float;", "precision highp float;\nout vec4 irisFragmentColor;");
     }
-    context.linkProgram(program);
-    shaders.forEach(shader => context.deleteShader(shader));
-    if (!context.getProgramParameter(program, context.LINK_STATUS)) { context.deleteProgram(program); return null; }
-    const result = { program, position: context.getAttribLocation(program, "aPosition"), uv: context.getAttribLocation(program, "aUv"),
-      previousUv: context.getAttribLocation(program, "aPreviousUv"),
-      uniforms: new Map<string, WebGLUniformLocation | null>() };
-    programs.push(result);
-    return result;
+    context.shaderSource(shader, source);
+    context.compileShader(shader);
+    return shader;
   }
 
+  // Submit the entire scene before the first driver round trip. Link status
+  // covers compilation failures of either attached shader as well.
+  const programs: WebGLProgram[] = [];
+  const vertex = compileShader(context.VERTEX_SHADER, VERTEX_SHADER);
+  function link(fragmentSource: string) {
+    if (!vertex) return null;
+    const program = context.createProgram();
+    if (!program) return null;
+    programs.push(program);
+    const fragment = compileShader(context.FRAGMENT_SHADER, fragmentSource);
+    if (!fragment) return null;
+    context.attachShader(program, vertex);
+    context.attachShader(program, fragment);
+    context.linkProgram(program);
+    context.deleteShader(fragment);
+    return program;
+  }
   const wall = scene !== "artist", artist = scene !== "wall";
-  const coverProgram = wall && compileProgram(COVER_SHADER);
-  const wallProgram = wall && compileProgram(wallShader(!!mono));
-  const photoProgram = artist && compileProgram(PHOTO_SHADER);
-  const copyProgram = artist && compileProgram(COPY_SHADER);
-  const textProgram = artist && compileProgram(TEXT_SHADER);
+  const cover = wall && link(COVER_SHADER);
+  const light = wall && link(wallShader(!!mono));
+  const photo = artist && link(PHOTO_SHADER);
+  const copy = artist && link(COPY_SHADER);
+  const text = artist && link(TEXT_SHADER);
+  if (vertex) context.deleteShader(vertex);
+  function resolve(program: WebGLProgram | null | false): Program | null {
+    if (!program || !context.getProgramParameter(program, context.LINK_STATUS)) return null;
+    return { program, position: context.getAttribLocation(program, "aPosition"), uv: context.getAttribLocation(program, "aUv"),
+      previousUv: context.getAttribLocation(program, "aPreviousUv"), uniforms: new Map() };
+  }
+  const coverProgram = resolve(cover), wallProgram = resolve(light);
+  const photoProgram = resolve(photo), copyProgram = resolve(copy), textProgram = resolve(text);
   if ((wall && (!coverProgram || !wallProgram)) || (artist && (!photoProgram || !copyProgram || !textProgram))) {
-    programs.forEach(value => context.deleteProgram(value.program));
+    programs.forEach(program => context.deleteProgram(program));
     context.deleteBuffer(vertexBuffer); context.deleteBuffer(indexBuffer);
     context.deleteTexture(targetTexture); context.deleteFramebuffer(framebuffer);
     return null;
@@ -565,7 +572,7 @@ function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: bo
       canvas.removeEventListener("webglcontextlost", contextLost);
       textures.forEach(texture => context.deleteTexture(texture)); textures.clear();
       textTextures.forEach(texture => context.deleteTexture(texture)); textTextures.clear();
-      programs.forEach(program => context.deleteProgram(program.program));
+      programs.forEach(program => context.deleteProgram(program));
       context.deleteBuffer(vertexBuffer); context.deleteBuffer(indexBuffer);
       context.deleteTexture(targetTexture); context.deleteFramebuffer(framebuffer);
       retireContext(canvas, context);
