@@ -136,7 +136,7 @@ test("idle chrome becomes inert, wakes from document keys and preserves the moun
 });
 
 test("large playback queues preserve position, focus and full ordered actions with bounded DOM", async () => {
-  for (const size of [429, 10000, 100000]) {
+  for (const size of [59, 429, 10000, 100000]) {
     const queue = Array.from({ length: size }, (_, i) => ({ ...tracks[0], id: String(i), title: "歌曲 " + i }));
     const start = performance.now();
     const env = await fixture(queue);

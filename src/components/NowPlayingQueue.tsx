@@ -4,6 +4,8 @@ import { useCollectionRows } from "../hooks/useCollectionRows";
 import type { Track } from "../types";
 
 const ROW_GAP = 2;
+// The initial 560px viewport fits ten rows, plus three overscan rows on either side.
+const FULL_QUEUE_LIMIT = 16;
 
 type QueueProps = {
   ids: string[];
@@ -17,7 +19,7 @@ export const NowPlayingQueue = memo(function NowPlayingQueue({ ids, tracks, trac
   const list = useRef<HTMLDivElement>(null);
   const [focus, setFocus] = useState<number | null>(null);
   const active = useMemo(() => track ? ids.indexOf(track.id) : -1, [ids, track?.id]);
-  const rows = useCollectionRows(list, ids.length, true, 54 + ROW_GAP, 0, ".now-panel-upcoming button", ROW_GAP);
+  const rows = useCollectionRows(list, ids.length, true, 54 + ROW_GAP, 0, ".now-panel-upcoming button", ROW_GAP, FULL_QUEUE_LIMIT);
   const { virtual, start, end, stride } = rows;
 
   useLayoutEffect(() => {

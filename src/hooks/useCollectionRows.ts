@@ -4,8 +4,8 @@ import { SCROLL_FRAME_EVENT } from "../motion/wheelScroll";
 
 /** Keep the live song DOM bounded while retaining the entire ordered playback source. */
 export function useCollectionRows(scroller: RefObject<HTMLDivElement>, count: number, enabled: boolean,
-  rowHeight: number, savedTop = 0, rowSelector = ".collection-track-row", gap = 0) {
-  const virtual = enabled && count > 80;
+  rowHeight: number, savedTop = 0, rowSelector = ".collection-track-row", gap = 0, windowAbove = 80) {
+  const virtual = enabled && count > windowAbove;
   const [viewport, setViewport] = useState(() => ({ top: savedTop, height: 560, stride: rowHeight }));
   const pendingFocus = useRef<string>();
   const initializedArea = useRef<HTMLDivElement | null>(null);
