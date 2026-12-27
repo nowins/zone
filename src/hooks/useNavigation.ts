@@ -8,7 +8,7 @@ import { useCollectionNavigation } from "./useCollectionNavigation";
 import { resumeAmllLookup, snapshotAmllLookup } from "../lyrics/amllResume";
 import type { BeatSnapshot } from "../utils/beatCache";
 import type { CollectionEntityRef } from "../utils/collectionEntities";
-import type { CollectionHistory, CollectionLocation } from "../utils/collectionNavigation";
+import type { CollectionHistory, CollectionLocation, QuickplayScroll } from "../utils/collectionNavigation";
 import type { PlaylistDialogState } from "../components/PlaylistDialog";
 import type {
   AppPage,
@@ -26,6 +26,35 @@ export type NowPlayingTargets = {
 };
 
 type NowPlayingFocus = { attribute: string; value: string; keyboard: boolean };
+
+// Group order and membership can change as playback updates history.
+function captureQuickplay(root: HTMLElement | null): QuickplayScroll | undefined {
+  const viewport = root?.querySelector<HTMLElement>(".quickplay-viewport");
+  if (!viewport) return;
+  const saved: QuickplayScroll = { left: viewport.scrollLeft, tops: {} };
+  for (const group of viewport.querySelectorAll<HTMLElement>("[data-panorama-section]")) {
+    const section = group.dataset.panoramaSection!;
+    const area = group.querySelector(".quick-section-scroll");
+    if (area?.scrollTop) saved.tops[section] = area.scrollTop;
+    if (saved.left > 0 && group.offsetLeft <= saved.left && group.offsetLeft + group.offsetWidth > saved.left) {
+      saved.anchor = { section, offset: saved.left - group.offsetLeft };
+    }
+  }
+  return saved;
+}
+
+function restoreQuickplay(root: HTMLElement | null, saved: QuickplayScroll) {
+  const viewport = root?.querySelector<HTMLElement>(".quickplay-viewport");
+  if (!viewport) return;
+  let left = saved.left;
+  for (const group of viewport.querySelectorAll<HTMLElement>("[data-panorama-section]")) {
+    const section = group.dataset.panoramaSection!;
+    const area = group.querySelector(".quick-section-scroll");
+    if (area) area.scrollTop = saved.tops[section] ?? 0;
+    if (saved.anchor?.section === section) left = group.offsetLeft + saved.anchor.offset;
+  }
+  viewport.scrollLeft = left;
+}
 
 type TrayScene = {
   beat?: BeatSnapshot;
@@ -76,6 +105,7 @@ export function useNavigation({
   const [navigationRevision, setNavigationRevision] = useState(0);
   const collection = useCollectionNavigation();
   const { query, searchMode, view, playlistId: selectedPlaylistId } = collection.location;
+  const stageOrigin = useRef<QuickplayScroll>();
   const pendingReturn = useRef<CollectionLocation["origin"]>();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const focusSearchPendingRef = useRef(false);
@@ -141,13 +171,12 @@ export function useNavigation({
     return () => observer.disconnect();
   }, [page, navigationRevision, shortcutsEnabled]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!pendingReturn.current || page === "collection") return;
     const { focus, scrolls } = pendingReturn.current;
     pendingReturn.current = undefined;
-    if (page === "quickplay") document.querySelectorAll<HTMLElement>(".quickplay-viewport,.quick-section-scroll").forEach((area, i) => {
-      if (scrolls?.[i]) { area.scrollTop = scrolls[i].top; area.scrollLeft = scrolls[i].left; }
-    });
+    if (page === "quickplay" && scrolls) restoreQuickplay(workspaceRef.current, scrolls);
+    if (!focus) return;
     const target = [...document.querySelectorAll<HTMLElement>("[data-collection-focus]")]
       .find(node => node.dataset.collectionFocus === focus);
     (target?.matches('button,a[href],[tabindex]') ? target : target?.querySelector<HTMLElement>('button,a[href]'))?.focus({ preventScroll: true });
@@ -217,8 +246,7 @@ export function useNavigation({
 
   function openCollectionEntity(entity: CollectionEntityRef) {
     const focus = document.activeElement?.closest<HTMLElement>("[data-collection-focus]")?.dataset.collectionFocus;
-    const scrolls = page === "quickplay" ? [...document.querySelectorAll<HTMLElement>(".quickplay-viewport,.quick-section-scroll")]
-      .map(area => ({ top: area.scrollTop, left: area.scrollLeft })) : undefined;
+    const scrolls = page === "quickplay" ? captureQuickplay(workspaceRef.current) : undefined;
     collection.open(entity, page === "collection" ? undefined : { page, focus, scrolls });
     requestNavigation("collection");
   }
@@ -273,6 +301,7 @@ export function useNavigation({
     if (!activePodcastEpisode && !activeTrack) return;
     if (pageRef.current !== "nowPlaying") {
       previousPageRef.current = pageRef.current;
+      stageOrigin.current = pageRef.current === "quickplay" ? captureQuickplay(workspaceRef.current) : undefined;
       const active = document.activeElement;
       const trigger = active?.closest<HTMLElement>("[data-now-playing-trigger],[data-collection-focus]");
       const attribute = trigger?.hasAttribute("data-now-playing-trigger") ? "data-now-playing-trigger" : "data-collection-focus";
@@ -283,6 +312,9 @@ export function useNavigation({
   }
 
   function returnFromNowPlaying() {
+    if (previousPageRef.current === "quickplay" && stageOrigin.current) {
+      pendingReturn.current = { page: "quickplay", scrolls: stageOrigin.current };
+    }
     pendingNowPlayingFocus.current = nowPlayingFocus.current ? "origin" : null;
     requestNavigation(previousPageRef.current);
   }
@@ -301,9 +333,8 @@ export function useNavigation({
       quickplay: page === "quickplay" ? {
         page,
         focus: document.activeElement?.closest<HTMLElement>("[data-collection-focus]")?.dataset.collectionFocus,
-        scrolls: [...document.querySelectorAll<HTMLElement>(".quickplay-viewport,.quick-section-scroll")]
-          .map(area => ({ top: area.scrollTop, left: area.scrollLeft })),
-      } : undefined,
+        scrolls: captureQuickplay(workspaceRef.current),
+      } : page === "nowPlaying" && stageOrigin.current ? { page: "quickplay", scrolls: stageOrigin.current } : undefined,
       stage: stage ? { lyrics: stage.classList.contains("lyrics-mode"), queueVisible: stage.dataset.queueVisible === "true" } : undefined,
     };
     return JSON.stringify(scene);
@@ -319,7 +350,8 @@ export function useNavigation({
       previousPageRef.current = scene.previous;
       nowPlayingFocus.current = scene.origin;
       resumedStage.current = scene.stage;
-      pendingReturn.current = scene.quickplay;
+      stageOrigin.current = scene.page === "nowPlaying" ? scene.quickplay?.scrolls : undefined;
+      pendingReturn.current = scene.page === "quickplay" ? scene.quickplay : undefined;
       setQuickplayEntrance(false);
       setNavigationRevision(revision => revision + 1);
       requestNavigation(scene.page, false, false);

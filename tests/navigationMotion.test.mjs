@@ -70,6 +70,7 @@ test("now playing preserves its trigger, names the return destination and respec
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   const { createRoot } = await import("react-dom/client");
   window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
+  let sections = ["recent", "history"];
   let navigation, stageMounted = true, browsingMounted = true, keyboard = true;
   const nativeMatches = window.HTMLElement.prototype.matches;
   window.HTMLElement.prototype.matches = function(selector) {
@@ -85,6 +86,9 @@ test("now playing preserves its trigger, names the return destination and respec
         navigation.page === "nowPlaying"
           ? stageMounted && React.createElement("button", { className: targets.current.activePodcastEpisode ? "podcast-now-back" : "now-back", onClick: navigation.returnFromNowPlaying, title: navigation.nowPlayingBackLabel }, "返回")
           : browsingMounted && React.createElement("div", null,
+            React.createElement("div", { className: "quickplay-viewport" },
+              sections.map(id => React.createElement("article", { key: id, "data-panorama-section": id },
+                React.createElement("div", { className: "quick-section-scroll", id })))),
             ...["cover", "title", "queue"].map(key => React.createElement("button", { key, "data-now-playing-trigger": key, onClick: navigation.openNowPlaying }, key)),
             React.createElement("button", { "data-collection-focus": "quick-continue", onClick: navigation.openNowPlaying }, "继续播放"))));
   }
@@ -105,9 +109,15 @@ test("now playing preserves its trigger, names the return destination and respec
       }
     }
     await act(async () => navigation.navigatePage("quickplay"));
+    document.querySelector(".quickplay-viewport").scrollLeft = 222;
+    document.getElementById("history").scrollTop = 147;
     document.querySelector('[data-collection-focus="quick-continue"]').focus();
     await act(async () => navigation.openNowPlaying());
+    sections = ["history", "recent"];
     await act(async () => navigation.returnFromNowPlaying());
+    assert.equal(document.getElementById("history").scrollTop, 147, "the history group keeps its own reading position");
+    assert.equal(document.getElementById("recent").scrollTop, 0);
+    assert.equal(document.querySelector(".quickplay-viewport").scrollLeft, 222);
     assert.equal(document.activeElement.dataset.collectionFocus, "quick-continue", "quickplay artwork keeps its own focus identity");
 
     targets.current = { activeTrack: null, activePodcastEpisode: { episodeId: "episode" } };
