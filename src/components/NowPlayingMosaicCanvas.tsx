@@ -765,7 +765,10 @@ function waitForImage(image: HTMLImageElement) {
       resolve(ready);
     };
     const handleLoad = () => {
-      if (typeof image.decode !== "function") {
+      // Oversized sources are immediately drawn once and discarded. Explicit
+      // decode() also primes a full-size compositor cache for a never-shown image.
+      const resize = Math.max(image.naturalWidth, image.naturalHeight) > MAX_WALL_IMAGE_EDGE;
+      if (resize || typeof image.decode !== "function") {
         finish(image.naturalWidth > 0);
         return;
       }

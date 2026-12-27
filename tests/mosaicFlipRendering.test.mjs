@@ -684,6 +684,7 @@ test("the GPU wall keeps bounded decoded images and extracts palette colors thro
     const covers = fixture.gpu.frames.at(-1).covers;
     assert.ok(covers.length > 0);
     assert.ok(covers.every(cover => fixture.decodedImages().includes(cover.image)));
+    assert.ok(covers.every(cover => cover.image.decodeCalls === 1), "retained direct sources are ready for upload");
     assert.ok(covers.every(cover => cover.image.src && cover.image.naturalWidth === 384 && cover.image.naturalHeight === 192));
     assert.deepEqual(covers[0].uv, [{u:.25,v:0},{u:.75,v:0},{u:.75,v:1},{u:.25,v:1}],
       "center crop is computed from decoded source size, not the CSS width=1");
@@ -726,6 +727,9 @@ test("oversized covers share one immutable raster across re-entry and renderer f
     fixture = await createWallFixture({ gpu: true, imageSize: [600,600] });
     fixture.step(2400);
     assert.equal(sources.length, 3);
+    assert.ok(fixture.decodedImages().length > 0);
+    assert.ok(fixture.decodedImages().every(image => !image.decodeCalls && image.src === ""),
+      "one-shot inputs do not also populate the full-resolution display cache");
     assert.ok(sources.every(canvas => !canvas.width && !canvas.height));
     assert.ok(fixture.gpu.frames.at(-1).covers.every(c => snapshots.includes(c.image)));
     await fixture.depart(false);
@@ -798,6 +802,7 @@ async function createWallFixture({ pending = [], dpi = 1, gpu = false, imageSize
     get src() { return this.source; }
     get cover() { return this.src; }
     decode() {
+      this.decodeCalls = (this.decodeCalls ?? 0) + 1;
       if (!pendingPaths.has(this.src)) return Promise.resolve();
       return new Promise((resolve, reject) => imageResolvers.set(this.src, ready => ready ? resolve() : reject()));
     }
