@@ -270,6 +270,12 @@ try {
     outcome.coverage.surfaceHandoff = true;
     await record('Real page and canvases survived handoff at both window sizes with focus and reduced motion checks');
   }
+  if (process.argv.includes('--journey')) {
+    const { checkQuickplayJourney } = await import('./native/quickplayJourney.mjs');
+    await checkQuickplayJourney({ report, invoke, command, script, asynchronous, launch, closeNormally, until, screenshot, ownedProcesses, executable, manifest });
+    outcome.coverage.quickplayJourney = true;
+    await record('Quickplay resume, lyrics, queue, playback and focus survived the round trip');
+  }
   if (process.argv.includes('--mosaic')) {
     const { checkMosaicFrames } = await import('./native/mosaicFrames.mjs');
     await checkMosaicFrames({ command, report });

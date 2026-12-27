@@ -6,6 +6,18 @@ import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { build } from 'esbuild';
 
+export async function resizeNativeWindow({ ownedProcesses, executable, manifest, script, until }, width, height) {
+  const processes = ownedProcesses();
+  assert.equal(processes.length, 1);
+  const result = await promisify(execFile)('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+    join(import.meta.dirname, 'setBaselineWindow.ps1'), '-RootPid', String(processes[0]),
+    '-ExpectedExecutable', executable, '-Identifier', manifest.identifier, '-Width', String(width), '-Height', String(height)],
+  { windowsHide: true, timeout: 30000 });
+  const observed = await script(() => [innerWidth, innerHeight, devicePixelRatio]);
+  await until(() => script((w, h) => innerWidth === w && innerHeight === h, width, height),
+    'Native handoff size ' + result.stdout.trim() + ' initially ' + observed, 10000);
+}
+
 export async function checkSurfaceHandoff({ report, command, script, asynchronous, until, screenshot,
   executable, manifest, ownedProcesses }) {
   const cdp = (cmd, params) => command('POST', '/ms/cdp/execute', { cmd, params });
@@ -39,17 +51,7 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
       return { area: before.length, varied, changed };
     }, files);
   };
-  const resize = async (width, height) => {
-    const processes = ownedProcesses();
-    assert.equal(processes.length, 1);
-    const result = await promisify(execFile)('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-      join(import.meta.dirname, 'setBaselineWindow.ps1'), '-RootPid', String(processes[0]),
-      '-ExpectedExecutable', executable, '-Identifier', manifest.identifier, '-Width', String(width), '-Height', String(height)],
-    { windowsHide: true, timeout: 30000 });
-    const observed = await script(() => [innerWidth, innerHeight, devicePixelRatio]);
-    await until(() => script((w, h) => innerWidth === w && innerHeight === h, width, height),
-      'Native handoff size ' + result.stdout.trim() + ' initially ' + observed, 10000);
-  };
+  const resize = (width, height) => resizeNativeWindow({ ownedProcesses, executable, manifest, script, until }, width, height);
   const keyboardMode = async () => {
     await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
