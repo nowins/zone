@@ -9,6 +9,8 @@ import { hash, validateArtifact, verifyShellIsolation, writeWave } from './nativ
 if (process.platform !== 'win32') throw Error('Native artifact smoke requires a Windows desktop and WebView2.');
 const root = resolve(import.meta.dirname, '..');
 const assetLifecycle = process.argv.includes('--asset-lifecycle');
+const incompleteAudio = process.argv.includes('--incomplete-audio');
+if (incompleteAudio && !assetLifecycle) throw Error('Use --incomplete-audio with --asset-lifecycle.');
 if (assetLifecycle && ['--resources', '--faults', '--handoff', '--journey', '--baselines', '--mosaic'].some(flag => process.argv.includes(flag))) {
   throw Error('Asset lifecycle uses its own two-file fixture and destructive isolated clear case; run independently.');
 }
@@ -299,9 +301,10 @@ try {
   }
   if (assetLifecycle) {
     const { checkMusicAssetLifecycle } = await import('./native/musicAssetLifecycle.mjs');
-    outcome.musicAssetLifecycle = await checkMusicAssetLifecycle({ report, dataDirectory, media, child, paths, originalHashes, restored,
+    outcome.musicAssetLifecycle = await checkMusicAssetLifecycle({ report, dataDirectory, media, child, paths, originalHashes, restored, incompleteAudio,
       command, script, asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot });
     outcome.coverage.musicAssetLifecycle = true;
+    if (incompleteAudio) outcome.coverage.incompleteAudio = true;
     await record('Real asset lifecycle, source membership, durable user state and explicit clear passed');
   }
   await closeNormally();

@@ -4,12 +4,12 @@ import { existsSync } from 'node:fs';
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { hash, within } from './artifactSupport.mjs';
+import { hash, within, writeWave } from './artifactSupport.mjs';
 
 // Reuses the normal artifact runner's verified isolated identity, real WebView2,
 // production IPC/UI and generated assets. No real library or user profile access.
 export async function checkMusicAssetLifecycle(context) {
-  const { report, dataDirectory, media, child, paths, originalHashes, restored,
+  const { report, dataDirectory, media, child, paths, originalHashes, restored, incompleteAudio = false,
     script, asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot } = context;
   const [pathA, pathB] = paths;
   assert.ok(paths.every(path => within(media, path)) && within(media, child) && within(report, media));
@@ -38,8 +38,13 @@ export async function checkMusicAssetLifecycle(context) {
     const db = new DatabaseSync(join(dataDirectory, 'zone.sqlite'), { readOnly: true });
     try {
       db.exec('PRAGMA busy_timeout=2000; BEGIN');
+      // Old baseline databases do not have the later unavailable column. Capture
+      // them too: a missing column is never itself a baseline product failure.
+      const hasUnavailable = db.prepare("SELECT 1 FROM pragma_table_info('music_tracks') WHERE name='unavailable'").get() !== undefined;
       return {
-        tracks: db.prepare(`SELECT t.id,t.path,t.folder_path,t.missing,t.title,s.play_count FROM music_tracks t
+        hasUnavailable,
+        tracks: db.prepare(`SELECT t.id,t.path,t.folder_path,t.missing,${hasUnavailable ? 't.unavailable' : 'NULL AS unavailable'},
+          t.title,t.artist,t.album,t.duration_seconds,t.file_size,t.file_mtime_ms,t.added_at,t.genres_json,t.raw_tags_json,t.cover_path,s.play_count FROM music_tracks t
           LEFT JOIN music_track_stats s ON t.id=s.track_id ORDER BY t.path`).all(),
         folders: db.prepare('SELECT path,enabled FROM music_folders ORDER BY path').all(),
         playback: db.prepare('SELECT active_track_id,position_ms FROM music_playback_state WHERE id=1').get() ?? null,
@@ -155,7 +160,9 @@ export async function checkMusicAssetLifecycle(context) {
   }
   const renamed = join(media, 'Renamed original.wav');
   const shelfB = join(report, 'removed-B.wav');
-  assert.ok(!existsSync(renamed) && !existsSync(shelfB));
+  const partialOld = incompleteAudio ? await readFile(pathA) : null;
+  const newcomerPaths = [join(media, 'Incomplete newcomer.wav'), join(media, 'Empty newcomer.wav'), join(media, 'Invalid newcomer.mp3'), join(media, 'Valid newcomer.wav')];
+  assert.ok(!existsSync(renamed) && !existsSync(shelfB) && newcomerPaths.every(p => !existsSync(p) && within(media,p)));
   try {
     await seed(6);
     const before = await capture('baseline'); pausedA(before);
@@ -236,6 +243,68 @@ export async function checkMusicAssetLifecycle(context) {
     await rename(shelfB, pathB);
     await manualScan(s => s.tracks.some(t => t.id === b.id && t.path === pathB), 'return-B');
 
+    if (incompleteAudio) {
+      // Same initial user data as the historical failed scan, with known WAV bytes.
+      // Prepare the valid file outside the scanning root, then mutate all paths
+      // before asking the real UI for a complete reconciliation.
+      const [truncatedNew, emptyNew, badNew, validNew] = newcomerPaths;
+      const validStaged = join(report, 'staged-valid.wav');
+      const stagedHash = await writeWave(validStaged, { seconds: 4 });
+      assert.equal(hash(partialOld), originalHashes[0]);
+      await seed(6);
+      const trusted = await capture('incomplete-baseline'); pausedA(trusted);
+      const trustedRow = rowFor(trusted, a.id);
+      const trustedFields = ['title','artist','album','duration_seconds','file_size','file_mtime_ms','added_at','genres_json','raw_tags_json','cover_path'];
+      const trustedState = row => trustedFields.map(key => row?.[key]);
+      assert.equal(trustedRow.duration_seconds, 30);
+      await writeFile(pathA, partialOld.subarray(0, 1024));
+      await writeFile(truncatedNew, partialOld.subarray(0, 1024));
+      await writeFile(emptyNew, Buffer.alloc(0));
+      await writeFile(badNew, 'Invalid non-audio bytes, not an MP3.');
+      await rename(validStaged, validNew);
+      await rename(pathB, shelfB);
+      try {
+        // Wait only on independently expected successful work, not on new
+        // unavailable semantics: the OLD binary should reach capture and fail
+        // on actual observed extra/incorrect tracks or overwritten metadata.
+        await manualScan(s => !s.tracks.some(t => t.id === b.id) && s.tracks.some(t => t.path === validNew), 'mixed incomplete scan');
+      } catch (error) {
+        await capture('incomplete-scan-observed-failure').catch(() => {});
+        throw error;
+      }
+      const mixed = await capture('incomplete-mixed');
+      assert.equal(mixed.tracks.length, 1, `${mixed.label}: incomplete old/new files must not appear playable`);
+      assert.equal(mixed.tracks[0].path, validNew, 'Valid new file is indexed despite incomplete neighbours');
+      assert.deepEqual(trustedState(rowFor(mixed, a.id)), trustedState(trustedRow), 'Old trusted metadata is not overwritten by truncated replacement');
+      unavailable(mixed);
+      assert.equal(rowFor(mixed, a.id).missing, 0); assert.equal(rowFor(mixed, a.id).unavailable, 1);
+      assert.equal(rowFor(mixed, b.id).missing, 1); assert.equal(rowFor(mixed, b.id).unavailable, 0);
+      assert.ok([truncatedNew, emptyNew, badNew].every(path => !mixed.db.tracks.some(t => t.path === path)), 'Bad new files do not create pseudo-tracks');
+      assert.match(mixed.ui.note, /4 个文件暂不可用/);
+      assert.equal(hash(await readFile(validNew)), stagedHash);
+      await closeNormally(); await launch(); await songs(); await waitAbsent('Incomplete selected A survives restart without sound');
+      const restarted = await capture('incomplete-restart');
+      assert.deepEqual(restarted.tracks.map(t => t.path), [validNew]); assert.deepEqual(visibleTitles(restarted), ['Valid newcomer']);
+      unavailable(restarted); assert.deepEqual(trustedState(rowFor(restarted, a.id)), trustedState(trustedRow));
+      assert.equal(rowFor(restarted, a.id).unavailable, 1); assert.equal(rowFor(restarted, b.id).missing, 1);
+      // Return the original complete bytes and archive the deliberately malformed
+      // fixture files; the original fixture is intact even when the test fails.
+      await writeFile(pathA, partialOld); await rename(shelfB, pathB);
+      for (const [index, path] of newcomerPaths.entries()) await rename(path, join(report, `incomplete-fixture-${index}-${path.split(/[\\/]/).at(-1)}`));
+      await manualScan(s => s.tracks.some(t => t.id === a.id) && s.tracks.some(t => t.id === b.id) && !s.tracks.some(t => t.path === validNew), 'complete files returned');
+      await quickplay(); await waitPaused(6, 'Complete restored A paused');
+      const recovered = await capture('incomplete-recovered'); pausedA(recovered);
+      assert.deepEqual(visibleIds(recovered), [...ids].sort());
+      assert.equal(rowFor(recovered, a.id).unavailable, 0); assert.equal(rowFor(recovered, b.id).missing, 0);
+      assert.equal(rowFor(recovered, a.id).duration_seconds, 30);
+      assert.ok(recovered.ui.pins.includes(pin.id));
+      assert.equal(hash(await readFile(pathA)), originalHashes[0]);
+      assert.equal(hash(await readFile(pathB)), originalHashes[1]);
+      await closeNormally(); await launch(); await waitPaused(6, 'Complete restored A survives restart');
+      const finalRecovery = await capture('incomplete-recovered-restart'); pausedA(finalRecovery);
+      assert.deepEqual(visibleIds(finalRecovery), [...ids].sort());
+    }
+
     await settings(); await click('css selector', '.settings-danger-action');
     assert.ok(await script(() => document.querySelector('[role="dialog"]')?.textContent.includes('确认清空')));
     await click('css selector', '[role="dialog"] button[type="submit"]');
@@ -255,6 +324,7 @@ export async function checkMusicAssetLifecycle(context) {
   } finally {
     if (existsSync(renamed) && !existsSync(pathA)) await rename(renamed, pathA);
     if (existsSync(shelfB) && !existsSync(pathB)) await rename(shelfB, pathB);
+    if (partialOld && existsSync(pathA) && hash(await readFile(pathA)) !== originalHashes[0]) await writeFile(pathA, partialOld);
     await save();
   }
   return result;
