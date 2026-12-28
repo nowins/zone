@@ -12,6 +12,7 @@
   "include": [
     "src/utils/backgroundTask.ts",
     "src/utils/legacyMigration.ts",
+    "src/utils/musicBackupUserData.ts",
     "src/utils/diagnostics.ts",
     "src/hooks/useAppHotkeys.ts",
     "src/hooks/useEntranceCompletion.ts",
