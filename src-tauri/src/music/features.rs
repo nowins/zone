@@ -174,13 +174,12 @@ pub(super) fn enqueue_due_feature_jobs(
     .prepare(
       "
       SELECT t.id
-      FROM music_tracks t
+      FROM music_available_tracks t
       LEFT JOIN music_track_features f
         ON f.track_id = t.id AND f.analyzer_version = ?1
       LEFT JOIN music_feature_jobs j
         ON j.track_id = t.id
-      WHERE t.missing = 0
-        AND f.track_id IS NULL
+      WHERE f.track_id IS NULL
         AND (j.track_id IS NULL OR j.status IN ('done', 'cancelled')
           OR (j.status = 'failed' AND COALESCE(j.finished_at, 0) <= ?3))
       ORDER BY t.added_at DESC, t.id
@@ -229,9 +228,9 @@ pub(crate) fn process_feature_jobs(
   let mut statement = connection
     .prepare(
       "
-      SELECT track_id
-      FROM music_feature_jobs
-      WHERE status IN ('pending', 'failed')
+      SELECT j.track_id
+      FROM music_feature_jobs j JOIN music_available_tracks t ON t.id = j.track_id
+      WHERE j.status IN ('pending', 'failed')
       ORDER BY queued_at ASC
       LIMIT ?1
       ",
@@ -294,6 +293,11 @@ pub(crate) fn analyze_and_store_track(
   connection: &Connection,
   track_id: &str,
 ) -> Result<TrackFeatureVector, String> {
+  let available: bool = connection.query_row(
+    "SELECT EXISTS(SELECT 1 FROM music_available_tracks WHERE id = ?1)",
+    [track_id], |row| row.get(0),
+  ).map_err(|error| format!("无法读取可用曲目：{error}"))?;
+  if !available { return Err("曲目暂不可用".into()); }
   analyze_and_store_track_with_pcm(connection, track_id, None)
 }
 
@@ -349,7 +353,7 @@ pub(crate) fn analyze_and_store_track_with_pcm(
 #[allow(dead_code)]
 pub(crate) fn recompute_all_features(connection: &Connection) -> Result<i64, String> {
   let mut statement = connection
-    .prepare("SELECT id FROM music_tracks WHERE missing = 0")
+    .prepare("SELECT id FROM music_available_tracks")
     .map_err(|error| format!("无法读取曲目：{error}"))?;
   let ids = statement
     .query_map([], |row| row.get::<_, String>(0))
@@ -366,7 +370,7 @@ pub(crate) fn recompute_all_features(connection: &Connection) -> Result<i64, Str
 
 pub(crate) fn feature_status(connection: &Connection) -> Result<FeatureJobStatus, String> {
   let total_tracks: i64 = connection
-    .query_row("SELECT COUNT(*) FROM music_tracks WHERE missing = 0", [], |row| row.get(0))
+    .query_row("SELECT COUNT(*) FROM music_available_tracks", [], |row| row.get(0))
     .map_err(|error| format!("无法统计曲目：{error}"))?;
   let mut status = FeatureJobStatus {
     pending: 0,
@@ -378,7 +382,7 @@ pub(crate) fn feature_status(connection: &Connection) -> Result<FeatureJobStatus
     analyzer_version: FEATURE_ANALYZER_VERSION,
   };
   let mut statement = connection
-    .prepare("SELECT status, COUNT(*) FROM music_feature_jobs GROUP BY status")
+    .prepare("SELECT j.status, COUNT(*) FROM music_feature_jobs j JOIN music_available_tracks t ON t.id = j.track_id GROUP BY j.status")
     .map_err(|error| format!("无法统计分析任务：{error}"))?;
   let rows = statement
     .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
@@ -397,7 +401,7 @@ pub(crate) fn feature_status(connection: &Connection) -> Result<FeatureJobStatus
   // Prefer feature table done count when jobs table is sparse.
   let feature_done: i64 = connection
     .query_row(
-      "SELECT COUNT(*) FROM music_track_features WHERE analyzer_version = ?1",
+      "SELECT COUNT(*) FROM music_track_features f JOIN music_available_tracks t ON t.id = f.track_id WHERE f.analyzer_version = ?1",
       params![FEATURE_ANALYZER_VERSION],
       |row| row.get(0),
     )
@@ -418,9 +422,9 @@ pub(crate) fn load_feature_map(
   let mut statement = connection
     .prepare(&format!(
       "
-      SELECT track_id, vector_json
-      FROM music_track_features
-      WHERE analyzer_version = ?1{filter}
+      SELECT f.track_id, f.vector_json
+      FROM music_track_features f JOIN music_available_tracks t ON t.id = f.track_id
+      WHERE f.analyzer_version = ?1{filter}
       "
     ))
     .map_err(|error| format!("无法读取特征：{error}"))?;
@@ -599,19 +603,22 @@ mod tests {
   #[test]
   fn subset_query_filters_before_decoding_without_changing_full_vector_semantics() {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE music_track_features (
-      track_id TEXT PRIMARY KEY, analyzer_version INTEGER, vector_json TEXT)").unwrap();
+    crate::db::ensure_schema(&db).unwrap();
     let json = serde_json::to_string(&vec![0.5_f32; FEATURE_DIM]).unwrap();
+    for id in ["one", "two", "一'二", "old", "bad", "not-requested"] {
+      db.execute("INSERT INTO music_tracks(id,path,file_name,extension,title,artist,album,scanned_at)
+        VALUES(?1,?1,?1,'wav',?1,'','',1)", [id]).unwrap();
+    }
     for id in ["one", "two", "一'二"] {
-      db.execute("INSERT INTO music_track_features VALUES(?1, ?2, ?3)",
+      db.execute("INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at) VALUES(?1, ?2, ?3,1)",
         params![id, FEATURE_ANALYZER_VERSION, json]).unwrap();
     }
-    db.execute("INSERT INTO music_track_features VALUES('old', -1, ?1)", [&json]).unwrap();
-    db.execute("INSERT INTO music_track_features VALUES('bad', ?1, '[]')", [FEATURE_ANALYZER_VERSION]).unwrap();
+    db.execute("INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at) VALUES('old', -1, ?1,1)", [&json]).unwrap();
+    db.execute("INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at) VALUES('bad', ?1, '[]',1)", [FEATURE_ANALYZER_VERSION]).unwrap();
     let all = load_feature_map(&db, None).unwrap();
     assert_eq!(all.len(), 3);
     // An unrelated non-text value fails if all rows are materialized first.
-    db.execute("INSERT INTO music_track_features VALUES('not-requested', ?1, X'FF')", [FEATURE_ANALYZER_VERSION]).unwrap();
+    db.execute("INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at) VALUES('not-requested', ?1, X'FF',1)", [FEATURE_ANALYZER_VERSION]).unwrap();
     let ids = ["one", "一'二", "one", "missing", "old", "bad"].map(str::to_owned);
     let selected = load_feature_map(&db, Some(&ids)).unwrap();
     assert_eq!(selected.len(), 2);

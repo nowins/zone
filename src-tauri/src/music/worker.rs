@@ -91,17 +91,18 @@ mod tests {
   #[test]
   fn only_stale_or_due_jobs_wake_the_worker() {
     let db = Connection::open_in_memory().unwrap();
+    crate::db::ensure_schema(&db).unwrap();
+    for (id, missing, added) in [("old",0,1),("good",0,2),("offline",1,3),("error",0,4)] {
+      db.execute("INSERT INTO music_tracks(id,path,file_name,extension,title,artist,album,scanned_at,missing,added_at)
+        VALUES(?1,?1,?1,'wav',?1,'','',1,?2,?3)", params![id,missing,added]).unwrap();
+    }
     db.execute_batch("
-      CREATE TABLE music_tracks (id TEXT PRIMARY KEY, missing INTEGER, added_at INTEGER);
-      CREATE TABLE music_track_features (track_id TEXT, analyzer_version INTEGER);
-      CREATE TABLE music_feature_jobs (track_id TEXT PRIMARY KEY, status TEXT, attempts INTEGER,
-        last_error TEXT, queued_at INTEGER, started_at INTEGER, finished_at INTEGER);
-      INSERT INTO music_tracks VALUES ('old',0,1),('good',0,2),('offline',1,3),('error',0,4);
-      INSERT INTO music_feature_jobs(track_id,status,finished_at) VALUES
-        ('old','done',1),('good','done',2),('offline','failed',3),('error','failed',4000);
-      INSERT INTO music_track_features VALUES ('old',0);
+      INSERT INTO music_feature_jobs(track_id,status,queued_at,finished_at) VALUES
+        ('old','done',1,1),('good','done',1,2),('offline','failed',1,3),('error','failed',1,4000);
+      INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at) VALUES ('old',0,'[]',1);
     ").unwrap();
-    db.execute("INSERT INTO music_track_features VALUES ('good',?1)", [FEATURE_ANALYZER_VERSION]).unwrap();
+    db.execute("INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at)
+      VALUES ('good',?1,'[]',1)", [FEATURE_ANALYZER_VERSION]).unwrap();
     assert_eq!(enqueue_due_feature_jobs(&db, 10, 0).unwrap(), 1);
     assert_eq!(enqueue_due_feature_jobs(&db, 10, 0).unwrap(), 0);
     assert_eq!(retry_delay(&db, 5000).unwrap(), Some(Duration::from_secs(59)));
@@ -159,7 +160,7 @@ fn run_batch(app: &AppHandle, state: &MusicState, recover: bool) -> Result<Optio
 fn retry_delay(connection: &Connection, now: i64) -> Result<Option<Duration>, String> {
   let failed_at: Option<i64> = connection.query_row(
     "SELECT MIN(j.finished_at) FROM music_feature_jobs j
-     JOIN music_tracks t ON t.id = j.track_id AND t.missing = 0
+     JOIN music_available_tracks t ON t.id = j.track_id
      LEFT JOIN music_track_features f ON f.track_id = j.track_id AND f.analyzer_version = ?1
      WHERE j.status = 'failed' AND f.track_id IS NULL",
     [FEATURE_ANALYZER_VERSION], |row| row.get(0),
@@ -180,8 +181,8 @@ fn process_batch(
       "
       SELECT j.track_id, t.path
       FROM music_feature_jobs j
-      JOIN music_tracks t ON t.id = j.track_id
-      WHERE j.status = 'pending' AND t.missing = 0
+      JOIN music_available_tracks t ON t.id = j.track_id
+      WHERE j.status = 'pending'
       ORDER BY j.queued_at ASC
       LIMIT ?1
       ",
@@ -206,6 +207,7 @@ fn process_batch(
         UPDATE music_feature_jobs
         SET status = 'running', attempts = attempts + 1, started_at = ?2, last_error = NULL
         WHERE track_id = ?1 AND status = 'pending'
+          AND EXISTS(SELECT 1 FROM music_available_tracks WHERE id = ?1)
         ",
         params![track_id, now],
       )

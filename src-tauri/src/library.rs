@@ -5,6 +5,7 @@ use lofty::probe::Probe;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -122,6 +123,7 @@ pub(crate) fn scan_library_controlled(
 ) -> Result<ScanResult, String> {
   let mut tracks = Vec::new();
   let mut skipped = 0usize;
+  let mut seen_paths = HashSet::new();
 
   for folder in &folders {
     if cancelled() { return Err("曲库扫描已取消".into()); }
@@ -138,6 +140,9 @@ pub(crate) fn scan_library_controlled(
       }
 
       let path = entry.path();
+      // Overlapping roots enumerate the same path more than once. Deduplicate
+      // before opening/parsing it; do not collapse independent hard links.
+      if !seen_paths.insert(path.to_path_buf()) { continue; }
       if !is_supported_audio(path) {
         skipped += 1;
         continue;

@@ -92,6 +92,14 @@ pub(crate) fn ensure_music_schema(connection: &Connection) -> Result<(), String>
       CREATE INDEX IF NOT EXISTS music_tracks_missing
         ON music_tracks(missing, path);
 
+      -- Disabled sources retain tracks and all dependent user data. This is
+      -- the read projection for the currently available catalog, not a new
+      -- store. Legacy imports without a known source keep their visibility.
+      CREATE VIEW IF NOT EXISTS music_available_tracks AS
+        SELECT t.* FROM music_tracks t
+        LEFT JOIN music_folders f ON f.path = t.folder_path
+        WHERE t.missing = 0 AND (t.folder_path IS NULL OR f.enabled = 1);
+
       CREATE TABLE IF NOT EXISTS music_playlists (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,

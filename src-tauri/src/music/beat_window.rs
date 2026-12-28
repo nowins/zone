@@ -29,7 +29,7 @@ pub(crate) async fn music_decode_beat_window(
     if cancelled() { return Err("音频分析已取消".to_string()); }
     let connection = open_music_db(&state)?;
     let path: String = connection.query_row(
-      "SELECT path FROM music_tracks WHERE id = ?1 AND missing = 0", [&track_id], |row| row.get(0),
+      "SELECT path FROM music_available_tracks WHERE id = ?1", [&track_id], |row| row.get(0),
     ).map_err(|_| "找不到待分析的音乐".to_string())?;
     drop(connection);
     decode_window(&path, known_version, cancelled).map(tauri::ipc::Response::new)

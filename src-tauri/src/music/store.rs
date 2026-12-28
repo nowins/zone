@@ -95,9 +95,7 @@ fn folder_for_path(folders: &[MusicFolder], path: &str) -> Option<String> {
   folders
     .iter()
     .filter(|folder| {
-      path == folder.path
-        || path.starts_with(&(folder.path.clone() + "\\"))
-        || path.starts_with(&(folder.path.clone() + "/"))
+      Path::new(path).starts_with(Path::new(&folder.path))
     })
     .max_by_key(|folder| folder.path.len())
     .map(|folder| folder.path.clone())
@@ -450,12 +448,11 @@ fn list_tracks(connection: &Connection) -> Result<Vec<Track>, String> {
         id, path, file_name, title, artist, album, album_artist,
         track_number, disc_number, year, duration_seconds, genres_json,
         added_at, extension, cover_path
-      FROM music_tracks
-      WHERE missing = 0
+      FROM music_available_tracks
       ORDER BY lower(artist), lower(album),
         COALESCE(disc_number, 2147483647),
         COALESCE(track_number, 2147483647),
-        lower(title)
+        lower(title), id
       ",
     )
     .map_err(|error| format!("无法读取曲目：{error}"))?;
@@ -620,7 +617,7 @@ fn list_track_activity(
         s.last_skipped_at
       FROM music_tracks t
       LEFT JOIN music_track_stats s ON s.track_id = t.id
-      WHERE t.missing = 0
+      WHERE s.track_id IS NOT NULL OR t.id IN (SELECT id FROM music_available_tracks)
       ",
     )
     .map_err(|error| format!("无法读取播放统计：{error}"))?;
@@ -702,7 +699,7 @@ pub(crate) fn registered_cover_paths(state: &MusicState, ids: &[String]) -> Resu
   if ids.len() > 128 { return Err("单次请求的封面过多".into()); }
   let connection = open_music_db(state)?;
   let mut statement = connection.prepare(
-    "SELECT cover_path FROM music_tracks WHERE id = ?1 AND missing = 0 AND cover_path IS NOT NULL"
+    "SELECT cover_path FROM music_available_tracks WHERE id = ?1 AND cover_path IS NOT NULL"
   ).map_err(|error| format!("无法准备封面查询：{error}"))?;
   let mut paths = HashSet::new();
   for id in ids {
@@ -941,28 +938,25 @@ pub(crate) fn scan_with_changes(
 
   drop(save_track);
   let mut existing_statement = transaction
-    .prepare("SELECT id, path, folder_path FROM music_tracks WHERE missing = 0")
+    .prepare("SELECT id, path FROM music_tracks WHERE missing = 0")
     .map_err(|error| format!("无法读取已有曲目：{error}"))?;
   let existing_rows = existing_statement
     .query_map([], |row| {
       Ok((
         row.get::<_, String>(0)?,
         row.get::<_, String>(1)?,
-        row.get::<_, Option<String>>(2)?,
       ))
     })
     .map_err(|error| format!("无法读取已有曲目：{error}"))?;
   let mut to_mark_missing = Vec::new();
   for row in existing_rows {
-    let (id, path, folder_path) = row.map_err(|error| format!("无法读取已有曲目：{error}"))?;
+    let (id, path) = row.map_err(|error| format!("无法读取已有曲目：{error}"))?;
     if scanned_ids.contains(id.as_str()) {
       continue;
     }
-    let still_selected = folder_path
-      .as_ref()
-      .map(|value| selected.contains(value))
-      .unwrap_or_else(|| folder_for_path(&folders, &path).is_some());
-    if still_selected || folder_path.is_none() {
+    // Only the roots successfully scanned this time can prove absence.
+    // An enabled ancestor may cover a path formerly owned by a disabled child.
+    if folder_for_path(&folders, &path).is_some() {
       to_mark_missing.push(id);
     }
   }
@@ -983,6 +977,9 @@ pub(crate) fn scan_with_changes(
   } else {
     get_setting(&transaction, "music.library_revision")?.unwrap_or(0)
   };
+  // Use the same authoritative projection as a later restart. In particular,
+  // keep persisted metadata (e.g. added_at), and the same deterministic order.
+  let tracks = list_tracks(&transaction)?;
   transaction
     .commit()
     .map_err(|error| format!("无法提交扫描结果：{error}"))?;
@@ -991,7 +988,7 @@ pub(crate) fn scan_with_changes(
 
   Ok(MusicScanWriteResult {
     folders: scan.folders,
-    tracks: scan.tracks,
+    tracks,
     skipped: scan.skipped,
     parsed,
     library_revision,
@@ -1433,6 +1430,167 @@ pub(crate) fn end_play_session(
 mod tests {
   use super::*;
   use crate::library::Track;
+
+  /// Real PCM WAVE fixture: no stubs for file enumeration, tags or SQLite.
+  fn source_consistency_wave(path: &Path, frequency: f32) {
+    let samples = 16_000_u32;
+    let mut bytes = Vec::new();
+    bytes.extend(b"RIFF");
+    bytes.extend((36 + samples * 2).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16_u32.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(1_u16.to_le_bytes());
+    bytes.extend(8_000_u32.to_le_bytes());
+    bytes.extend(16_000_u32.to_le_bytes());
+    bytes.extend(2_u16.to_le_bytes());
+    bytes.extend(16_u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend((samples * 2).to_le_bytes());
+    for n in 0..samples {
+      let value = ((n as f32 * frequency * std::f32::consts::TAU / 8_000.0).sin() * 10_000.0) as i16;
+      bytes.extend(value.to_le_bytes());
+    }
+    fs::write(path, bytes).unwrap();
+  }
+
+  fn source_consistency_fixture(label: &str) -> (MusicState, std::path::PathBuf, MusicFolder, MusicFolder, String, String) {
+    let root = test_root(label);
+    let parent = root.join("Parent");
+    let child = parent.join("Child");
+    fs::create_dir_all(&child).unwrap();
+    let a = parent.join("A.wav");
+    let b = child.join("B.wav");
+    source_consistency_wave(&a, 440.0);
+    source_consistency_wave(&b, 660.0);
+    let parent = MusicFolder { path: parent.to_string_lossy().into(), name: "Parent".into() };
+    let child = MusicFolder { path: child.to_string_lossy().into(), name: "Child".into() };
+    let state = MusicState::initialize_at(&root).unwrap();
+    (state, root, parent, child, library::stable_track_id(&a), library::stable_track_id(&b))
+  }
+
+  #[test]
+  fn source_consistency_overlapping_roots_read_once_and_restart_same_tracks() {
+    let (state, root, parent, child, a, b) = source_consistency_fixture("overlap");
+    let scan = scan_and_store_library_controlled(&state, vec![parent.clone(), child.clone()], &|| false, &|_| {}).unwrap();
+    let restart = load_library_snapshot(&MusicState::initialize_at(&root).unwrap()).unwrap();
+    let ids = scan.tracks.iter().map(|t| t.id.clone()).collect::<HashSet<_>>();
+    let restarted_ids = restart.tracks.iter().map(|t| t.id.clone()).collect::<HashSet<_>>();
+    println!("overlap enumeration={} parsed={} unique={} restart={}", scan.tracks.len(), scan.parsed, ids.len(), restart.tracks.len());
+    assert_eq!(ids, HashSet::from([a,b]));
+    assert_eq!(ids, restarted_ids);
+    assert_eq!(scan.tracks.len(), 2);
+    assert_eq!(scan.parsed, 2);
+    assert_eq!(restart.tracks.len(), 2);
+    assert!(scan.tracks.iter().all(|t| t.duration_seconds == Some(2)));
+  }
+
+  #[test]
+  fn source_consistency_disable_reenable_retains_all_user_records() {
+    let (state, root, parent, child, a, b) = source_consistency_fixture("disabled");
+    let scan = |folders| scan_and_store_library_controlled(&state, folders, &|| false, &|_| {}).unwrap();
+    scan(vec![parent.clone(), child.clone()]);
+    save_track_activity(&state, serde_json::from_value(serde_json::json!({ a.clone(): {
+      "addedAt": 1, "playCount": 8, "completedCount": 4, "skipCount": 0
+    } })).unwrap()).unwrap();
+    // Seed the actual system playlist metadata, not a fictitious renamed
+    // favorites list which initialization intentionally normalizes on reopening.
+    let records = |id: &str| serde_json::from_value(serde_json::json!({
+      "id":id,
+      "name":if id == DEFAULT_PLAYLIST_ID { DEFAULT_PLAYLIST_NAME } else { id },
+      "description":if id == DEFAULT_PLAYLIST_ID { DEFAULT_PLAYLIST_DESCRIPTION } else { "" },
+      "kind":"manual", "trackIds":[a.clone()]
+    })).unwrap();
+    save_playlists(&state, vec![records("favorites"),records("personal")], Some(vec![])).unwrap();
+    save_home_pins(&state, serde_json::from_value(serde_json::json!([
+      {"id":"pin","kind":"track","targetId":a.clone(),"createdAt":1}
+    ])).unwrap()).unwrap();
+    save_playback_state(&state, serde_json::from_value(serde_json::json!({
+      "activeTrackId":a.clone(),"queue":[a.clone(),b.clone()],"playHistory":[a.clone()],"positionSeconds":1.25
+    })).unwrap()).unwrap();
+    let db = open_music_db(&state).unwrap();
+    let first = load_library_snapshot(&state).unwrap();
+    let disabled = scan(vec![child.clone()]);
+    let reopened = MusicState::initialize_at(&root).unwrap();
+    let hidden = load_library_snapshot(&reopened).unwrap();
+    let missing: i64 = db.query_row("SELECT missing FROM music_tracks WHERE id=?1", [&a], |r| r.get(0)).unwrap();
+    let count: i64 = db.query_row("SELECT COUNT(*) FROM music_tracks", [], |r| r.get(0)).unwrap();
+    let plays: i64 = db.query_row("SELECT play_count FROM music_track_stats WHERE track_id=?1", [&a], |r| r.get(0)).unwrap();
+    let none = scan(vec![]);
+    let none_restarted = load_library_snapshot(&MusicState::initialize_at(&root).unwrap()).unwrap();
+    println!("disable scan={} restart={} all-disabled scan={} restart={} rows={} missing={} plays={}", disabled.tracks.len(), hidden.tracks.len(), none.tracks.len(), none_restarted.tracks.len(), count, missing, plays);
+    let restored = scan(vec![parent.clone()]);
+    let again = load_library_snapshot(&MusicState::initialize_at(&root).unwrap()).unwrap();
+    let owner: String = db.query_row("SELECT folder_path FROM music_tracks WHERE id=?1", [&b], |r| r.get(0)).unwrap();
+    assert_eq!(disabled.tracks.len(), 1);
+    assert_eq!(hidden.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec![b.as_str()]);
+    assert!(none.tracks.is_empty());
+    assert!(none_restarted.tracks.is_empty());
+    assert_eq!(count, 2);
+    assert_eq!(missing, 0, "disabled is not missing");
+    assert_eq!(plays, 8);
+    for snapshot in [&hidden, &none_restarted, &again] {
+      assert_eq!(snapshot.track_activity[&a].play_count, 8);
+      assert_eq!(serde_json::to_value(&snapshot.playback).unwrap(),serde_json::to_value(&first.playback).unwrap());
+      assert_eq!(serde_json::to_value(&snapshot.playlists).unwrap(),serde_json::to_value(&first.playlists).unwrap());
+      assert_eq!(serde_json::to_value(&snapshot.home_pins).unwrap(),serde_json::to_value(&first.home_pins).unwrap());
+    }
+    assert_eq!(restored.tracks.len(), 2);
+    assert_eq!(again.tracks.len(), 2);
+    assert_eq!(again.track_activity[&a].play_count, 8);
+    assert_eq!(owner, parent.path);
+  }
+
+  #[test]
+  fn source_consistency_missing_inside_selected_overlap_is_not_hidden_by_old_owner() {
+    let (state, root, parent, child, _, b) = source_consistency_fixture("overlap-missing");
+    let scan = |folders| scan_and_store_library_controlled(&state, folders, &|| false, &|_| {}).unwrap();
+    scan(vec![parent.clone(), child.clone()]);
+    fs::remove_file(Path::new(&child.path).join("B.wav")).unwrap();
+    let scanned = scan(vec![parent]);
+    let restarted = load_library_snapshot(&MusicState::initialize_at(&root).unwrap()).unwrap();
+    let db = open_music_db(&state).unwrap();
+    let missing: i64 = db.query_row("SELECT missing FROM music_tracks WHERE id=?1", [&b], |r|r.get(0)).unwrap();
+    println!("overlap removed file scan={} restart={} missing={}", scanned.tracks.len(), restarted.tracks.len(), missing);
+    assert_eq!(scanned.tracks.len(), 1);
+    assert_eq!(restarted.tracks.len(), 1);
+    assert_eq!(missing, 1, "a selected ancestor can authoritatively mark a file missing");
+  }
+
+  #[test]
+  fn source_consistency_disabled_source_not_recommended_or_analyzed_or_granted_cover() {
+    use base64::Engine as _;
+    let (state, root, parent, child, a, b) = source_consistency_fixture("projection");
+    let cover = Path::new(&parent.path).join("cover.png");
+    fs::write(&cover, base64::engine::general_purpose::STANDARD.decode(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZfkAAAAASUVORK5CYII="
+    ).unwrap()).unwrap();
+    let scan = |folders| scan_and_store_library_controlled(&state, folders, &|| false, &|_| {}).unwrap();
+    scan(vec![parent.clone(), child.clone()]);
+    let db = open_music_db(&state).unwrap();
+    for id in [&a, &b] { super::super::analyze_and_store_track(&db, id).unwrap(); }
+    assert_eq!(super::super::load_feature_map(&db, None).unwrap().len(), 2);
+    assert_eq!(registered_cover_paths(&state, &[a.clone()]).unwrap().len(), 1);
+    scan(vec![child.clone()]);
+    let reopened = MusicState::initialize_at(&root).unwrap();
+    let db = open_music_db(&reopened).unwrap();
+    let matches = super::super::find_similar_tracks(&db, &b, 10).unwrap();
+    let map = super::super::load_feature_map(&db, None).unwrap();
+    let covers = registered_cover_paths(&reopened, &[a.clone()]).unwrap();
+    let status = super::super::feature_status(&db).unwrap();
+    let persisted: i64 = db.query_row("SELECT COUNT(*) FROM music_track_features WHERE track_id=?1", [&a], |r| r.get(0)).unwrap();
+    db.execute("DELETE FROM music_track_features WHERE track_id=?1", [&a]).unwrap();
+    let enqueued = super::super::enqueue_missing_feature_jobs(&db, 10).unwrap();
+    println!("disabled-source projection recommendations={} feature_map={} covers={} status_total={} jobs_enqueued={} preserved_features={}", matches.len(), map.len(), covers.len(), status.total_tracks, enqueued, persisted);
+    assert!(matches.is_empty());
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_key(&b));
+    assert!(covers.is_empty());
+    assert_eq!(status.total_tracks, 1);
+    assert_eq!(status.done, 1);
+    assert_eq!(persisted, 1, "disabling must not delete valid feature data");
+    assert_eq!(enqueued, 0, "disabled source must not create work");
+  }
 
   #[test]
   fn clear_is_atomic_and_preserves_podcast_pins_and_audio_files() {

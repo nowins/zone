@@ -193,7 +193,7 @@ impl Host {
 fn registered_track(db: &rusqlite::Connection, id: String) -> Result<Track, String> {
   let path: String = db
     .query_row(
-      "SELECT path FROM music_tracks WHERE id = ?1 AND missing = 0",
+      "SELECT path FROM music_available_tracks WHERE id = ?1",
       [&id],
       |row| row.get(0),
     )
@@ -498,17 +498,17 @@ mod tests {
   #[test]
   fn loads_only_registered_local_music_by_id() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
-    db.execute_batch("CREATE TABLE music_tracks (id TEXT PRIMARY KEY,path TEXT,missing INTEGER);")
-      .unwrap();
+    crate::db::ensure_schema(&db).unwrap();
     let path = std::env::temp_dir().join("music.flac");
     for (id, file, gone) in [
       ("ok", path.clone(), 0),
-      ("missing", path.clone(), 1),
+      ("missing", path.with_file_name("missing-music.flac"), 1),
       ("other", path.with_extension("txt"), 0),
       ("relative", "relative.wav".into(), 0),
     ] {
       db.execute(
-        "INSERT INTO music_tracks VALUES (?1,?2,?3)",
+        "INSERT INTO music_tracks(id,path,missing,file_name,extension,title,artist,album,scanned_at)
+          VALUES (?1,?2,?3,?1,'wav',?1,'','',1)",
         rusqlite::params![id, file.to_string_lossy(), gone],
       )
       .unwrap();

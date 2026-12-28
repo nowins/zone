@@ -13,7 +13,7 @@ fn metadata(music: &MusicState, id: &str) -> Option<SystemMediaTrack> {
   open_music_db(music)
     .ok()?
     .query_row(
-      "SELECT title, artist, album, cover_path FROM music_tracks WHERE id = ?1 AND missing = 0",
+      "SELECT title, artist, album, cover_path FROM music_available_tracks WHERE id = ?1",
       [id],
       |row| {
         Ok(SystemMediaTrack {
