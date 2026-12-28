@@ -66,6 +66,11 @@ import type {
   TrackActivityMap,
 } from "../types";
 
+// The renderer has one durable radio active-session pointer. Keep its writes
+// ordered even if React replaces the playback hook in this renderer.
+let radioPersistence: Promise<void> = Promise.resolve();
+let radioRestoreSuppressed = false;
+
 export type PlaybackSession = {
   sessionId: string;
   trackId: string;
@@ -717,6 +722,9 @@ export function usePlaybackControls({
   }
 
   function playTrack(track: Track, sourceTracks = tracks) {
+    // Selecting an ordinary source explicitly ends the previous radio. The
+    // cursor-only playQueueTrack route deliberately does not do this.
+    clearSmartDjSession();
     setQueue(sourceTracks.map((item) => item.id));
     selectMusicTrack(track);
   }
@@ -786,8 +794,10 @@ export function usePlaybackControls({
           if (request === radioRequest.current) smartDjVectors.current = vectors;
         });
       });
-    } else {
-      void musicGetRadioSession().then(async record => {
+    } else if (!radioRestoreSuppressed) {
+      // An outstanding stop must settle before hydration reads the durable
+      // active pointer again (e.g. library membership changed meanwhile).
+      void radioPersistence.then(() => current() && !radioRestoreSuppressed ? musicGetRadioSession() : null).then(async record => {
         if (!current() || record?.status !== "playing") return;
         const vectors = await readRadioFeatures();
         if (!current()) return;
@@ -816,6 +826,7 @@ export function usePlaybackControls({
       showActionNotice("SmartDJ 已播完当前可推荐歌曲");
       return;
     }
+    radioRestoreSuppressed = false;
     if (options?.restart !== false) {
       playTracks(materialized.tracks, { preserveSmartDj: true });
     } else {
@@ -866,22 +877,31 @@ export function usePlaybackControls({
 
   function clearSmartDjSession(options?: { persistStop?: boolean }) {
     ++radioRequest.current;
+    // A failed persistent stop must not resurrect the old program on the
+    // next library refresh. Only an intentional new radio permits restore.
+    radioRestoreSuppressed = true;
     smartDjVectors.current = undefined;
     const current = smartDjSessionRef.current;
     smartDjSessionRef.current = null;
     if (current) nativeRef.current?.configure(nativeProgram());
     if (persistenceReadyRef.current && options?.persistStop !== false) {
-      void musicStopRadioSession(current?.id ?? null).catch((error) => {
-        if (import.meta.env.DEV) console.warn("[smartdj] stop session failed", error);
-      });
+      const id = current?.id ?? null;
+      queueRadioPersistence(() => musicStopRadioSession(id), "stop session");
     }
+  }
+
+  function queueRadioPersistence(write: () => Promise<unknown>, action: string) {
+    // Both commands modify the same durable active-session pointer. Preserve
+    // user-intent ordering even when a previous native IPC completes late.
+    radioPersistence = radioPersistence.then(async () => { await write(); }).catch(error => {
+      if (import.meta.env.DEV) console.warn(`[smartdj] ${action} failed`, error);
+    });
   }
 
   function persistSmartDjSession(session: SmartDjSession | null) {
     if (!session || !persistenceReadyRef.current) return;
-    void musicUpsertRadioSession(toRadioSessionUpsert(session)).catch((error) => {
-      if (import.meta.env.DEV) console.warn("[smartdj] persist session failed", error);
-    });
+    const payload = toRadioSessionUpsert(session);
+    queueRadioPersistence(() => musicUpsertRadioSession(payload), "persist session");
   }
 
   function restoreSmartDjSession(record: PersistedSmartDjSession) {
@@ -1148,13 +1168,18 @@ export function usePlaybackControls({
       musicPlaybackIntentRef.current = true;
       pendingMusicResumeRef.current = null;
       setActiveTrackId(result.trackId);
-      if (smartDjSessionRef.current) {
-        // Defer maintenance until state settles.
-        window.setTimeout(() => maintainSmartDjAfterMove(reason, skippedTrackId, result.trackId), 0);
-      }
     }
-    if ((result.kind === "boundary" || result.kind === "empty") && smartDjSessionRef.current) {
-      window.setTimeout(() => maintainSmartDjAfterMove(reason, skippedTrackId), 0);
+    const radioId = smartDjSessionRef.current?.id;
+    const radioGeneration = radioRequest.current;
+    if (radioId && (result.kind === "move" || result.kind === "boundary" || result.kind === "empty")) {
+      const cursor = result.kind === "move" ? result.trackId : activeTrackId;
+      // A deferred refill belongs to the session that requested it, not a new
+      // radio created (or an ordinary source selected) since that user action.
+      window.setTimeout(() => {
+        if (radioGeneration === radioRequest.current && smartDjSessionRef.current?.id === radioId) {
+          maintainSmartDjAfterMove(reason, skippedTrackId, cursor);
+        }
+      }, 0);
     }
     return result;
   }
