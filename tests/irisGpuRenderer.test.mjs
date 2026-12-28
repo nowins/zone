@@ -2,9 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { build } from "esbuild";
 
-await build({ entryPoints: ["src/utils/irisGpuRenderer.ts"], outfile: ".tmp/iris-gpu-tests/runtime.js",
+await build({ stdin: { contents: `
+  export * from "./src/utils/irisGpuRenderer";
+  export { createMosaicCamera } from "./src/utils/mosaicProjection";
+  export { drawGpuWall } from "./src/utils/mosaicGpuWall";
+`, resolveDir: process.cwd() }, outfile: ".tmp/iris-gpu-tests/runtime.js",
   bundle: true, packages: "external", format: "esm", platform: "browser", logLevel: "silent" });
-const { irisCoverCropUv, irisQuadClipVertices, irisBoundedRasterSize, irisMediaImageSize, createIrisGpuRenderer } = await import("../.tmp/iris-gpu-tests/runtime.js");
+const { irisCoverCropUv, irisQuadClipVertices, irisBoundedRasterSize, irisMediaImageSize,
+  createIrisGpuRenderer, createMosaicCamera, drawGpuWall } = await import("../.tmp/iris-gpu-tests/runtime.js");
 
 function near(actual, expected, tolerance = 1e-6) {
   assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} differs from ${expected}`);
@@ -260,6 +265,52 @@ test("failed initialization and unavailable loss extensions cannot strand a full
 test("decoded image dimensions are independent of its display size and Canvas keeps its raster size", () => {
   assert.deepEqual(irisMediaImageSize({ naturalWidth: 384, naturalHeight: 192, width: 1, height: 1 }), { width: 384, height: 192 });
   assert.deepEqual(irisMediaImageSize({ width: 1600, height: 900 }), { width: 1600, height: 900 });
+});
+
+test("the wall reuses shared covers, redraws only damaged cells and rebuilds after a resize", () => {
+  for (const version of [true, false]) {
+    const { document, calls } = recordingGpu(version);
+    const renderer = createIrisGpuRenderer(document, 40, "opaque-wall");
+    const size = { width: 280, height: 140, dpr: 2, dpiScale: 2 };
+    const camera = createMosaicCamera(size.width, size.height, 1, 0, 0, size.dpiScale);
+    const covers = [{ width: 384, height: 384 }, { width: 384, height: 384 }];
+    const cells = Array.from({ length: 8 }, (_, i) => ({
+      tile: { id: String(i), albumIndex: i % 2, x: i % 4 * 70, y: Math.floor(i / 4) * 70, width: 70, height: 70, seed: i },
+      tileReveal: 1, revealScale: 1, flip: null,
+      frame: { image: covers[i % 2], previous: null, mix: 1 },
+    }));
+    const palette = [80, 90, 120].map(r => ({ r, g: 20, b: 10 }));
+    let tick = 0;
+    function paint(grid, viewport = size) {
+      const start = calls.length;
+      assert.equal(drawGpuWall(renderer, viewport, camera, grid, { palette, timeSeconds: ++tick / 60, opacity: 1 }), renderer.canvas);
+      const commands = calls.slice(start);
+      return name => commands.filter(c => c.name === name);
+    }
+    try {
+      const first = paint(cells);
+      // Each cell has a backing and a cover. Lighting is a single final pass.
+      const fullDraws = 2 * cells.length + 1;
+      assert.equal(first("drawElements").length, fullDraws);
+      assert.equal(first("texImage2D").length, 3, "one target and two shared sources");
+      for (const grid of [cells, cells.slice(), cells.map(cell => ({ ...cell }))]) {
+        const stable = paint(grid);
+        assert.equal(stable("drawElements").length, 1, "only lighting can change");
+        for (const name of ["texImage2D", "clear", "bufferData", "readPixels", "linkProgram"]) {
+          assert.equal(stable(name).length, 0, name);
+        }
+      }
+      const changed = cells.slice();
+      changed[1] = { ...cells[1], frame: { ...cells[1].frame, image: covers[0] } };
+      const patch = paint(changed);
+      assert.equal(patch("drawElements").length, 3, "one backing, one cover and lighting");
+      assert.deepEqual(patch("scissor").map(c => c.args), [[142, 142, 136, 136]]);
+      assert.equal(patch("texImage2D").length, 0);
+      const resized = paint(changed, { ...size, dpr: 1 });
+      assert.equal(resized("drawElements").length, fullDraws);
+      assert.equal(resized("texImage2D").length, 1, "only the target needs new storage");
+    } finally { renderer.dispose(); }
+  }
 });
 
 test("steady light changes submit only moving positions and one complete draw", () => {

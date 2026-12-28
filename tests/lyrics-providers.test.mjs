@@ -167,6 +167,19 @@ test("AMLL skips artist and album scoring only for mathematically unreachable ro
   assert.deepEqual(matchAmllIndex([borderline], q, rounded.total)[0].score, rounded);
 });
 
+test("AMLL rejects unrelated rows before ordering files or building provider links", () => {
+  const query = { title: "signal", artist: "fixture", album: "collection" };
+  let filenames = 0;
+  const rows = Array.from({ length: 3500 }, (_, i) => ({
+    title: String(i), artist: query.artist, album: query.album,
+    get rawLyricFile() { filenames++; return `${i}.ttml`; },
+  }));
+  rows.push({ ...query, rawLyricFile: "match.ttml" });
+  const matches = matchAmllIndex(rows, query, 55);
+  assert.deepEqual(matches.map(m => m.entry.rawLyricFile), ["match.ttml"]);
+  assert.equal(filenames, 0, "no filename work for rejected candidates");
+});
+
 test("QQ provider keeps a legacy search fallback for internal API failures", () => {
   const providersSource = readFileSync("src/lyrics/providers.ts", "utf8");
   assert.ok(providersSource.includes("QQ_LEGACY_SEARCH_URL"));

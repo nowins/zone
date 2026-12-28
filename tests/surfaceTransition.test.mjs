@@ -96,11 +96,9 @@ test("a keyed home hands over the entire original shell without cloning or movin
   shell.append(transport);
   const viewport = shell.querySelector(".quickplay-viewport");
   viewport.scrollLeft = 92;
-  const clone = document.defaultView.Node.prototype.cloneNode;
-  let clones = 0;
-  document.defaultView.Node.prototype.cloneNode = function (...args) { clones++; return clone.apply(this, args); };
+  const clone = t.mock.method(document.defaultView.Node.prototype, "cloneNode");
   motion.prepare("quickplay", "nowPlaying", resolvePageTransition("quickplay", "nowPlaying"), true);
-  assert.equal(clones, 0);
+  assert.equal(clone.mock.callCount(), 0);
   assert.ok(shell.isConnected && !shell.closest(".motion-departure"));
   assert.ok(shell.querySelector("#pin"));
   const next = document.createElement("div");
@@ -117,6 +115,7 @@ test("a keyed home hands over the entire original shell without cloning or movin
   assert.equal(document.querySelector("audio"), audio);
   assert.equal(motion.current(), next.firstChild.firstChild);
   motion.stop();
+  assert.equal(clone.mock.callCount(), 0, "attaching or retiring the home must not clone it either");
   assert.ok(!shell.isConnected && audio.isConnected);
 });
 
@@ -148,6 +147,7 @@ test("a keyed stage transfers its original wall and cleans up when the window hi
   const stage = mount("now-playing-stage");
   stage.innerHTML = '<div class="now-mosaic-surface"><canvas class="now-mosaic-canvas"></canvas></div>';
   const wall = stage.querySelector("canvas");
+  const clone = t.mock.method(document.defaultView.Node.prototype, "cloneNode");
   motion.prepare("nowPlaying", "quickplay", resolvePageTransition("nowPlaying", "quickplay"), true);
   const incoming = document.createElement("div");
   incoming.className = "shell";
@@ -163,6 +163,7 @@ test("a keyed stage transfers its original wall and cleans up when the window hi
   assert.equal(shell.style.background, "none");
   assert.equal(stage.style.background, "none");
   motion.stop();
+  assert.equal(clone.mock.callCount(), 0, "a delayed home must not trigger a temporary copy of the stage");
   assert.ok(!shell.isConnected && incoming.isConnected);
   assert.equal(incoming.dataset.surfaceHandoff, undefined);
 });

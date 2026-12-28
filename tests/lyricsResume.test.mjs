@@ -12,6 +12,51 @@ await build({
   define: { "import.meta.env.DEV": "false" },
 });
 
+test("overlapping AMLL searches share one projected index and never carry it across views", async t => {
+  const module = await import("../.tmp/tray-tests/lyrics.mjs?view=projected");
+  const provider = module.LYRICS_PROVIDERS.find(p => p.id === "amll-ttml-db");
+  const controller = new AbortController();
+  const pending = Promise.withResolvers();
+  let now = Date.now(), requests = 0, titles = 0;
+  t.mock.method(Date, "now", () => now);
+  const reads = [];
+  globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, { url }) => {
+    assert.equal(command, "request_lyrics_provider");
+    if (url.endsWith(".jsonl")) { requests++; return pending.promise; }
+    reads.push(url.split("/").at(-1));
+    return "<tt><body><p>fixture</p></body></tt>";
+  } } };
+  t.after(() => { delete globalThis.window; });
+  const rows = Array.from({ length: 3500 }, (_, i) => ({
+    rawLyricFile: `${i}.ttml`, get title() { titles++; return `曲目${i}`; },
+    artists: ["样本"], album: null, neteaseId: null,
+  }));
+  const search = (i, signal = new AbortController().signal) => {
+    now += provider.rateLimitMs;
+    return provider.search({ title: `曲目${i}`, artist: "样本" }, signal, 15000);
+  };
+  const old = search(1, controller.signal);
+  const current = search(219);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests, 1);
+  controller.abort();
+  await assert.rejects(old, { name: "AbortError" });
+  pending.resolve(rows);
+  assert.equal((await current)[0].id, "amll-ttml-db:219.ttml");
+  const firstPass = titles;
+  assert.ok(firstPass >= rows.length);
+  assert.equal((await search(3400))[0].id, "amll-ttml-db:3400.ttml");
+  assert.equal(requests, 1);
+  assert.equal(titles, firstPass, "a new query must not decode the raw response again");
+  assert.deepEqual(reads, ["219.ttml", "3400.ttml"]);
+  const snapshot = module.snapshotAmllLookup();
+  assert.equal(snapshot.entries.length, 4);
+  assert.ok(JSON.stringify(snapshot).length <= 8192);
+  for (const row of snapshot.entries) {
+    assert.deepEqual(Object.keys(row).sort(), ["album", "artist", "neteaseId", "rawLyricFile", "title"]);
+  }
+});
+
 test("a replacement view reuses only successful index metadata and still scores and reads the selected source", async t => {
   const query = { title: "Synthetic signal", artist: "Fixture", album: "QA", duration: 12 };
   let indexes = 0, reads = 0, view = 0;
