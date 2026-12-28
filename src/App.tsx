@@ -258,6 +258,7 @@ export default function App() {
     canMovePrevious,
     canMoveNext,
     playTrack,
+    playQueueTrack,
     playTracks,
     appendToQueue,
     playNext,
@@ -744,7 +745,8 @@ export default function App() {
   function playContextPayload(payload: ContextPayload) {
     const track = payload.kind === "track" ? payload.tracks[0] : null;
     if (track) {
-      playTrack(track, payload.playbackTracks ?? payload.tracks);
+      if (payload.playlistId === "now") playQueueTrack(track);
+      else playTrack(track, payload.playbackTracks ?? payload.tracks);
       return;
     }
     playTracks(payload.tracks);
@@ -1025,7 +1027,7 @@ export default function App() {
       onClose={closeContextMenu}
       onPlay={() => playContextPayload(contextMenu.payload)}
       onPlayNext={() => playNext(contextMenu.payload.tracks)}
-      onAddToQueue={() => appendToQueue(contextMenu.payload.tracks)}
+      onAddToQueue={() => appendToQueue(contextMenu.payload.tracks, "append_end")}
       onStartSmartDj={() => startSmartDjFromPayload(contextMenu.payload)}
       onDislikeSmartDj={() => dislikeSmartDjTrack()}
       onAddToPlaylist={() => setAddToPlaylistTarget(contextMenu.payload)}
@@ -1193,7 +1195,7 @@ export default function App() {
         track={activeTrack} queueIds={playbackQueueIds} episode={activePodcastEpisode} podcastQueue={podcastQueue}
         podcastStatus={podcastPlaybackStatus} playbackRate={podcastPlaybackRate} playbackRateScope={podcast.podcastPlaybackRateScope} isPlaying={isPlaying}
         ready={restored && podcastSessionHydrated} progress={progress} duration={duration} volume={volume} shuffle={shuffle} repeat={repeat}
-        onPlay={playTrack} onPlayTracks={playTracks} onToggleFavorite={toggleFavoriteTrack} onPlayPause={togglePlay}
+        onPlay={playTrack} onPlayQueueTrack={playQueueTrack} onPlayTracks={playTracks} onToggleFavorite={toggleFavoriteTrack} onPlayPause={togglePlay}
         onPrevious={() => move(-1)} onNext={() => { if (activePodcastEpisode) playNextPodcastEpisode(); else move(1); }}
         onSeek={seek} onVolume={setVolume} onShuffle={() => setShuffle(value => !value)}
         onRepeat={() => setRepeat(value => value === "off" ? "all" : value === "all" ? "one" : "off")}
@@ -1249,7 +1251,7 @@ export default function App() {
         {startupReady && page === "collection" && <Suspense fallback={loadingPage}><CollectionView view={view} index={collectionIndex} navigation={collection}
           onTravel={travelCollection} onOpen={openCollectionEntity} searchInputRef={searchInputRef}
           onQuery={setCollectionSearchQuery} onClearSearch={clearCollectionSearch}
-          queueIds={playbackQueueIds} activeTrackId={activeTrackId} onPlay={playTrack} onPlayTracks={playTracks}
+          queueIds={playbackQueueIds} activeTrackId={activeTrackId} onPlay={playTrack} onPlayQueueTrack={playQueueTrack} onPlayTracks={playTracks}
           onContextMenu={showContextMenu} playlists={playlists} selectedPlaylistId={selectedPlaylistId}
           onSelectPlaylist={setSelectedPlaylistId} onCreatePlaylist={openCreatePlaylistDialog}
           onEditSmartPlaylist={openSmartPlaylistEditor} onRefreshSmartPlaylist={refreshSmartPlaylist}
@@ -1359,7 +1361,7 @@ export default function App() {
               volume={volume}
               onBack={returnFromNowPlaying}
               backLabel={nowPlayingBackLabel}
-              onPlay={playTrack}
+              onPlay={playQueueTrack}
               onPlayPause={togglePlay}
               onToggleFavorite={toggleFavorite}
               onPrevious={() => move(-1)}

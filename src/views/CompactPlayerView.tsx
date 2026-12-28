@@ -41,6 +41,7 @@ type Props = {
   shuffle: boolean;
   repeat: RepeatMode;
   onPlay: (track: Track, tracks?: Track[]) => void;
+  onPlayQueueTrack: (track: Track) => void;
   onPlayTracks: (tracks: Track[]) => void;
   onToggleFavorite: (track: Track) => void;
   onPlayPause: () => void;
@@ -205,9 +206,9 @@ export function CompactPlayerView(props: Props) {
   function play(item: Track, source: Track[]) {
     props.onPlay(item, source);
   }
-  function trackRows(items: Track[], source = items) {
+  function trackRows(items: Track[], source = items, select?: (track: Track) => void) {
     return <div className="compact-track-list">{items.map((item, i) => <div className="compact-track-row" key={item.id}>
-      <Button variant="ghost" className="compact-track" disabled={!ready} onClick={() => play(item, source)}
+      <Button variant="ghost" className="compact-track" disabled={!ready} onClick={() => select ? select(item) : play(item, source)}
         title={`${item.title} · ${item.artist}`} aria-current={!episode && item.id === track?.id ? "true" : undefined}>
         <span className="compact-track-number">{!episode && item.id === track?.id ? <Play size={12} fill="currentColor" /> : i + 1}</span>
         <span className="compact-row-copy"><strong>{item.title}</strong><small>{item.artist}</small></span>
@@ -281,7 +282,7 @@ export function CompactPlayerView(props: Props) {
           {podcastQueue.filter(item => item.episode.id !== episode.episodeId).map(({ episode: item }) => <Button variant="ghost" className="compact-episode" key={item.id}
             onClick={() => props.onPlayEpisode(item.id)}><span className="compact-row-copy"><strong>{item.title}</strong><small>{item.feedTitle}</small></span></Button>)}
           {!podcastQueue.some(item => item.episode.id !== episode.episodeId) ? <p className="compact-empty-label">没有待播单集</p> : null}
-        </> : <>{trackRows(queueTracks, queueTracks)}{!queueTracks.length ? <p className="compact-empty-label">队列为空</p> : null}
+        </> : <>{trackRows(queueTracks, queueTracks, props.onPlayQueueTrack)}{!queueTracks.length ? <p className="compact-empty-label">队列为空</p> : null}
           {podcastQueue.length ? <><div className="compact-list-heading"><span>播客待播</span></div>{podcastQueue.map(({ episode: item }) => <Button variant="ghost" className="compact-episode" key={item.id}
             onClick={() => props.onPlayEpisode(item.id)}><span className="compact-row-copy"><strong>{item.title}</strong><small>{item.feedTitle}</small></span></Button>)}</> : null}</>}
       </section> : null}

@@ -37,7 +37,7 @@ async function viewFixture(overrides = {}) {
   const props = { index: buildCollectionIndex(tracks), playlists: [{ id: "list", name: "我的列表", trackIds: ["3", "1"] }], activity: {},
     favoriteTrackIds: new Set(["2"]), track: tracks[1], queueIds: ["3", "2", "1"], episode: null, podcastQueue: [], podcastStatus: "idle",
     playbackRate: 1, isPlaying: true, ready: true, progress: 30, duration: 180, volume: 0.5, shuffle: false, repeat: "off" };
-  for (const name of ["onPlay", "onPlayTracks", "onToggleFavorite", "onPlayPause", "onPrevious", "onNext", "onSeek", "onVolume", "onShuffle", "onRepeat", "onPlaybackRate", "onToggleSaved", "onPlayEpisode", "onRetryPodcast", "onOpenNormal"])
+  for (const name of ["onPlay", "onPlayQueueTrack", "onPlayTracks", "onToggleFavorite", "onPlayPause", "onPrevious", "onNext", "onSeek", "onVolume", "onShuffle", "onRepeat", "onPlaybackRate", "onToggleSaved", "onPlayEpisode", "onRetryPodcast", "onOpenNormal"])
     props[name] = (...args) => calls.push([name, ...args]);
   Object.assign(props, overrides);
   await act(() => env.root.render(React.createElement(React.StrictMode, null, React.createElement(CompactPlayerView, props))));
@@ -62,8 +62,9 @@ test("compact queue preserves source order and favorites do not change playback"
     assert.deepEqual([...document.querySelectorAll(".compact-track strong")].map(node => node.textContent), ["歌曲 3", "歌曲 2", "歌曲 1"]);
     assert.match(document.querySelector('.compact-track[aria-current="true"]').textContent, /歌曲 2/);
     await click('.compact-track-row:last-child .compact-track');
+    assert.equal(env.calls[0][0], "onPlayQueueTrack");
     assert.equal(env.calls[0][1].id, "1");
-    assert.deepEqual(env.calls[0][2].map(track => track.id), ["3", "2", "1"]);
+    assert.equal(env.calls[0].length, 2, "choosing a current queue item is not a new source list");
     await click('.compact-track-row:first-child .compact-favorite');
     assert.equal(env.calls[1][0], "onToggleFavorite");
     assert.equal(env.calls.length, 2);
@@ -83,6 +84,9 @@ test("compact library browses without playing and resolves saved-list order", as
     assert.deepEqual([...document.querySelectorAll(".compact-track strong")].map(node => node.textContent), ["歌曲 3", "歌曲 1"]);
     await click('.compact-list-heading button');
     assert.deepEqual(env.calls[0][1].map(track => track.id), ["3", "1"]);
+    await click('.compact-track-row:first-child .compact-track');
+    assert.equal(env.calls.at(-1)[0], "onPlay");
+    assert.deepEqual(env.calls.at(-1)[2].map(track => track.id), ["3","1"]);
     await act(() => window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
     assert.equal(document.activeElement.dataset.compactItem, "list");
     assert.equal(document.querySelector(".compact-back"), null);

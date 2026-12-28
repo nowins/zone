@@ -69,7 +69,7 @@ export function NowPlayingView({
   volume: number;
   onBack: () => void;
   backLabel?: string;
-  onPlay: (track: Track, sourceTracks?: Track[]) => void;
+  onPlay: (track: Track) => void;
   onPlayPause: () => void;
   onToggleFavorite: () => void;
   onPrevious: () => void;
@@ -105,7 +105,7 @@ export function NowPlayingView({
   const wallQueue = useMemo(() => queue.slice(0, NOW_PLAYING_WALL_TILE_COUNT).map(id => trackById.get(id)!),
     [queue, trackById]);
   const playQueueItem = useEvent((item: Track) => item.id === track?.id
-    ? onPlayPause() : onPlay(item, queue.map(id => trackById.get(id)!)));
+    ? onPlayPause() : onPlay(item));
   const lyricsOpen = surfaceMode === "lyrics" && Boolean(track);
   const queueOpen = !lyricsOpen && queueVisible;
   const lyrics = useLyrics(track, duration);

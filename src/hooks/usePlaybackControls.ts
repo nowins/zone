@@ -2,14 +2,14 @@ import { cancelPodcastNetworkRequest, newPodcastNetworkRequestId, podcastProtoco
 import { recordDiagnostic } from "../utils/diagnostics";
 import { NativePlayback, nativeMusicAvailable, type NativeConnection, type NativeRelease, type Status } from "./nativePlayback";
 import { usePodcastRecovery } from "./usePodcastRecovery";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { uniqueIds } from "../utils/music";
 import { createIdleBeatFrame } from "../utils/beatAnalysis";
 import {
   createShuffleOrder,
   haveSameQueueItems,
-  insertTracksIntoQueue,
+  planQueueInsertion,
   playbackSourceKey,
   reconcileActiveTrack,
   projectPlayableQueue,
@@ -293,6 +293,14 @@ export function usePlaybackControls({
     () => shuffle && haveSameQueueItems(shuffleOrder, baseQueueIds) ? shuffleOrder : baseQueueIds,
     [baseQueueIds, shuffle, shuffleOrder],
   );
+
+  // Consecutive commands can be batched into one React commit. Advance
+  // both intent projections synchronously between those commands; rebase
+  // from committed state whenever the queue/order is changed elsewhere.
+  const queueInsertionRef = useRef({ queue, order: playbackQueueIds });
+  useLayoutEffect(() => {
+    queueInsertionRef.current = { queue, order: playbackQueueIds };
+  }, [queue, playbackQueueIds]);
 
   function nativeProgram() {
     return {
@@ -709,10 +717,22 @@ export function usePlaybackControls({
   }
 
   function playTrack(track: Track, sourceTracks = tracks) {
+    setQueue(sourceTracks.map((item) => item.id));
+    selectMusicTrack(track);
+  }
+
+  function playQueueTrack(track: Track) {
+    // Selecting an existing queue item moves the cursor. It must never turn
+    // the displayed shuffle order (or filtered available view) into a new
+    // durable source.
+    if (!playbackQueueIds.includes(track.id)) return;
+    selectMusicTrack(track);
+  }
+
+  function selectMusicTrack(track: Track) {
     musicPlaybackIntentRef.current = true;
     pendingMusicResumeRef.current = null;
     cancelPodcastSessionRestore();
-    setQueue(sourceTracks.map((item) => item.id));
     if (activePodcastEpisode) {
       stopPodcastForMusic();
       setActiveTrackId(track.id);
@@ -945,21 +965,25 @@ export function usePlaybackControls({
   }
 
   function appendToQueue(targetTracks: Track[], mode: QueueInsertMode = queueInsertMode) {
-    if (targetTracks.length === 0) return;
-    const trackIds = targetTracks.map((track) => track.id);
-    setQueue((current) => insertTracksIntoQueue(current, activeTrackId, trackIds, mode));
-    // Keep shuffle order coherent when inserting relative to current track.
-    if (shuffle) {
-      setShuffleOrder((current) => {
-        const base = current.length > 0 ? current : playbackQueueIds;
-        return insertTracksIntoQueue(base, activeTrackId, trackIds, mode);
-      });
+    if (!targetTracks.length) return;
+    const plan = planQueueInsertion({
+      queue: queueInsertionRef.current.queue, playbackOrder: queueInsertionRef.current.order,
+      libraryIds: tracks.map(track => track.id),
+      activeTrackId, shuffle, trackIds: targetTracks.map(track => track.id), mode,
+    });
+    if (!plan.changed) {
+      showActionNotice("队列未改变");
+      return;
     }
-    showActionNotice(
-      mode === "play_next"
-        ? `已将 ${targetTracks.length} 首歌曲设为下一首播放`
-        : `已添加 ${targetTracks.length} 首歌曲到正在播放`,
-    );
+    queueInsertionRef.current = { queue: plan.queue, order: plan.shuffleOrder };
+    setQueue(plan.queue);
+    // Both state writes derive from the same intent. The resulting playable
+    // order has exactly the new base membership, so the shuffle effect does
+    // not regenerate it and erase the explicit insertion.
+    if (shuffle) setShuffleOrder(plan.shuffleOrder);
+    showActionNotice(mode === "play_next"
+      ? "已调整下一首播放顺序"
+      : `已添加 ${plan.added} 首歌曲到正在播放`);
   }
 
   function playNext(targetTracks: Track[]) {
@@ -1421,6 +1445,7 @@ export function usePlaybackControls({
     canMovePrevious,
     canMoveNext,
     playTrack,
+    playQueueTrack,
     playTracks,
     appendToQueue,
     playNext,

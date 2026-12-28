@@ -98,6 +98,10 @@ export function reconcileActiveTrack(
 }
 
 
+function sameQueueOrder(left: string[], right: string[]) {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
+}
+
 export function insertTracksIntoQueue(
   queue: string[],
   activeTrackId: string | null,
@@ -105,23 +109,69 @@ export function insertTracksIntoQueue(
   mode: QueueInsertMode,
 ) {
   const incoming = uniqueQueueIds(trackIds);
-  if (incoming.length === 0) return queue;
-
   if (mode === "append_end") {
-    return uniqueQueueIds([...queue, ...incoming]);
+    const existing = new Set(queue);
+    const added = incoming.filter(id => !existing.has(id));
+    // A new insertion must not erase previously persisted occurrences, even
+    // though this command deliberately doesn't create duplicate positions.
+    return added.length ? [...queue, ...added] : queue;
   }
+  const nextTracks = incoming.filter(id => id !== activeTrackId);
+  if (!nextTracks.length) return queue;
+  // Move at most one existing occurrence of each requested track. Keep any
+  // other historical occurrences; unique queue-entry identity is separate.
+  const moveOnce = new Set(nextTracks);
+  const remaining = queue.filter(id => !moveOnce.delete(id));
+  const currentIndex = activeTrackId ? remaining.indexOf(activeTrackId) : -1;
+  remaining.splice(currentIndex + 1, 0, ...nextTracks);
+  return sameQueueOrder(queue, remaining) ? queue : remaining;
+}
 
-  // play_next: insert after current track; if current missing, prepend.
-  const withoutIncoming = queue.filter((id) => !incoming.includes(id));
-  const currentIndex = activeTrackId ? withoutIncoming.indexOf(activeTrackId) : -1;
-  if (currentIndex < 0) {
-    return uniqueQueueIds([...incoming, ...withoutIncoming]);
+/** Keep the current actual order of every still playable occurrence. */
+function rebasePlaybackOrder(order: string[], playable: string[]) {
+  const remaining = new Map<string, number>();
+  for (const id of playable) remaining.set(id, (remaining.get(id) ?? 0) + 1);
+  const take = (id: string) => {
+    const count = remaining.get(id) ?? 0;
+    if (!count) return false;
+    remaining.set(id, count - 1);
+    return true;
+  };
+  const rebased = order.filter(take);
+  for (const id of playable) if (take(id)) rebased.push(id);
+  return rebased;
+}
+
+/** Plan one user action using the durable queue and its actual playable order.
+ * Shuffle is a view of that queue, not a second source for the base order. */
+export function planQueueInsertion({
+  queue, playbackOrder, libraryIds, activeTrackId, shuffle, trackIds, mode,
+}: {
+  queue: string[];
+  playbackOrder: string[];
+  libraryIds: string[];
+  activeTrackId: string | null;
+  shuffle: boolean;
+  trackIds: string[];
+  mode: QueueInsertMode;
+}) {
+  const playable = new Set(libraryIds);
+  const incoming = uniqueQueueIds(trackIds).filter(id => playable.has(id));
+  // Without a playable cursor, navigation begins at the first playable
+  // occurrence; prepend "next" there instead of behind a missing track.
+  const anchor = activeTrackId && playable.has(activeTrackId) ? activeTrackId : null;
+  const nextTracks = mode === "play_next" ? incoming.filter(id => id !== activeTrackId) : incoming;
+  const nextQueue = insertTracksIntoQueue(queue, anchor, nextTracks, mode);
+  const added = mode === "append_end" ? nextQueue.length - queue.length : 0;
+  if (!nextTracks.length || (mode === "append_end" && !added)) {
+    return { queue, shuffleOrder: playbackOrder, changed: false, added: 0 };
   }
-  return [
-    ...withoutIncoming.slice(0, currentIndex + 1),
-    ...incoming,
-    ...withoutIncoming.slice(currentIndex + 1),
-  ];
+  const nextPlayable = projectPlayableQueue(nextQueue, libraryIds);
+  const nextOrder = shuffle
+    ? insertTracksIntoQueue(rebasePlaybackOrder(playbackOrder, nextPlayable), anchor, nextTracks, mode)
+    : nextPlayable;
+  const changed = nextQueue !== queue || !sameQueueOrder(playbackOrder, nextOrder);
+  return { queue: nextQueue, shuffleOrder: nextOrder, changed, added };
 }
 
 export function resolvePreviousAction(

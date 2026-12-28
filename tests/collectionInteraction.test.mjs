@@ -106,35 +106,49 @@ test("album tiles expose independent keyboard selection, details and playback wi
   assert.equal(document.querySelector("button button"), null);
 });
 
-test("all collection views keep their own playback source and right-click context", async t => {
-  const played = [], contexts = [];
+test("collection sources stay intact but current queue selection is cursor-only", async t => {
+  const played = [], queuePlayed = [], contexts = [];
   const albumTracks = [tracks[0], tracks[2]];
   const props = {
     index: buildCollectionIndex(tracks), tracks, libraryTracks: tracks, albums: [{ key: "album", album: "白日梦蓝", artist: "刺猬", tracks: albumTracks }],
     artists: [{ artist: "刺猬", tracks: albumTracks }], queueIds: ["b", "a"], activeTrackId: "b",
     selectedAlbumKey: "album", selectedArtistName: "刺猬", selectedPlaylistId: "now",
-    playlists: [], trackActivity: {}, favoriteTrackIds: new Set(),
+    playlists: [{ id: "custom", name: "Custom", trackIds: [tracks[2].id, tracks[0].id] }], trackActivity: {}, favoriteTrackIds: new Set(),
     onOpen() {}, onSelectAlbum() {}, onSelectPlaylist() {}, onCreatePlaylist() {}, onEditSmartPlaylist() {}, onRefreshSmartPlaylist() {}, onToggleFavorite() {},
-    onPlay: (...args) => played.push(args), onPlayTracks() {}, onContextMenu: (_, payload) => contexts.push(payload),
+    onPlay: (...args) => played.push(args), onPlayQueueTrack: (...args) => queuePlayed.push(args), onPlayTracks() {}, onContextMenu: (_, payload) => contexts.push(payload),
   };
   const root = await mount(t, null);
-  for (const [view, expected] of [["songs", [tracks[0], tracks[2], tracks[1]]], ["playlists", [tracks[1], tracks[0]]]]) {
-    await act(async () => root.render(h(React.StrictMode, null, h(LibraryView, { ...props, key: view, view }))));
-    const before = played.length;
+  for (const [view, playlistId, expected] of [
+    ["songs", "now", [tracks[0], tracks[2], tracks[1]]],
+    ["playlists", "now", [tracks[1], tracks[0]]],
+    ["playlists", "custom", [tracks[2], tracks[0]]],
+  ]) {
+    await act(async () => root.render(h(React.StrictMode, null, h(LibraryView, {
+      ...props, key: view + playlistId, view, selectedPlaylistId: playlistId,
+    }))));
+    const before = played.length, beforeQueue = queuePlayed.length;
+    const cursorOnly = view === "playlists" && playlistId === "now";
     await click(mainRows()[0]);
     assert.equal(played.length, before, view);
+    assert.equal(queuePlayed.length, beforeQueue, view);
     await click(mainRows()[0], 0);
-    assert.deepEqual(played.at(-1), [expected[0], expected], view);
+    if (cursorOnly) {
+      assert.equal(played.length, before);
+      assert.deepEqual(queuePlayed.at(-1), [expected[0]], "existing queue item selects just the cursor");
+    } else {
+      assert.equal(queuePlayed.length, beforeQueue);
+      assert.deepEqual(played.at(-1), [expected[0], expected], view);
+    }
     await click(mainRows()[0], 1, "contextmenu");
     assert.deepEqual(contexts.at(-1).playbackTracks, expected, view);
-    if (view === "playlists") assert.equal(contexts.at(-1).playlistId, "now");
+    if (view === "playlists") assert.equal(contexts.at(-1).playlistId, playlistId);
   }
 });
 
 test("an empty queue retains its heading, with a disabled play action and no fabricated duration", async t => {
   await mount(t, h(LibraryView, { view: "playlists", index: buildCollectionIndex([]), playlists: [], queueIds: [],
     selectedPlaylistId: "now", activeTrackId: null, favoriteTrackIds: new Set(), trackActivity: {},
-    onPlay() {}, onPlayTracks() {}, onContextMenu() {}, onToggleFavorite() {}, onCreatePlaylist() {} }));
+    onPlay() {}, onPlayQueueTrack() {}, onPlayTracks() {}, onContextMenu() {}, onToggleFavorite() {}, onCreatePlaylist() {} }));
   assert.equal(document.querySelector(".playlist-heading h2").textContent, "正在播放");
   assert.equal(document.querySelector(".playlist-header-actions button").disabled, true);
   assert.equal(mainRows().length, 0);

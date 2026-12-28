@@ -22,6 +22,7 @@ export function PlaylistBrowser({
   onSelectPlaylist,
   onCreatePlaylist,
   onPlay,
+  onPlayQueueTrack,
   onPlayTracks,
   onEditSmartPlaylist,
   onRefreshSmartPlaylist,
@@ -39,6 +40,7 @@ export function PlaylistBrowser({
   onSelectPlaylist: (id: string) => void;
   onCreatePlaylist: () => void;
   onPlay: (track: Track, sourceTracks?: Track[]) => void;
+  onPlayQueueTrack: (track: Track) => void;
   onPlayTracks: (tracks: Track[]) => void;
   onEditSmartPlaylist: (playlistId: string) => void;
   onRefreshSmartPlaylist: (playlistId: string) => void;
@@ -169,7 +171,7 @@ export function PlaylistBrowser({
           }}
           onReorder={onReorderPlaylist && selected.source && selected.kind === "manual" && selected.id !== DEFAULT_PLAYLIST_ID && sort.field === "position" && sort.direction === "ascending"
             ? (trackId, targetId) => onReorderPlaylist(selected.id, trackId, targetId) : undefined}
-          onPlay={onPlay} favoriteTrackIds={favoriteTrackIds} onToggleFavorite={onToggleFavorite}
+          onPlay={selected.id === "now" ? track => onPlayQueueTrack(track) : onPlay} favoriteTrackIds={favoriteTrackIds} onToggleFavorite={onToggleFavorite}
           emptyText={selected.kind === "smart" ? "暂无匹配歌曲" : "暂无歌曲"}
           onContextMenu={(event, track) => onContextMenu(event, {
             kind: "track", title: track.title, subtitle: `${track.artist} / ${track.album}`,

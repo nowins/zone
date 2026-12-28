@@ -16,6 +16,7 @@ export type LibraryViewProps = {
   activeTrackId: string | null;
   onOpen: (entity: CollectionEntityRef) => void;
   onPlay: (track: Track, sourceTracks?: Track[]) => void;
+  onPlayQueueTrack: (track: Track) => void;
   onPlayTracks: (tracks: Track[]) => void;
   onContextMenu: (event: MouseEvent, payload: ContextPayload) => void;
   playlists: Playlist[];

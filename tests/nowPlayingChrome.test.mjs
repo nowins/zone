@@ -135,7 +135,7 @@ test("idle chrome becomes inert, wakes from document keys and preserves the moun
   } finally { await env.close(); }
 });
 
-test("large playback queues preserve position, focus and full ordered actions with bounded DOM", async () => {
+test("large playback queues preserve position, focus and cursor-only actions with bounded DOM", async () => {
   for (const size of [59, 429, 10000, 100000]) {
     const queue = Array.from({ length: size }, (_, i) => ({ ...tracks[0], id: String(i), title: "歌曲 " + i }));
     const start = performance.now();
@@ -165,11 +165,10 @@ test("large playback queues preserve position, focus and full ordered actions wi
       assert.equal(document.activeElement, focused, "a source change never steals keyboard focus");
       assert.ok(rows().length <= 24);
       const calls = [];
-      await env.render({ onPlay: (item, source) => calls.push([item, source]) });
+      await env.render({ onPlay: (...args) => calls.push(args) });
       await env.event(button(size - 1), "click");
       assert.equal(calls[0][0], queue[size - 1]);
-      assert.equal(calls[0][1].length, size);
-      assert.ok(calls[0][1].every((item, i) => item === queue[i]));
+      assert.equal(calls[0].length, 1, "queue click sends only the selected item, not a rewritten 100000-item source");
     } finally { await env.close(); }
   }
 });
@@ -231,10 +230,10 @@ test("progress updates reuse long queue elements while handlers keep current pla
     const calls = [];
     iconRenders = 0;
     for (let progress = 20; progress < 25; progress++) await env.render({ progress,
-      onPlay: (item, source) => calls.push([progress, item.id, source]), onPlayPause: () => calls.push([progress, "pause"]) });
+      onPlay: (...args) => calls.push([progress, args[0].id, args.length]), onPlayPause: () => calls.push([progress, "pause"]) });
     assert.equal(iconRenders, 0, "the queue is not reconciled for clock ticks or new callback identities");
     await env.event(rows[6], "click");
-    assert.deepEqual(calls[0], [24, "6", queue], "a cached row calls the latest playback handler with the complete source");
+    assert.deepEqual(calls[0], [24, "6", 1], "a cached row calls the latest cursor-only playback handler");
     await env.event(rows[0], "click");
     assert.deepEqual(calls[1], [24, "pause"]);
     await env.render({ track: queue[6] });
