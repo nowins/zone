@@ -189,6 +189,36 @@ test("music clock notifications update the progress bar without traversing the s
   assert.equal(observers.size, 0);
 });
 
+test("progress sleeps only after the transport dissolve and wakes on the current position", async () => {
+  const env = await fixture();
+  const observers = new Set();
+  let value = 10;
+  const progress = { read: () => value, subscribe: fn => { observers.add(fn); return () => observers.delete(fn); } };
+  const finish = async (el, propertyName) => {
+    const event = Object.assign(new window.Event("transitionend", { bubbles: true }), { propertyName });
+    await act(() => el.dispatchEvent(event));
+  };
+  try {
+    await env.render({ progress });
+    const transport = document.querySelector(".now-transport");
+    const range = transport.querySelector(".zune-progress input");
+    await env.advance(5000);
+    await finish(range, "opacity");
+    await finish(transport, "transform");
+    assert.equal(observers.size, 1, "keep updating through the visible fade");
+    await finish(transport, "opacity");
+    assert.equal(observers.size, 0);
+    value = 85;
+    assert.equal(range.value, "10");
+    await env.event(document.body, "keydown", { key: "Tab" });
+    assert.equal(transport.querySelector(".zune-progress input"), range);
+    assert.equal(range.value, "85");
+    await finish(transport, "opacity");
+    assert.equal(observers.size, 1, "a late end event cannot put an active display to sleep");
+  } finally { await env.close(); }
+  assert.equal(observers.size, 0);
+});
+
 test("progress updates reuse long queue elements while handlers keep current playback behavior", async () => {
   let iconRenders = 0;
   const original = AudioLines.render;

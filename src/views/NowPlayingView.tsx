@@ -82,7 +82,8 @@ export function NowPlayingView({
   onOpenArtist?: () => void;
   onOpenAlbum?: () => void;
 }) {
-  const [chromeMode, setChromeMode] = useState<"active" | "immersive">("active");
+  const [chromePhase, setChromePhase] = useState<"active" | "fading" | "hidden">("active");
+  const chromeMode = chromePhase === "active" ? "active" : "immersive";
   const [surfaceMode, setSurfaceMode] = useState<"ambient" | "lyrics">(initialSurface?.lyrics ? "lyrics" : "ambient");
   const [keyboardSurfaceChange, setKeyboardSurfaceChange] = useState(false);
   const [artistOpaque, setArtistOpaque] = useState(false);
@@ -129,12 +130,12 @@ export function NowPlayingView({
       const focused = document.activeElement;
       // A keyboard user must never lose the control they are reading or using.
       if (stageRef.current?.contains(focused) && focused?.matches(":focus-visible")) return;
-      setChromeMode("immersive");
+      setChromePhase("fading");
     }, IDLE_CHROME_DELAY);
   }
 
   function wakeChrome() {
-    setChromeMode("active");
+    setChromePhase("active");
     scheduleChromeFade();
   }
 
@@ -408,11 +409,20 @@ export function NowPlayingView({
         volume={volume}
       />
 
-      <div ref={attachChrome} className="now-transport" aria-hidden={chromeMode === "immersive"}>
+      <div
+        ref={attachChrome}
+        className="now-transport"
+        aria-hidden={chromeMode === "immersive"}
+        onTransitionEnd={event => {
+          if (event.target === event.currentTarget && event.propertyName === "opacity" && chromePhase === "fading") {
+            setChromePhase("hidden");
+          }
+        }}
+      >
         <PlaybackProgress
           mediaKey={track?.id}
           label={track?.title ?? "Zone"}
-          progress={position}
+          progress={chromePhase === "hidden" && typeof position !== "number" ? position.read() : position}
           duration={duration}
           disabled={!track}
           onSeek={onSeek}
