@@ -52,6 +52,9 @@ export async function checkMusicAssetLifecycle(context) {
   };
   const ui = () => script(() => ({ player: document.querySelector('.zune-progress-heading')?.textContent?.trim(),
     bar: Number(document.querySelector('.zune-progress input')?.value),
+    barValueAttribute: Number(document.querySelector('.zune-progress input')?.getAttribute('value')),
+    barPercent: parseFloat(document.querySelector('.zune-progress input')?.style.getPropertyValue('--range-progress')),
+    barMax: Number(document.querySelector('.zune-progress input')?.max),
     playTitle: document.querySelector('.zune-play')?.title,
     element: { paused: document.querySelector('audio')?.paused, source: document.querySelector('audio')?.currentSrc },
     note: document.querySelector('.scan-state')?.textContent,
@@ -91,7 +94,11 @@ export async function checkMusicAssetLifecycle(context) {
   }
   function pausedA(row, position = 6) {
     preserve(row, position);
-    assert.ok(Math.abs(row.ui.bar - position) < .1, `${row.label}: restored clock`);
+    // A range input's DOM value rounds to its default 1s step; its React
+    // value attribute and CSS progress preserve the actual fractional clock.
+    assert.ok(Math.abs(row.ui.barValueAttribute - position) < .1, `${row.label}: controlled clock`);
+    assert.ok(Math.abs(row.ui.barPercent * row.ui.barMax / 100 - position) < .1, `${row.label}: rendered clock`);
+    assert.ok(Math.abs(row.ui.bar - Math.round(position)) < .1, `${row.label}: range control step`);
     assert.ok(row.ui.player?.includes(a.title), `${row.label}: original title`);
     assert.ok(row.native?.id === a.id && !row.native.playing && Math.abs(row.native.position - position) < .1,
       `${row.label}: real paused native decoder`);
