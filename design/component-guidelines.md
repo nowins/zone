@@ -68,7 +68,7 @@ quickplay 和音乐播放舞台的标题栏、底栏及固定操作图标使用 
 ### 3.1 页面转场（`src/motion/pageTransition.ts`）
 
 - 平级页 pivot：沿导航序（quickplay → collection → podcasts → settings）方向感知滑入滑出；nowPlaying 在其上 push/pop。
-- 顶层导航由 `SurfaceTransition` 执行成对的静态画面退场与目标页面入场；收藏、播客与 quickplay 的内容交接统一消费 `BROWSE_MOTION`，设置消费 `NAVIGATION_MOTION`，快速反向从当前帧接续。具体编排与清理规则见 [动效系统](motion-system.md)。
+- 顶层导航由 `SurfaceTransition` 执行成对的静态画面退场与目标页面入场，quickplay 与音乐舞台交接复用卸载后的原可视根；收藏、播客与 quickplay 的内容交接统一消费 `BROWSE_MOTION`，设置消费 `NAVIGATION_MOTION`，快速反向从当前帧接续。具体编排与清理规则见 [动效系统](motion-system.md)。
 - **不要给整页根节点加 scale**——会让页面标题产生垂直漂移（两次实测教训）。纵深感属于小元素，不属于页面。
 
 ### 3.2 列表级联（feather）

@@ -24,6 +24,17 @@ export class SurfaceTransition {
 
   constructor(private host: HTMLElement) {}
 
+  /** A keyed visual root replaces the workspace at the immersive boundary. */
+  attach(host: HTMLElement): void {
+    if (host === this.host) return;
+    this.host = host;
+    if (this.handoffShell) {
+      this.handoffShell.removeAttribute("data-surface-handoff");
+      this.handoffShell = host.closest<HTMLElement>(".shell");
+      this.handoffShell?.setAttribute("data-surface-handoff", "return");
+    }
+  }
+
   private groups(node: HTMLElement): HTMLElement[] {
     return [...node.querySelectorAll<HTMLElement>(groupSelector)].filter(group => {
       const parent = group.parentElement?.closest(groupSelector);

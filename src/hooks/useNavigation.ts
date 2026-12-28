@@ -133,8 +133,9 @@ export function useNavigation({
   }, [shortcutsEnabled]);
 
   useLayoutEffect(() => {
-    if (reducedMotion) { pageMotion.current?.stop(); return; }
     const motion = pageMotion.current, workspace = workspaceRef.current;
+    if (workspace) motion?.attach(workspace);
+    if (reducedMotion) { motion?.stop(); return; }
     if (!motion || !workspace || motion.enter()) return;
     const observer = new MutationObserver(() => { if (motion.enter()) observer.disconnect(); });
     observer.observe(workspace, { childList: true, subtree: true });

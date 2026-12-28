@@ -1130,15 +1130,8 @@ export default function App() {
   return (
     <CoverAccessContext.Provider value={coverAccess}>
     <div
-      ref={shellRef} className={`shell ${compactMode.active ? "shell-compact" : page === "nowPlaying" ? "shell-now-playing" : ""}`}
-      data-page-motion="managed"
-      data-surface-theme={surfaceTheme}
-      style={
-        {
-          "--motion-dir": navDir,
-          "--motion-drift": `${navDrift}px`,
-        } as CSSProperties
-      }
+      ref={shellRef}
+      style={{ display: "contents" }}
       onClick={closeContextMenu}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -1165,6 +1158,15 @@ export default function App() {
         onError={handleAudioError}
         onEnded={() => { if (!nativeRef.current) onEnded(); }}
       />
+      {/* Only the visual root changes owner. Media, gestures and dialogs stay mounted. */}
+      <div
+        key={page === "nowPlaying" ? "stage" : "browse"}
+        className={`shell ${compactMode.active ? "shell-compact" : page === "nowPlaying" ? "shell-now-playing" : ""}`}
+        data-page-motion="managed"
+        data-surface-root={page === "nowPlaying" ? "stage" : "browse"}
+        data-surface-theme={surfaceTheme}
+        style={{ "--motion-dir": navDir, "--motion-drift": `${navDrift}px` } as CSSProperties}
+      >
       <Titlebar
         showSettings={startupReady && !compactMode.active && page !== "nowPlaying"}
         isSettings={page === "settings"}
@@ -1429,6 +1431,7 @@ export default function App() {
       </main>}
 
       {!compactMode.active && playerBarElement}
+      </div>
 
       <Presence show={contextMenuElement !== null} exitDurationMs={MOTION_DURATIONS.micro}>
         {contextMenuElement ?? lastContextMenuElement ?? <span style={{ display: "none" }} />}

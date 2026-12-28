@@ -53,7 +53,12 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
   const document = node.ownerDocument, window = document.defaultView!;
   const rect = node.getBoundingClientRect();
   const offset = surfaceOffset(node);
-  const transfers = new Map<HTMLElement, HTMLElement>();
+  const transfers = new Map<HTMLElement, HTMLElement | null>();
+  // React removes a keyed visual root as one unit. Keep it intact until then,
+  // including the title bar and transport. The media element lives outside.
+  const whole = detachingPage && node.matches(".shell[data-surface-root]") &&
+    !node.querySelector("audio,video,.motion-departure");
+  if (whole) transfers.set(node, null);
   const managedShell = node.matches('.shell[data-page-motion="managed"]');
   const frozen = new Map<HTMLElement, Frame>();
   const lookup = new Map<HTMLElement, HTMLElement>();
@@ -133,13 +138,13 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
     }
     return clone;
   };
-  const copy = duplicate(node);
+  const copy = whole ? node : duplicate(node);
   // Freeze only active animation targets, rather than reading every library row.
   for (const animation of node.getAnimations?.({ subtree: true }) ?? []) {
     const target = (animation.effect as KeyframeEffect | null)?.target;
     const clone = target && lookup.get(target as HTMLElement);
     if (clone) Object.assign(clone.style, readSurfaceFrame(target as HTMLElement));
-    else if (target && transfers.size && (detachingPage?.contains(target) || transfers.has(target as HTMLElement))) {
+    else if (target && transfers.size && (whole || detachingPage?.contains(target) || transfers.has(target as HTMLElement))) {
       frozen.set(target as HTMLElement, readSurfaceFrame(target as HTMLElement));
     }
   }
@@ -151,9 +156,6 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
       try { (clone as HTMLCanvasElement).getContext("2d")?.drawImage(source as HTMLCanvasElement, 0, 0); } catch { /* A lost context can be empty. */ }
     }
   }
-  copy.style.width = `${rect.width}px`;
-  copy.style.height = `${rect.height}px`;
-  copy.style.margin = "0";
   // A settled music stage has an opaque, full-bleed canvas (including its
   // CSS fill). Keep the shell backing for partial arrivals and missing frames.
   const wall = detachingPage?.matches(".now-playing-stage")
@@ -161,11 +163,17 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
     : null;
   const stage = wall?.width && wall.height && detachingPage ? readSurfaceFrame(detachingPage) : null;
   const covered = stage?.opacity === "1" && stage.transform === "none";
-  const surfaceStyle = window.getComputedStyle(node);
-  // The background must fade with the animated copy, not its stationary clip.
-  if (covered) copy.style.background = "none";
-  else copy.style.backgroundColor = surfaceStyle.backgroundColor === "rgba(0, 0, 0, 0)" ? "var(--app-bg)" : surfaceStyle.backgroundColor;
-  if (node.matches(".shell")) copy.style.color = surfaceStyle.color;
+  if (!whole) {
+    copy.style.width = `${rect.width}px`;
+    copy.style.height = `${rect.height}px`;
+    copy.style.margin = "0";
+    const surfaceStyle = window.getComputedStyle(node);
+    // The background must fade with the animated copy, not its stationary clip.
+    if (covered) copy.style.background = "none";
+    else copy.style.backgroundColor = surfaceStyle.backgroundColor === "rgba(0, 0, 0, 0)" ? "var(--app-bg)" : surfaceStyle.backgroundColor;
+    if (node.matches(".shell")) copy.style.color = surfaceStyle.color;
+    Object.assign(copy.style, readSurfaceFrame(node));
+  }
   const layer = document.createElement("div");
   layer.className = "motion-departure";
   // Departing content keeps its palette when navigation changes the shell.
@@ -181,22 +189,22 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
   layer.setAttribute("aria-hidden", "true");
   layer.inert = true;
   Object.assign(layer.style, { left: `${rect.left - offset.x}px`, top: `${rect.top - offset.y}px`, width: `${rect.width}px`, height: `${rect.height}px` });
-  layer.append(copy);
-  // A complete shell copy keeps the old layout outside the new shell's CSS.
+  if (!whole) layer.append(copy);
+  // A complete shell keeps the old layout outside the new shell's CSS.
   (node.matches(".shell") ? document.body : node.closest(".shell") ?? document.body).append(layer);
   const scrollSelector = `${clipSelector},.settings-main,.podcast-content,.now-queue-list`;
   const positions = new Map<HTMLElement, [number, number]>();
   for (const source of node.querySelectorAll<HTMLElement>(scrollSelector)) {
     const clone = lookup.get(source);
-    if (transfers.size && detachingPage?.contains(source)) positions.set(source, [source.scrollLeft, source.scrollTop]);
+    if (whole || (transfers.size && detachingPage?.contains(source))) positions.set(source, [source.scrollLeft, source.scrollTop]);
     if (!clone) continue;
     clone.scrollTop = source.scrollTop;
     clone.scrollLeft = source.scrollLeft;
   }
-  copy.scrollTop = node.scrollTop;
-  copy.scrollLeft = node.scrollLeft;
-  // Root and WAAPI transforms must survive disabling inherited CSS entrances.
-  Object.assign(copy.style, readSurfaceFrame(node));
+  if (!whole) {
+    copy.scrollTop = node.scrollTop;
+    copy.scrollLeft = node.scrollLeft;
+  }
   // The navigation layout effect runs after React's DOM removals and before paint.
   // Never reparent a live tree, even on a reversal batched into a single commit.
   function adopt() {
@@ -204,9 +212,13 @@ export function snapshotSurface(node: HTMLElement, detachingPage?: HTMLElement) 
     for (const [source, slot] of transfers) {
       removeLiveAttributes(source);
       source.querySelectorAll("[id],[autofocus],[data-collection-focus]").forEach(removeLiveAttributes);
-      slot.replaceWith(source);
+      if (slot) slot.replaceWith(source);
+      else layer.append(source);
     }
-    if (covered && detachingPage) detachingPage.style.background = "none";
+    if (covered && detachingPage) {
+      if (whole) node.style.background = "none";
+      detachingPage.style.background = "none";
+    }
     for (const [target, style] of frozen) Object.assign(target.style, style);
     for (const [target, [left, top]] of positions) {
       target.scrollLeft = left;

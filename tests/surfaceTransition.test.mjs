@@ -84,6 +84,89 @@ test("entering immersive playback freezes the complete light shell without dupli
   }
 });
 
+test("a keyed home hands over the entire original shell without cloning or moving the audio", t => {
+  const { document, host, motion } = setup(t);
+  const shell = host.closest(".shell");
+  const audio = shell.querySelector("audio");
+  shell.before(audio);
+  shell.dataset.pageMotion = "managed";
+  shell.dataset.surfaceRoot = "browse";
+  const titlebar = document.createElement("header"), transport = document.createElement("footer");
+  shell.prepend(titlebar);
+  shell.append(transport);
+  const viewport = shell.querySelector(".quickplay-viewport");
+  viewport.scrollLeft = 92;
+  const clone = document.defaultView.Node.prototype.cloneNode;
+  let clones = 0;
+  document.defaultView.Node.prototype.cloneNode = function (...args) { clones++; return clone.apply(this, args); };
+  motion.prepare("quickplay", "nowPlaying", resolvePageTransition("quickplay", "nowPlaying"), true);
+  assert.equal(clones, 0);
+  assert.ok(shell.isConnected && !shell.closest(".motion-departure"));
+  assert.ok(shell.querySelector("#pin"));
+  const next = document.createElement("div");
+  next.className = "shell shell-now-playing";
+  next.innerHTML = '<main class="workspace"><section class="now-playing-stage"></section></main>';
+  shell.replaceWith(next);
+  motion.attach(next.firstChild);
+  assert.ok(motion.enter());
+  const layer = document.querySelector(".motion-departure");
+  assert.ok(layer.inert && layer.firstChild === shell);
+  assert.ok(layer.contains(titlebar) && layer.contains(transport) && layer.contains(viewport));
+  assert.equal(viewport.scrollLeft, 92);
+  assert.equal(layer.querySelector("[id],[data-collection-focus],audio"), null);
+  assert.equal(document.querySelector("audio"), audio);
+  assert.equal(motion.current(), next.firstChild.firstChild);
+  motion.stop();
+  assert.ok(!shell.isConnected && audio.isConnected);
+});
+
+test("a cancelled keyed swap leaves the still-mounted home untouched", t => {
+  const { document, host, motion } = setup(t);
+  const shell = host.closest(".shell");
+  shell.before(shell.querySelector("audio"));
+  shell.dataset.pageMotion = "managed";
+  shell.dataset.surfaceRoot = "browse";
+  const pin = shell.querySelector("#pin");
+  motion.prepare("quickplay", "nowPlaying", resolvePageTransition("quickplay", "nowPlaying"), true);
+  // A second intent can win before React changes the root.
+  motion.attach(host);
+  motion.enter();
+  assert.ok(shell.isConnected && !shell.inert);
+  assert.equal(document.querySelector("#pin"), pin);
+  assert.equal(pin.dataset.collectionFocus, "pin");
+  assert.equal(document.querySelector(".motion-departure"), null);
+  assert.equal(shell.getAnimations().length, 0);
+});
+
+test("a keyed stage transfers its original wall and cleans up when the window hides", t => {
+  const { document, host, motion, mount } = setup(t);
+  const shell = host.closest(".shell");
+  shell.before(shell.querySelector("audio"));
+  shell.dataset.pageMotion = "managed";
+  shell.dataset.surfaceRoot = "stage";
+  shell.classList.add("shell-now-playing");
+  const stage = mount("now-playing-stage");
+  stage.innerHTML = '<div class="now-mosaic-surface"><canvas class="now-mosaic-canvas"></canvas></div>';
+  const wall = stage.querySelector("canvas");
+  motion.prepare("nowPlaying", "quickplay", resolvePageTransition("nowPlaying", "quickplay"), true);
+  const incoming = document.createElement("div");
+  incoming.className = "shell";
+  incoming.innerHTML = '<main><section class="quickplay"></section></main>';
+  shell.replaceWith(incoming);
+  motion.attach(incoming.firstChild);
+  assert.equal(motion.enter(), false, "the viewport chunk is still missing");
+  incoming.querySelector(".quickplay").innerHTML = '<div class="quickplay-viewport"></div>';
+  assert.ok(motion.enter());
+  assert.equal(incoming.dataset.surfaceHandoff, "return");
+  assert.equal(document.querySelector(".motion-departure > .shell"), shell);
+  assert.equal(document.querySelector(".motion-departure canvas"), wall);
+  assert.equal(shell.style.background, "none");
+  assert.equal(stage.style.background, "none");
+  motion.stop();
+  assert.ok(!shell.isConnected && incoming.isConnected);
+  assert.equal(incoming.dataset.surfaceHandoff, undefined);
+});
+
 test("only a fully covered outgoing stage retires its two redundant backings", t => {
   const { document, host, motion, mount } = setup(t);
   const shell = host.closest(".shell");

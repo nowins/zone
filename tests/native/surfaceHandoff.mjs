@@ -24,9 +24,9 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
   const media = features => cdp('Emulation.setEmulatedMedia', { features });
   const save = data => writeFile(join(report, 'handoff.json'), JSON.stringify(data, null, 2));
   const sizes = [];
-  const compareWall = async width => {
+  const comparePatch = async (width, names) => {
     // Compare a central patch away from the independent FLIP cover and transport.
-    const files = await Promise.all(['stage', 'departure'].map(name =>
+    const files = await Promise.all(names.map(name =>
       readFile(join(report, name + '-' + width + '.png'), 'base64')));
     return asynchronous(async images => {
       const patch = new OffscreenCanvas(1, 1);
@@ -70,28 +70,59 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
     assert.deepEqual(result, { controls: selectors.map(() => true), otherRows: 0 },
       'Only the visible controls and the current row need separate vector surfaces');
   };
-  const enter = async () => {
+  const enter = async width => {
     await keyboardMode();
-    const entry = await asynchronous(async () => {
-      const trigger = document.querySelector('.shell:not(.shell-now-playing) .player-cover');
-      const viewport = document.querySelector('.quickplay-viewport');
-      const glow = document.querySelector('.shell > .audio-glow-canvas');
-      trigger.focus();
-      viewport.scrollLeft = 120;
-      const left = viewport.scrollLeft;
-      trigger.click();
-      const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
-      await frame();
-      const departure = viewport.closest('.motion-departure');
-      const frozen = departure?.contains(glow) && glow.width > 0 && glow.height > 0 &&
-        viewport.scrollLeft === left;
-      while (departure?.isConnected) await frame();
-      return { left, frozen, retired: !glow.isConnected && !glow.width && !glow.height };
+    await asynchronous(async () => {
+      document.querySelector('.shell:not(.shell-now-playing) .player-cover').focus();
+      document.querySelector('.quickplay-viewport').scrollLeft = 120;
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     });
-    assert.ok(entry.frozen && entry.retired, JSON.stringify(entry));
+    if (width) await screenshot('home-' + width);
+    const entry = await asynchronous(async () => {
+      const root = document.querySelector('.shell:not(.shell-now-playing)');
+      const viewport = root.querySelector('.quickplay-viewport');
+      const glow = root.querySelector('.audio-glow-canvas');
+      const audio = document.querySelector('audio');
+      const left = viewport.scrollLeft;
+      const animate = Element.prototype.animate;
+      let fade;
+      Element.prototype.animate = function (...args) {
+        const result = animate.apply(this, args);
+        if (this === root) {
+          fade = result;
+          result.pause();
+          result.currentTime = 0;
+        }
+        return result;
+      };
+      try {
+        root.querySelector('.player-cover').click();
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const departure = viewport.closest('.motion-departure');
+        const frozen = departure?.contains(glow) && glow.width > 0 && glow.height > 0 && viewport.scrollLeft === left;
+        return { left, frozen, original: departure?.firstElementChild === root, inert: departure?.inert,
+          audio: audio === document.querySelector('audio') && !departure?.contains(audio),
+          paused: fade?.playState === 'paused' && getComputedStyle(root).opacity === '1' };
+      } finally { Element.prototype.animate = animate; }
+    });
+    assert.ok(entry.original && entry.inert && entry.audio && entry.frozen && entry.paused, JSON.stringify(entry));
+    if (width) await screenshot('home-exit-' + width);
+    entry.retired = await asynchronous(async () => {
+      const root = document.querySelector('.motion-departure > .shell');
+      const glow = root.querySelector('.audio-glow-canvas');
+      for (const a of root.getAnimations()) a.play();
+      while (root.isConnected) await new Promise(resolve => requestAnimationFrame(resolve));
+      return !glow.isConnected && !glow.width && !glow.height;
+    });
+    assert.ok(entry.retired, JSON.stringify(entry));
     await until(() => script(() => document.activeElement?.matches('.now-back') &&
       document.querySelector('.workspace .now-mosaic-canvas')?.width > 0 && !document.querySelector('.motion-departure')),
     'Keyboard arrival with a wall');
+    if (width) {
+      entry.pixels = await comparePatch(width, ['home', 'home-exit']);
+      assert.ok(entry.pixels.varied > 0);
+      assert.equal(entry.pixels.changed, 0, 'The home page must keep its original pixels under the fade');
+    }
     return entry;
   };
   const home = () => until(() => script(() => document.activeElement?.matches('.player-cover') &&
@@ -127,7 +158,7 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
       assert.equal(title.text, 'quickplay');
       assert.equal(title.hidden, 'true');
       assert.ok(title.local && title.delta < 1, 'One inert depth plane with the original word geometry');
-      const entry = await enter();
+      const entry = await enter(width);
       await delay(2400);
       const presentation = await script(() => {
         const stage = document.querySelector('.now-playing-stage');
@@ -149,7 +180,7 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
         let fade;
         Element.prototype.animate = function (...args) {
           const animation = animate.apply(this, args);
-          if (this.matches('.motion-departure > .shell')) {
+          if (this === stage.closest('.shell') || this.matches('.motion-departure > .shell')) {
             fade = animation;
             fade.pause();
             fade.currentTime = 0;
@@ -164,14 +195,14 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
             const style = getComputedStyle(node);
             return style.backgroundImage === 'none' && style.backgroundColor === 'rgba(0, 0, 0, 0)';
           });
-          return { singleBacking, inert: shell?.inert, stage: shell?.contains(stage), wall: shell?.contains(wall),
+          return { original: shell?.firstElementChild === stage.closest('.shell'), singleBacking, inert: shell?.inert, stage: shell?.contains(stage), wall: shell?.contains(wall),
             glow: shell?.contains(glow), alpha: shell && getComputedStyle(shell.firstElementChild).opacity,
             audio: document.querySelectorAll('audio').length, paused: fade?.playState === 'paused',
             fadeOnly: fade?.effect.getKeyframes().every(key => !('transform' in key)) };
         } finally { Element.prototype.animate = animate; }
       });
       await screenshot('departure-' + width);
-      assert.deepEqual(evidence, { singleBacking: true, inert: true, stage: true, wall: true, glow: true, alpha: '1', audio: 1, paused: true, fadeOnly: true });
+      assert.deepEqual(evidence, { original: true, singleBacking: true, inert: true, stage: true, wall: true, glow: true, alpha: '1', audio: 1, paused: true, fadeOnly: true });
       const retired = await asynchronous(async () => {
         const shell = document.querySelector('.motion-departure > .shell');
         const glow = shell.querySelector('.audio-glow-canvas');
@@ -182,7 +213,7 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
       });
       assert.ok(retired, 'The stage glow must survive the fade and release its backing on removal');
       await home();
-      const pixels = await compareWall(width);
+      const pixels = await comparePatch(width, ['stage', 'departure']);
       sizes.push({ width, height, title, entry, presentation, evidence, retired, pixels });
       await save(sizes);
       assert.ok(pixels.area > 0 && pixels.varied > 0, 'Non-blank wall');
