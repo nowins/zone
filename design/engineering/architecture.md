@@ -4,6 +4,8 @@
 
 本文是定位地图，不是冻结目录、行数或依赖版本的约束。依赖版本以 `package.json` / `src-tauri/Cargo.toml` 为准，具体导出与命令以源码为准；修改模块职责后同步相应条目。
 
+涉及播放核心、窗口生命周期、页面交接、拼贴或歌词索引时，参见[性能基线与回归验证](performance.md)。其中记录了已消除的工作、各类内存的测量口径以及重新评估渲染架构的条件。
+
 ## 技术栈
 
 - 前端：React 18、TypeScript（strict）、Vite（`@vitejs/plugin-react`）、`lucide-react` 图标、`@tauri-apps/api`。构建和测试使用 Node.js 24 LTS 或更新版本；版本以依赖清单为准。
