@@ -219,6 +219,17 @@ fn process_batch(
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
       .map_err(|error| format!("无法开始保存分析结果：{error}"))?;
     if !job_is_current(&tx, &track_id, now)? { continue; }
+    // The audio decode may have overlapped a scan that rejected this file.
+    // Do not replace its previously trustworthy feature vector with data
+    // derived from interrupted media. A later valid scan can resume the job.
+    let available: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM music_available_tracks WHERE id=?1)",
+      [&track_id], |row| row.get(0)).map_err(|error| format!("无法读取分析曲目状态：{error}"))?;
+    if !available {
+      tx.execute("UPDATE music_feature_jobs SET status='pending' WHERE track_id=?1 AND status='running' AND started_at=?2",
+        params![track_id,now]).map_err(|error| format!("无法保留分析任务：{error}"))?;
+      tx.commit().map_err(|error| format!("无法提交分析任务状态：{error}"))?;
+      continue;
+    }
     match analyze_and_store_track_with_pcm(&tx, &track_id, pcm) {
       Ok(_) => {
         tx

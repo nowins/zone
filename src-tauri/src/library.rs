@@ -7,6 +7,7 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
@@ -49,6 +50,8 @@ pub(crate) struct ScanResult {
   pub folders: Vec<String>,
   pub tracks: Vec<Track>,
   pub skipped: usize,
+  #[serde(skip)]
+  pub(crate) unavailable_paths: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -112,7 +115,7 @@ pub(crate) fn select_music_folder() -> Option<MusicFolder> {
 
 #[tauri::command]
 pub(crate) fn scan_library(app: tauri::AppHandle, folders: Vec<String>) -> Result<ScanResult, String> {
-  let result = scan_library_controlled(folders, &|| false, &|_| {}, &mut |path, file| Ok(track_from_path(path, file)))?;
+  let result = scan_library_controlled(folders, &|| false, &|_| {}, &mut track_from_path)?;
   crate::image_scope::allow_tracks(&app, &result.tracks);
   Ok(result)
 }
@@ -124,6 +127,7 @@ pub(crate) fn scan_library_controlled(
   let mut tracks = Vec::new();
   let mut skipped = 0usize;
   let mut seen_paths = HashSet::new();
+  let mut unavailable_paths = Vec::new();
 
   for folder in &folders {
     if cancelled() { return Err("曲库扫描已取消".into()); }
@@ -148,11 +152,16 @@ pub(crate) fn scan_library_controlled(
         continue;
       }
 
-      // An unreadable file cannot authoritatively replace a previous snapshot.
-      let file = fs::File::open(path).map_err(|_| "音乐文件读取失败，已保留原资料库".to_string())?;
-
-      tracks.push(read(path, &file)?);
-      if tracks.len() % 25 == 0 { progress(tracks.len()); }
+      // The directory was enumerated, so this path exists but cannot yet
+      // establish new metadata. Do not treat it as absent or block unrelated
+      // files. Directory-walk failures above still abort the entire scan.
+      match fs::File::open(path).ok().and_then(|file| read(path, &file).ok()) {
+        Some(track) => {
+          tracks.push(track);
+          if tracks.len() % 25 == 0 { progress(tracks.len()); }
+        }
+        None => unavailable_paths.push(path.to_path_buf()),
+      }
     }
   }
 
@@ -171,6 +180,7 @@ pub(crate) fn scan_library_controlled(
     folders,
     tracks,
     skipped,
+    unavailable_paths,
   })
 }
 
@@ -283,11 +293,47 @@ pub(crate) fn is_supported_audio(path: &Path) -> bool {
   )
 }
 
-pub(crate) fn track_from_path(path: &Path, file: &fs::File) -> Track {
-  // Match Probe::open's extension-based selection using the validated handle.
-  let tagged_file = FileType::from_path(path)
-    .and_then(|ty| Probe::with_file_type(std::io::BufReader::new(file), ty).read().ok());
-  let primary_tag = tagged_file.as_ref().and_then(|file| file.primary_tag().or_else(|| file.first_tag()));
+pub(crate) fn track_from_path(path: &Path, file: &fs::File) -> Result<Track, String> {
+  let metadata = file.metadata().map_err(|_| "音乐文件暂不可读取")?;
+  if !metadata.is_file() || metadata.len() == 0 { return Err("音乐文件尚无音频数据".into()); }
+  let mut reader = std::io::BufReader::new(file);
+  // Lofty's WAV reader seeks past chunks without validating the RIFF extent.
+  // An explicit RIFF length beyond this opened file is evidence of truncation.
+  // Streaming sentinels have no trusted declared extent; leave them to the parser.
+  if metadata.len() >= 12 {
+    let mut header = [0_u8; 12];
+    reader.read_exact(&mut header).map_err(|_| "音乐文件头读取失败")?;
+    if &header[..4] == b"RIFF" && &header[8..] == b"WAVE" {
+      let declared = u32::from_le_bytes(header[4..8].try_into().unwrap());
+      if declared != u32::MAX && declared > 0 && u64::from(declared) + 8 > metadata.len() {
+        return Err("WAVE 文件声明的容器数据尚未写入完整".into());
+      }
+    }
+    reader.seek(SeekFrom::Start(0)).map_err(|_| "音乐文件无法重新读取")?;
+  }
+  // BestAttempt supports recoverable metadata quirks. Guessing from actual
+  // bytes also handles, for example, non-Vorbis Ogg. No tag is not a parse error.
+  let ty = FileType::from_path(path).ok_or("不支持的音乐文件")?;
+  let tagged_file = Probe::with_file_type(reader, ty).guess_file_type()
+    .map_err(|_| "音乐文件格式暂不可识别")?.read()
+    .map_err(|_| "音乐文件暂不可解析")?;
+  if tagged_file.file_type() == FileType::Wav && tagged_file.properties().duration().is_zero() {
+    // A valid WAV can be shorter than one second (or even round to zero in
+    // metadata); do not impose a minimum duration. Let the existing demuxer
+    // distinguish a real audio packet from a header alone.
+    use symphonia::core::{formats::FormatOptions, io::MediaSourceStream, probe::Hint};
+    let mut audio = file.try_clone().map_err(|_| "音乐文件无法重新读取")?;
+    audio.seek(SeekFrom::Start(0)).map_err(|_| "音乐文件无法重新读取")?;
+    let mut hint = Hint::new();
+    hint.with_extension("wav");
+    let mut format = symphonia::default::get_probe().format(&hint,
+      MediaSourceStream::new(Box::new(audio), Default::default()),
+      &FormatOptions::default(), &Default::default()).map_err(|_| "WAVE 文件暂不可解析")?.format;
+    if !format.next_packet().is_ok_and(|packet| !packet.buf().is_empty()) {
+      return Err("WAVE 文件尚无音频数据".into());
+    }
+  }
+  let primary_tag = tagged_file.primary_tag().or_else(|| tagged_file.first_tag());
   let file_stem = path
     .file_stem()
     .and_then(|value| value.to_str())
@@ -334,18 +380,14 @@ pub(crate) fn track_from_path(path: &Path, file: &fs::File) -> Track {
     .and_then(|tag| tag.genre())
     .map(|value| split_genres(&fallback_text(&value, "")))
     .unwrap_or_default();
-  let duration_seconds = tagged_file
-    .as_ref()
-    .map(|file| file.properties().duration().as_secs())
+  let duration_seconds = Some(tagged_file.properties().duration().as_secs())
     .filter(|duration| *duration > 0);
-  let added_at = file.metadata()
-    .ok()
-    .and_then(|metadata| metadata.created().or_else(|_| metadata.modified()).ok())
+  let added_at = metadata.created().or_else(|_| metadata.modified()).ok()
     .and_then(|timestamp| timestamp.duration_since(UNIX_EPOCH).ok())
     .and_then(|duration| u64::try_from(duration.as_millis()).ok());
   let cover_path = embedded_cover_path(path, primary_tag).or_else(|| folder_cover_path(path));
 
-  Track {
+  Ok(Track {
     id: stable_track_id(path),
     path: path.to_string_lossy().to_string(),
     file_name,
@@ -361,7 +403,7 @@ pub(crate) fn track_from_path(path: &Path, file: &fs::File) -> Track {
     added_at,
     extension,
     cover_path,
-  }
+  })
 }
 
 fn split_genres(value: &str) -> Vec<String> {

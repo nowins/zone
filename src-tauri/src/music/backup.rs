@@ -53,9 +53,19 @@ fn checksum(payload: &MusicBackupPayload) -> Result<String, String> {
   Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
+// V1 describes user records, not current-machine scan observations. Keep
+// its existing column list/order exactly, even on a newer local schema.
+fn backup_column(name: &str, column: &str) -> bool {
+  !(name == "music_tracks" && column == "unavailable")
+}
+
 fn snapshot_table(db: &Connection, name: &str, remaining: &mut usize) -> Result<BackupTable, String> {
   let filter = if name == "music_home_pins" { " WHERE kind != 'podcastFeed'" } else { "" };
-  let mut query = db.prepare(&format!("SELECT * FROM {name}{filter} ORDER BY rowid"))
+  let mut schema = db.prepare(&format!("PRAGMA table_info({name})")).map_err(|_| "无法读取音乐备份结构")?;
+  let columns = schema.query_map([], |row| row.get::<_,String>(1))
+    .map_err(|_| "无法读取音乐备份结构")?.collect::<Result<Vec<_>,_>>().map_err(|_| "无法读取音乐备份结构")?;
+  let projection = columns.into_iter().filter(|column| backup_column(name,column)).collect::<Vec<_>>().join(",");
+  let mut query = db.prepare(&format!("SELECT {projection} FROM {name}{filter} ORDER BY rowid"))
     .map_err(|_| "无法读取音乐备份资料")?;
   let columns = query.column_names().iter().map(|s| s.to_string()).collect::<Vec<_>>();
   let mut cursor = query.query([]).map_err(|_| "无法读取音乐备份资料")?;
@@ -204,12 +214,14 @@ fn insert_tables(db: &Connection, payload: &MusicBackupPayload) -> Result<(), St
     let mut schema = db.prepare(&format!("PRAGMA table_info({name})")).map_err(|_| "无法校验音乐备份结构")?;
     let columns = schema.query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(5)? != 0)))
       .map_err(|_| "无法校验音乐备份结构")?.collect::<Result<Vec<_>, _>>().map_err(|_| "无法校验音乐备份结构")?;
+    let columns = columns.into_iter().filter(|(column,_,_)| backup_column(name,column)).collect::<Vec<_>>();
     if table.columns != columns.iter().map(|(name, _, _)| name.clone()).collect::<Vec<_>>() {
       return Err("音乐备份字段不兼容".into());
     }
     remaining = remaining.checked_sub(table.rows.len()).ok_or("音乐备份记录过多")?;
     let placeholders = vec!["?"; columns.len()].join(",");
-    let mut insert = db.prepare(&format!("INSERT INTO {name} VALUES ({placeholders})")).map_err(|_| "无法校验音乐备份")?;
+    let projection = columns.iter().map(|(column,_,_)|column.as_str()).collect::<Vec<_>>().join(",");
+    let mut insert = db.prepare(&format!("INSERT INTO {name} ({projection}) VALUES ({placeholders})")).map_err(|_| "无法校验音乐备份")?;
     for row in &table.rows {
       if row.len() != columns.len() { return Err("音乐备份字段数量无效".into()); }
       let values = row.iter().zip(&columns).map(|(value, (_, kind, primary_key))| match value {
@@ -229,7 +241,8 @@ fn insert_tables(db: &Connection, payload: &MusicBackupPayload) -> Result<(), St
 /// this as an in-place replacement, nor implicitly grant any media-path access.
 /// The caller must keep frontend persistence and other music writers stopped.
 /// Return frontend user data only after the SQL transaction has committed; an
-/// eventual host must stage it before activating the restored private database.
+/// eventual host must stage it, then rescan the media before activating the
+/// restored private database; scan-derived local availability is not in V1.
 pub(crate) fn restore_empty_backup(
   state: &MusicState,
   backup: &MusicBackup,

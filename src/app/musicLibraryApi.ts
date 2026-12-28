@@ -35,8 +35,9 @@ export type MusicScanWriteResult = {
   folders: string[];
   tracks: Track[];
   skipped: number;
+  unavailable?: number;
   libraryRevision: number;
-} | { libraryRevision: number; tracks?: never };
+} | { libraryRevision: number; tracks?: never; unavailable?: number };
 
 export type LegacyPlayerStateV1 = {
   librarySchemaVersion?: number;

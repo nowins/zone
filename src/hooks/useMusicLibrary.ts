@@ -110,7 +110,7 @@ export function useMusicLibrary({
           } else if (known !== result.libraryRevision) {
             throw new Error("曲库版本不一致");
           }
-          setScanNote(`已索引 ${current.length} 首歌曲`);
+          setScanNote(`已索引 ${current.length} 首歌曲${result.unavailable ? `，${result.unavailable} 个文件暂不可用` : ""}`);
           setNeedsMetadataRefresh(false);
         }
         pending = queuedScanRef.current;

@@ -135,7 +135,9 @@ fn upsert_track(
   folder_path: Option<&str>,
   now: i64,
 ) -> Result<usize, String> {
-  write_track(&mut prepare_track_upsert(connection)?, track, folder_path, now)
+  let metadata = fs::metadata(&track.path).ok();
+  write_track(&mut prepare_track_upsert(connection)?, track, folder_path, now,
+    metadata.as_ref())
 }
 
 fn prepare_track_upsert(connection: &Connection) -> Result<rusqlite::Statement<'_>, String> {
@@ -170,6 +172,7 @@ fn prepare_track_upsert(connection: &Connection) -> Result<rusqlite::Statement<'
         file_size = excluded.file_size,
         added_at = COALESCE(music_tracks.added_at, excluded.added_at),
         missing = 0,
+        unavailable = 0,
         scanned_at = excluded.scanned_at
       WHERE (path, folder_path, file_name, extension, title, artist, album, album_artist,
              track_number, disc_number, year, duration_seconds, genres_json, cover_path,
@@ -178,6 +181,7 @@ fn prepare_track_upsert(connection: &Connection) -> Result<rusqlite::Statement<'
                 excluded.title, excluded.artist, excluded.album, excluded.album_artist,
                 excluded.track_number, excluded.disc_number, excluded.year, excluded.duration_seconds,
                 excluded.genres_json, excluded.cover_path, excluded.file_mtime_ms, excluded.file_size, 0)
+        OR unavailable != 0
         OR (added_at IS NULL AND excluded.added_at IS NOT NULL)
       "
     ).map_err(|error| format!("无法准备保存曲目：{error}"))
@@ -188,12 +192,11 @@ fn write_track(
   track: &Track,
   folder_path: Option<&str>,
   now: i64,
+  metadata: Option<&fs::Metadata>,
 ) -> Result<usize, String> {
   let genres_json = serde_json::to_string(&track.genres)
     .map_err(|error| format!("无法序列化曲目流派：{error}"))?;
-  let metadata = fs::metadata(&track.path).ok();
   let file_mtime_ms = metadata
-    .as_ref()
     .and_then(|value| value.modified().ok())
     .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
     .map(|duration| duration.as_millis() as i64);
@@ -842,6 +845,21 @@ fn refresh_cached_track(path: &Path, mut track: Track) -> Option<(Track, bool)> 
   Some((track, changed))
 }
 
+// Capture local identity where available; metadata is a conservative fallback
+// on filesystems that cannot supply a reliable revision. It cannot prove an
+// unchanged version, so those files always bypass the parse cache.
+fn observed_file(file: &fs::File) -> Option<(Option<[u8;16]>,fs::Metadata)> {
+  let metadata = file.metadata().ok()?;
+  if !metadata.is_file() || metadata.len() == 0 { return None; }
+  Some((crate::file_version::file_version(file), metadata))
+}
+
+fn observation_matches(before: &(Option<[u8;16]>,fs::Metadata), after: &(Option<[u8;16]>,fs::Metadata)) -> bool {
+  before.0 == after.0
+    && before.1.len() == after.1.len()
+    && before.1.modified().ok() == after.1.modified().ok()
+}
+
 pub(crate) fn scan_with_changes(
   state: &MusicState, folders: Vec<MusicFolder>, changed_paths: Option<&[String]>,
   cancelled: &dyn Fn() -> bool, progress: &dyn Fn(usize),
@@ -857,6 +875,7 @@ pub(crate) fn scan_with_changes(
   let dirty = changed_paths.unwrap_or_default().iter()
     .map(|path| library::path_hash(Path::new(path))).collect::<HashSet<_>>();
   let mut next = HashMap::new();
+  let mut observed = HashMap::new();
   let mut reused = HashSet::new();
   let mut replaced = HashSet::new();
   let mut artwork_only = HashSet::new();
@@ -866,7 +885,9 @@ pub(crate) fn scan_with_changes(
   // a dropped notification, disconnect or cancellation must not lose library state.
   let scan = library::scan_library_controlled(folder_paths, cancelled, progress, &mut |path, file| {
     let key = library::path_hash(path);
-    let version = crate::file_version::file_version(file);
+    let observation = observed_file(file).ok_or("音乐文件尚未写入完整")?;
+    let version = observation.0;
+    observed.insert(key, observation);
     if let Some(version) = version {
       next.insert(key, version);
       match versions.get(&key) {
@@ -881,12 +902,11 @@ pub(crate) fn scan_with_changes(
       }
     }
     parsed += 1;
-    let track = library::track_from_path(path, file);
-    if version.is_some() && fs::File::open(path).ok().as_ref().and_then(crate::file_version::file_version) != version {
-      return Err("音乐文件在扫描时发生变化，已保留原资料库".into());
-    }
-    Ok(track)
+    library::track_from_path(path, file)
   })?;
+  for path in &scan.unavailable_paths { next.remove(&library::path_hash(path)); }
+  let mut rejected_paths = scan.unavailable_paths.iter().map(|p| p.to_string_lossy().into_owned())
+    .collect::<HashSet<_>>();
   let transaction = connection
     .transaction_with_behavior(TransactionBehavior::Immediate)
     .map_err(|error| format!("无法开始保存扫描结果：{error}"))?;
@@ -925,9 +945,21 @@ pub(crate) fn scan_with_changes(
   for track in &scan.tracks {
     if cancelled() { return Err("曲库扫描已取消".into()); }
     let key = library::path_hash(Path::new(&track.path));
+    // Revalidate even cached entries after enumeration, immediately before
+    // applying each observed file in the transaction. Keep the original
+    // metadata from the opened file rather than re-statting a different version.
+    let current = fs::File::open(&track.path).ok().as_ref().and_then(observed_file);
+    let matches = observed.get(&key).zip(current.as_ref())
+      .is_some_and(|(before,after)| observation_matches(before,after));
+    if !matches {
+      rejected_paths.insert(track.path.clone());
+      next.remove(&key);
+      continue;
+    }
     if !folders_changed && reused.contains(&key) { continue; }
     let folder_path = folder_for_path(&folders, &track.path);
-    let written = write_track(&mut save_track, track, folder_path.as_deref(), now)? > 0;
+    let metadata = &observed.get(&key).ok_or("音乐文件观察结果丢失")?.1;
+    let written = write_track(&mut save_track, track, folder_path.as_deref(), now, Some(metadata))? > 0;
     if has_features && (replaced.contains(&key) || (written && !artwork_only.contains(&key) && !reused.contains(&key))) {
       // A replacement can keep both its path and its old duration/mtime.
       for sql in ["DELETE FROM music_track_features WHERE track_id = ?1", "DELETE FROM music_feature_jobs WHERE track_id = ?1"] {
@@ -939,6 +971,18 @@ pub(crate) fn scan_with_changes(
   }
 
   drop(save_track);
+  // A rejected new path has no trustworthy record to insert. For an existing
+  // path, only the current availability and source association change. All
+  // last-known metadata, user relations and acoustic features remain intact.
+  for path in &rejected_paths {
+    if cancelled() { return Err("曲库扫描已取消".into()); }
+    let folder = folder_for_path(&folders, path);
+    changed |= transaction.execute(
+      "UPDATE music_tracks SET missing=0, unavailable=1, folder_path=?2
+       WHERE path=?1 AND (missing!=0 OR unavailable!=1 OR folder_path IS NOT ?2)",
+      params![path, folder],
+    ).map_err(|error| format!("无法标记暂不可用曲目：{error}"))? > 0;
+  }
   let mut existing_statement = transaction
     .prepare("SELECT id, path FROM music_tracks WHERE missing = 0")
     .map_err(|error| format!("无法读取已有曲目：{error}"))?;
@@ -953,7 +997,7 @@ pub(crate) fn scan_with_changes(
   let mut to_mark_missing = Vec::new();
   for row in existing_rows {
     let (id, path) = row.map_err(|error| format!("无法读取已有曲目：{error}"))?;
-    if scanned_ids.contains(id.as_str()) {
+    if scanned_ids.contains(id.as_str()) || rejected_paths.contains(&path) {
       continue;
     }
     // Only the roots successfully scanned this time can prove absence.
@@ -967,7 +1011,7 @@ pub(crate) fn scan_with_changes(
   for id in to_mark_missing {
     transaction
       .execute(
-        "UPDATE music_tracks SET missing = 1, scanned_at = ?2 WHERE id = ?1",
+        "UPDATE music_tracks SET missing = 1, unavailable = 0, scanned_at = ?2 WHERE id = ?1",
         params![id, now],
       )
       .map_err(|error| format!("无法标记缺失曲目：{error}"))?;
@@ -992,6 +1036,7 @@ pub(crate) fn scan_with_changes(
     folders: scan.folders,
     tracks,
     skipped: scan.skipped,
+    unavailable: rejected_paths.len(),
     parsed,
     library_revision,
   })
@@ -1597,6 +1642,138 @@ mod tests {
   }
 
   #[test]
+  fn incomplete_audio_mixed_scan_preserves_trusted_records_and_reconciles_other_files() {
+    let (state, root, parent, _child, a, b) = source_consistency_fixture("incomplete-mixed");
+    let path = Path::new(&parent.path).join("A.wav");
+    let full = fs::read(&path).unwrap();
+    let scan = || scan_with_changes(&state, vec![parent.clone()], Some(&[]), &|| false, &|_| {}).unwrap();
+    let first = scan();
+    assert_eq!(first.tracks.len(), 2);
+    save_track_activity(&state, serde_json::from_value(serde_json::json!({ a.clone(): {
+      "addedAt":1, "playCount":8,"completedCount":4,"skipCount":0
+    } })).unwrap()).unwrap();
+    save_home_pins(&state, serde_json::from_value(serde_json::json!([
+      {"id":"pin","kind":"track","targetId":a.clone(),"createdAt":1}
+    ])).unwrap()).unwrap();
+    save_playback_state(&state, serde_json::from_value(serde_json::json!({
+      "activeTrackId":a.clone(),"queue":[a.clone(),b.clone()],"playHistory":[a.clone()],"positionSeconds":1.25
+    })).unwrap()).unwrap();
+    save_playlists(&state, vec![serde_json::from_value(serde_json::json!({
+      "id":DEFAULT_PLAYLIST_ID,"name":DEFAULT_PLAYLIST_NAME,"description":DEFAULT_PLAYLIST_DESCRIPTION,
+      "kind":"manual","trackIds":[a.clone()]
+    })).unwrap()], Some(vec![])).unwrap();
+    let db = open_music_db(&state).unwrap();
+    super::super::analyze_and_store_track(&db,&a).unwrap();
+    let before = load_library_snapshot(&state).unwrap();
+    fs::write(&path, &full[..1024]).unwrap(); // RIFF/data declares 32000 PCM bytes; actual payload is truncated.
+    fs::remove_file(Path::new(&parent.path).join("Child").join("B.wav")).unwrap();
+    let good = Path::new(&parent.path).join("good.wav");
+    source_consistency_wave(&good, 330.0);
+    let mut short = fs::read(&good).unwrap();
+    short.truncate(44+8000);
+    let riff_len = (short.len()-8) as u32;
+    short[4..8].copy_from_slice(&riff_len.to_le_bytes());
+    short[40..44].copy_from_slice(&8000_u32.to_le_bytes());
+    let short_path=Path::new(&parent.path).join("short.wav");
+    fs::write(&short_path,short).unwrap(); // valid tagless 0.5s; UI integer duration may be absent.
+    let invalid = Path::new(&parent.path).join("invalid.mp3");
+    fs::write(&invalid, b"this is not an MP3 file").unwrap();
+    let empty = Path::new(&parent.path).join("empty.wav");
+    fs::write(&empty,b"").unwrap();
+    let mut header_only=full[..44].to_vec();
+    header_only[4..8].copy_from_slice(&36_u32.to_le_bytes());
+    header_only[40..44].copy_from_slice(&0_u32.to_le_bytes());
+    fs::write(Path::new(&parent.path).join("header-only.wav"),header_only).unwrap();
+    let mixed = scan();
+    let reopened = MusicState::initialize_at(&root).unwrap();
+    let after = load_library_snapshot(&reopened).unwrap();
+    let raw = |id: &str| db.query_row("SELECT missing,duration_seconds,file_size FROM music_tracks WHERE id=?1",
+      [id], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Option<f64>>(1)?,r.get::<_,Option<i64>>(2)?))).unwrap();
+    let a_state=raw(&a);
+    let b_state=raw(&b);
+    let vector: bool=db.query_row("SELECT EXISTS(SELECT 1 FROM music_track_features WHERE track_id=?1)",[&a],|r|r.get(0)).unwrap();
+    let row_count:i64=db.query_row("SELECT COUNT(*) FROM music_tracks",[],|r|r.get(0)).unwrap();
+    println!("incomplete mixed scan={} reopen={} rows={} old={:?} removed={:?} vector={}", mixed.tracks.len(),after.tracks.len(),row_count,a_state,b_state,vector);
+    assert_eq!(mixed.tracks.len(),2,"valid additions must not be blocked or corrupt entries admitted");
+    assert_eq!(after.tracks.iter().map(|t| t.id.clone()).collect::<HashSet<_>>(),
+      HashSet::from([library::stable_track_id(&good),library::stable_track_id(&short_path)]));
+    assert_eq!(row_count,4);
+    assert_eq!(a_state,(0,Some(2.0),Some(full.len() as i64)));
+    assert_eq!(b_state.0,1);
+    assert!(vector);
+    assert_eq!(after.track_activity[&a].play_count,8);
+    assert_eq!(serde_json::to_value(&before.playback).unwrap(),serde_json::to_value(&after.playback).unwrap());
+    assert_eq!(serde_json::to_value(&before.playlists).unwrap(),serde_json::to_value(&after.playlists).unwrap());
+    assert_eq!(serde_json::to_value(&before.home_pins).unwrap(),serde_json::to_value(&after.home_pins).unwrap());
+    fs::write(&path,&full).unwrap();
+    let recovered=scan();
+    assert_eq!(recovered.tracks.len(),3,"persistent bad files must not block recovery");
+    assert!(recovered.tracks.iter().any(|t|t.id==a));
+    assert_eq!(load_library_snapshot(&state).unwrap().track_activity[&a].play_count,8);
+  }
+
+  #[test]
+  fn incomplete_audio_change_after_cached_enumeration_is_not_published() {
+    let (state, root, parent, _child, a, b) = source_consistency_fixture("incomplete-cache-race");
+    let path=Path::new(&parent.path).join("A.wav");
+    let full=fs::read(&path).unwrap();
+    let first=scan_with_changes(&state,vec![parent.clone()],Some(&[]),&||false,&|_|{}).unwrap();
+    let did_mutate=std::cell::Cell::new(false);
+    let raced=scan_with_changes(&state,vec![parent.clone()],Some(&[]),&||false,&|count|{
+      if count == 2 && !did_mutate.replace(true) { fs::write(&path,&full[..1024]).unwrap(); }
+    }).unwrap();
+    assert!(did_mutate.get());
+    let reopened=load_library_snapshot(&MusicState::initialize_at(&root).unwrap()).unwrap();
+    let db=open_music_db(&state).unwrap();
+    let old:(i64,Option<f64>,Option<i64>)=db.query_row("SELECT missing,duration_seconds,file_size FROM music_tracks WHERE id=?1",
+      [&a],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    println!("incomplete race scanned={} parsed={} reopened={} rev={}=>{} preserved={:?}",raced.tracks.len(),raced.parsed,reopened.tracks.len(),first.library_revision,raced.library_revision,old);
+    assert_eq!(raced.tracks.len(),1);
+    assert_eq!(reopened.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),vec![b.as_str()]);
+    assert_eq!(old,(0,Some(2.0),Some(full.len() as i64)));
+    assert_eq!(raced.library_revision,first.library_revision+1);
+    fs::write(&path,&full).unwrap();
+    assert_eq!(scan_with_changes(&state,vec![parent],Some(&[]),&||false,&|_|{}).unwrap().tracks.len(),2);
+  }
+
+  #[test]
+  #[ignore = "uses the existing QA-generated real files in ZONE_AUDIO_FIXTURES"]
+  fn incomplete_audio_supported_formats_remain_scannable() {
+    let fixture=std::path::PathBuf::from(std::env::var_os("ZONE_AUDIO_FIXTURES").expect("QA audio fixture directory"));
+    let root=test_root("incomplete-formats");
+    let state=MusicState::initialize_at(&root).unwrap();
+    let dir=root.join("Music");
+    fs::create_dir(&dir).unwrap();
+    let files=["sample.wav","sample.mp3","sample.flac","sample.m4a","sample.aac","sample.ogg","alac.m4a"];
+    for name in files { fs::copy(fixture.join(name),dir.join(name)).unwrap(); }
+    let folder=MusicFolder { path:dir.to_string_lossy().into_owned(),name:"Music".into() };
+    let scan=scan_and_store_library_controlled(&state,vec![folder],&||false,&|_|{}).unwrap();
+    println!("valid QA formats scanned: {:?}",scan.tracks.iter().map(|t|(&t.file_name,t.duration_seconds)).collect::<Vec<_>>());
+    assert_eq!(scan.tracks.len(),files.len());
+  }
+
+  #[test]
+  fn incomplete_audio_schema_upgrades_existing_catalog_and_preserves_rows() {
+    let db=Connection::open_in_memory().unwrap();
+    crate::db::ensure_schema(&db).unwrap();
+    db.execute_batch("DROP VIEW music_available_tracks;").unwrap();
+    let added:i64=db.query_row("SELECT COUNT(*) FROM pragma_table_info('music_tracks') WHERE name='unavailable'",[],|r|r.get(0)).unwrap();
+    if added==1 { db.execute_batch("ALTER TABLE music_tracks DROP COLUMN unavailable;").unwrap(); }
+    db.execute_batch("CREATE VIEW music_available_tracks AS SELECT t.* FROM music_tracks t
+      LEFT JOIN music_folders f ON f.path=t.folder_path
+      WHERE t.missing=0 AND (t.folder_path IS NULL OR f.enabled=1);
+      INSERT INTO music_tracks(id,path,file_name,extension,title,artist,album,scanned_at)
+      VALUES('old','unchanged.wav','unchanged.wav','wav','Old','artist','album',1);").unwrap();
+    crate::db::ensure_schema(&db).unwrap();
+    let unavailable:i64=db.query_row("SELECT unavailable FROM music_tracks WHERE id='old'",[],|r|r.get(0)).unwrap();
+    assert_eq!(unavailable,0);
+    assert_eq!(list_tracks(&db).unwrap().len(),1);
+    db.execute("UPDATE music_tracks SET unavailable=1 WHERE id='old'",[]).unwrap();
+    assert!(list_tracks(&db).unwrap().is_empty());
+    assert!(track_exists(&db,"old"));
+  }
+
+  #[test]
   fn clear_is_atomic_and_preserves_podcast_pins_and_audio_files() {
     let root = test_root("atomic-clear");
     let state = MusicState::initialize_at(&root).unwrap();
@@ -1678,12 +1855,12 @@ mod tests {
     let state = MusicState::initialize_at(&root).unwrap();
     let dir = root.join("Music");
     fs::create_dir(&dir).unwrap();
-    for i in 0..12 { fs::write(dir.join(format!("{i}.mp3")), b"id3").unwrap(); }
+    for i in 0..12 { source_consistency_wave(&dir.join(format!("{i}.wav")), 440.0 + i as f32); }
     let folder = MusicFolder { path: dir.to_string_lossy().into(), name: "音乐".into() };
     let scan = |paths: &[String]| scan_with_changes(&state, vec![folder.clone()], Some(paths), &|| false, &|_| {}).unwrap();
     let first = scan(&[]);
     assert_eq!(first.parsed, 12);
-    let file = dir.join("4.mp3");
+    let file = dir.join("4.wav");
     if crate::file_version::file_version(&fs::File::open(&file).unwrap()).is_none() {
       assert_eq!(scan(&[]).parsed, 12);
       return;
@@ -1711,7 +1888,7 @@ mod tests {
 
     let modified = file.metadata().unwrap().modified().unwrap();
     fs::remove_file(&file).unwrap();
-    fs::write(&file, b"new").unwrap();
+    source_consistency_wave(&file, 660.0);
     fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
     db.execute_batch("CREATE TRIGGER fail_scan BEFORE UPDATE ON app_settings BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
     let failed = scan_with_changes(&state, vec![folder.clone()], Some(&[]), &|| false, &|_| {});
@@ -1726,7 +1903,7 @@ mod tests {
     let full = scan_and_store_library_controlled(&state, vec![folder.clone()], &|| false, &|_| {}).unwrap();
     assert_eq!(full.parsed, 12);
     assert_eq!(full.library_revision, replaced.library_revision);
-    fs::rename(&file, dir.join("renamed.mp3")).unwrap();
+    fs::rename(&file, dir.join("renamed.wav")).unwrap();
     let renamed = scan(&[]);
     assert_eq!(renamed.parsed, 1);
     assert!(renamed.tracks.iter().all(|track| track.id != id));
@@ -1739,7 +1916,7 @@ mod tests {
     let state = MusicState::initialize_at(&root).unwrap();
     let dir = root.join("Music");
     fs::create_dir(&dir).unwrap();
-    for i in 0..30 { fs::write(dir.join(format!("{i}.mp3")), b"id3").unwrap(); }
+    for i in 0..30 { source_consistency_wave(&dir.join(format!("{i}.wav")), 440.0 + i as f32); }
     let folder = MusicFolder { path: dir.to_string_lossy().into(), name: "音乐".into() };
     let scan = || scan_and_store_library_controlled(&state, vec![folder.clone()], &|| false, &|_| {}).unwrap();
     let first = scan();
@@ -1752,8 +1929,8 @@ mod tests {
     assert_eq!(changes(), 0);
     assert_eq!(again.library_revision, first.library_revision);
     assert_eq!(serde_json::to_value(&first.tracks).unwrap(), serde_json::to_value(&again.tracks).unwrap());
-    let changed = dir.join("12.mp3");
-    fs::write(&changed, b"id3!").unwrap();
+    let changed = dir.join("12.wav");
+    source_consistency_wave(&changed, 720.0);
     let update = scan();
     assert_eq!(changes(), 1);
     assert_eq!(update.library_revision, first.library_revision + 1);
@@ -1797,8 +1974,8 @@ mod tests {
     let state = MusicState::initialize_at(&root).unwrap();
     let dir = root.join("Music");
     fs::create_dir(&dir).unwrap();
-    let file = dir.join("one.mp3");
-    fs::write(&file, b"id3").unwrap();
+    let file = dir.join("one.wav");
+    source_consistency_wave(&file, 440.0);
     let folder = MusicFolder { path: dir.to_string_lossy().into(), name: "音乐".into() };
     let first = scan_and_store_library_controlled(&state, vec![folder.clone()], &|| false, &|_| {}).unwrap();
     let id = first.tracks[0].id.clone();
@@ -1814,13 +1991,13 @@ mod tests {
     assert_eq!(serde_json::to_value(&before).unwrap(), serde_json::to_value(load_library_snapshot(&state).unwrap()).unwrap());
     fs::rename(root.join("Offline"), &dir).unwrap();
     let invalid = MusicFolder { path: root.join("Missing").to_string_lossy().into(), name: "离线".into() };
-    fs::write(dir.join("two.mp3"), b"id3").unwrap();
+    source_consistency_wave(&dir.join("two.wav"), 660.0);
     assert!(scan_and_store_library_controlled(&state, vec![folder.clone(), invalid], &|| false, &|_| {}).is_err());
     assert_eq!(serde_json::to_value(&before).unwrap(), serde_json::to_value(load_library_snapshot(&state).unwrap()).unwrap());
     scan_and_store_library_controlled(&state, vec![folder.clone()], &|| false, &|_| {}).unwrap();
     assert_eq!(load_library_snapshot(&state).unwrap().track_activity[&id].play_count, 7);
     fs::remove_file(&file).unwrap();
-    fs::remove_file(dir.join("two.mp3")).unwrap();
+    fs::remove_file(dir.join("two.wav")).unwrap();
     let empty = scan_and_store_library_controlled(&state, vec![folder], &|| false, &|_| {}).unwrap();
     assert!(empty.tracks.is_empty(), "a successfully scanned empty directory is authoritative");
   }

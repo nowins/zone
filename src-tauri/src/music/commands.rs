@@ -45,7 +45,7 @@ pub(crate) async fn music_import_legacy_player_state(
 #[serde(untagged)]
 pub(crate) enum ScanReply {
   Full(MusicScanWriteResult),
-  Unchanged { #[serde(rename = "libraryRevision")] library_revision: i64, parsed: usize },
+  Unchanged { #[serde(rename = "libraryRevision")] library_revision: i64, parsed: usize, unavailable: usize },
 }
 
 #[tauri::command]
@@ -72,7 +72,7 @@ pub(crate) async fn music_scan_library(
     // A cover's bytes can change without changing the path in the library.
     if known_revision == Some(result.library_revision)
       && !paths.iter().any(|path| crate::library::is_folder_cover(std::path::Path::new(path))) {
-      return Ok(ScanReply::Unchanged { library_revision: result.library_revision, parsed: result.parsed });
+      return Ok(ScanReply::Unchanged { library_revision: result.library_revision, parsed: result.parsed, unavailable: result.unavailable });
     }
     Ok(ScanReply::Full(result))
   })

@@ -340,3 +340,58 @@ fn restore_preserves_historical_offline_track_id_and_refuses_reapplication() {
   assert_eq!(second.payload.tables, after.payload.tables);
   assert_eq!(second.payload.settings, after.payload.settings);
 }
+#[test]
+fn incomplete_audio_backup_v1_keeps_original_columns_and_user_data_through_rescan() {
+  use crate::music::{scan_and_store_library_controlled, open_music_db};
+  let (root,source)=fresh("incomplete-v1");
+  let dir=root.join("media");
+  fs::create_dir(&dir).unwrap();
+  let audio=dir.join("track.wav");
+  let full=wav(&audio);
+  let folders=vec![crate::library::MusicFolder { path:dir.to_string_lossy().into_owned(), name:"Music".into() }];
+  let scan = |state| scan_and_store_library_controlled(state,folders.clone(),&||false,&|_|{}).unwrap();
+  let id=scan(&source).tracks[0].id.clone();
+  let db=open_music_db(&source).unwrap();
+  db.execute("INSERT INTO music_playlist_items(playlist_id,track_id,position,added_at) VALUES('favorites',?1,0,1)",[&id]).unwrap();
+  db.execute("INSERT INTO music_track_stats(track_id,play_count,updated_at) VALUES(?1,8,1)",[&id]).unwrap();
+  let before=capture_backup(&source,BTreeMap::new()).unwrap();
+  fs::write(&audio,&full[..100]).unwrap();
+  let unavailable=scan(&source);
+  assert!(unavailable.tracks.is_empty());
+  let backup=capture_backup(&source,BTreeMap::new()).unwrap();
+  let expected=["id","path","file_name","folder_path","extension","title","artist","album","album_artist","track_number","disc_number","year","duration_seconds","genres_json","cover_path","file_mtime_ms","file_size","added_at","missing","scanned_at","raw_tags_json"];
+  // Preserve the existing exact order; folder_path follows path in V1.
+  let mut expected=expected;
+  expected.swap(2,3);
+  assert_eq!(backup.payload.tables["music_tracks"].columns,expected);
+  assert_eq!(backup.payload.tables,before.payload.tables,"scan observations are not backup user data");
+  assert!(restore_empty_backup(&source,&backup).is_err(),"non-empty source must never be overwritten");
+  assert_eq!(capture_backup(&source,BTreeMap::new()).unwrap().payload.tables,backup.payload.tables);
+  let (target_root,target)=fresh("incomplete-v1-restored");
+  restore_empty_backup(&target,&backup).unwrap();
+  let reopened=MusicState::initialize_at(&target_root).unwrap();
+  assert!(scan(&reopened).tracks.is_empty(),"do not activate restored media without successful availability check");
+  let after_bad=capture_backup(&reopened,BTreeMap::new()).unwrap();
+  assert_eq!(after_bad.payload.tables,backup.payload.tables);
+  fs::write(&audio,&full).unwrap();
+  assert_eq!(scan(&reopened).tracks[0].id,id);
+  let restored=load_library_snapshot(&reopened).unwrap();
+  assert_eq!(restored.track_activity[&id].play_count,8);
+  assert!(restored.playlists.iter().any(|p|p.id=="favorites"&&p.track_ids.contains(&id)));
+  let recaptured=capture_backup(&reopened,BTreeMap::new()).unwrap();
+  for name in TABLES.iter().filter(|name| !matches!(**name,"music_tracks"|"music_folders")) {
+    assert_eq!(recaptured.payload.tables[*name],backup.payload.tables[*name]);
+  }
+}
+
+#[test]
+#[ignore = "requires previous-version isolated QA backup at ZONE_MUSIC_V1_COMPAT_FIXTURE"]
+fn incomplete_audio_historical_backup_v1_real_artifact_validates_without_mutation() {
+  let path=PathBuf::from(std::env::var_os("ZONE_MUSIC_V1_COMPAT_FIXTURE").expect("old V1 backup fixture"));
+  let bytes=fs::read(&path).unwrap();
+  let backup=read_backup(&path).unwrap();
+  validate_backup(&backup).unwrap();
+  assert_eq!(backup.version,1);
+  assert!(!backup.payload.tables["music_tracks"].columns.contains(&"unavailable".into()));
+  assert_eq!(fs::read(&path).unwrap(),bytes);
+}

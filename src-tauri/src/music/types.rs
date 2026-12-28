@@ -191,6 +191,7 @@ pub(crate) struct MusicScanWriteResult {
   pub folders: Vec<String>,
   pub tracks: Vec<Track>,
   pub skipped: usize,
+  pub unavailable: usize,
   pub parsed: usize,
   pub library_revision: i64,
 }
