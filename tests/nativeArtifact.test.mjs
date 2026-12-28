@@ -6,6 +6,7 @@ import { dirname } from 'node:path';
 import { resolve, join } from 'node:path';
 import { hash, validateArtifact, verifyShellIsolation, writeWave, within } from './native/artifactSupport.mjs';
 import { resourceSummary } from './native/foreground.mjs';
+import { writeSmartDjWave } from './native/musicSmartDjContext.mjs';
 
 test('foreground counters measure one core over a fixed process tree and keep GPU and private memory separate', () => {
   const rows = [3,1,5,2].map((size,i) => ({pids:[1,2],time:i*2000,cpuSeconds:i*.25,
@@ -79,6 +80,31 @@ test('generated audio fixture has a real bounded PCM WAV payload', async () => {
   assert.equal(bytes.readUInt32LE(4), bytes.length - 8);
   assert.equal(bytes.readUInt32LE(40), 22050 * 2 * 2);
   assert.notEqual(bytes.readInt16LE(46), 0);
+});
+
+test('SmartDJ fixture preserves PCM and includes correctly padded RIFF INFO metadata', async () => {
+  const parent=resolve('.tmp/ci-artifact-guard');await mkdir(parent,{recursive:true});
+  const root=await mkdtemp(join(parent,'smartdj-'));
+  const plain=join(root,'plain.wav'),tagged=join(root,'B.wav');
+  await writeWave(plain,{seconds:1});
+  const digest=await writeSmartDjWave(tagged,{seconds:1});
+  const before=await readFile(plain),after=await readFile(tagged);
+  assert.equal(hash(after),digest);
+  assert.equal(after.readUInt32LE(4),after.length-8);
+  assert.deepEqual(after.subarray(8,before.length),before.subarray(8),'PCM and format are unchanged');
+  const listOffset=before.length;
+  assert.equal(after.toString('ascii',listOffset,listOffset+4),'LIST');
+  assert.equal(after.toString('ascii',listOffset+8,listOffset+12),'INFO');
+  const end=listOffset+8+after.readUInt32LE(listOffset+4);
+  assert.equal(end,after.length);
+  const tags={};
+  for(let offset=listOffset+12;offset<end;){
+    const id=after.toString('ascii',offset,offset+4),size=after.readUInt32LE(offset+4);
+    assert.equal(after[offset+8+size-1],0);
+    tags[id]=after.toString('ascii',offset+8,offset+8+size-1);
+    offset+=8+size+size%2;
+  }
+  assert.deepEqual(tags,{INAM:'B',IART:'Artist B',IPRD:'Album B',IGNR:'Rock'});
 });
 
 test('version command updates and validates the tracked lock entry with LF and CRLF', async () => {
