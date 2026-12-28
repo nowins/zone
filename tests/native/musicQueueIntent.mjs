@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { writeFile } from 'node:fs/promises';
+import { appendFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -9,12 +9,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 // WebDriver pointer/click actions, never a synthetic React event or queue IPC.
 export async function checkMusicQueueIntent(context) {
   const { report, dataDirectory, media, paths, originalHashes, command, script,
-    asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot } = context;
+    asynchronous, invoke, click, clickText, launch, closeNormally, assertOfflineFixture, until, screenshot } = context;
   const snapshot = () => invoke('music_get_library_snapshot');
   const nativeStatus = () => invoke('music_transport_status');
   const result = { ok: false, fixture: { hashes: originalHashes, durationSeconds: [30,31,32,33,34,35,36,37] },
     cases: [], boundaries: [
-      'Seeded starting session and music import through production persistence/scan commands, not the Settings folder picker.',
+      'Music import uses the production scan command. Independent starting sessions are synthetic fixture writes only after actual app/browser exit and exact isolated SQLite ownership proof; every tested operation is an actual UI action.',
       'No system audio-volume change; initial application volume 0.0001. No audible-output claim.',
       'Unseeded production shuffle; assertions use the displayed order observed at runtime, not a debug random seed.',
       'Full duplicate-position identity and cold-restart shuffled permutation are intentionally not claimed; focused hook regression covers unavailable cursor.'
@@ -80,27 +80,47 @@ export async function checkMusicQueueIntent(context) {
     }, name + ' native transport ' + playing);
   }
   async function seed(queue, active) {
-    // The previous app may still be persisting its live bookmark on close.
-    // Normalize live shuffle via the real control before injecting an
-    // independent paused fixture, rather than race an old true value.
-    const shuffleWasOn = await script(() => document.querySelector('.zune-controls button[title="随机播放"]')?.getAttribute('aria-pressed'));
-    if (shuffleWasOn === 'true') {
-      await shuffle();
-      await until(async () => (await snapshot()).playback.shuffle === false && sql().state?.shuffle === 0,
-        'live shuffle disabled in native SQLite before reseeding');
-    }
-    await delay(1100);
-    await invoke('music_save_playback_state',{playback:{activeTrackId:ids[active],queue:[...queue].map(n=>ids[n]),
-      positionSeconds:1,playHistory:[],shuffle:false,repeat:'off',volume:0.0001,selectedPlaylistId:'favorites'}});
-    await closeNormally(); await launch();
-    const restored = await until(async () => {
-      const s = await snapshot(); return title(s.playback.activeTrackId) === active ? s : null;
-    }, 'fixture bookmark restored');
-    assert.deepEqual(labels(restored.playback.queue), [...queue], 'fixture order must be restored before any user action');
-    assert.equal(restored.playback.shuffle, false, 'fixture must reopen with shuffle off');
-    assert.equal(restored.playback.repeat, 'off', 'fixture must reopen with repeat off');
-    assert.equal(sql().state?.shuffle, 0, 'real SQLite must agree with the fixture shuffle state');
-    assert.ok(restored.playback.volume <= 0.001, 'isolated application volume set before any transport action');
+    // Close before placing an independent synthetic scenario in the exact
+    // test DB. A live UI's final bookmark write could supersede an IPC seed.
+    await closeNormally();
+    await assertOfflineFixture();
+    const db = new DatabaseSync(join(dataDirectory,'zone.sqlite'));
+    try {
+      db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000; BEGIN IMMEDIATE');
+      const actual = db.prepare('SELECT id,path FROM music_tracks ORDER BY path').all();
+      assert.deepEqual(actual.map(t=>t.path).sort(),[...paths].sort(),'isolated DB contains only generated fixture tracks');
+      assert.deepEqual(actual.map(t=>t.id).sort(),Object.values(ids).sort(),'isolated fixture IDs match the production scan');
+      const readSeed = () => ({
+        queue: labels(db.prepare('SELECT track_id FROM music_queue_items ORDER BY position').all().map(r=>r.track_id)),
+        history: labels(db.prepare('SELECT track_id FROM music_play_history ORDER BY position').all().map(r=>r.track_id)),
+        state: db.prepare('SELECT active_track_id,position_ms,shuffle,repeat_mode,volume FROM music_playback_state WHERE id=1').get()??null
+      });
+      const before=readSeed(), now=Date.now();
+      db.exec('DELETE FROM music_queue_items; DELETE FROM music_play_history;');
+      const insert=db.prepare('INSERT INTO music_queue_items(position,track_id,added_at) VALUES(?,?,?)');
+      [...queue].forEach((name,index)=>insert.run(index,ids[name],now));
+      db.prepare(`INSERT INTO music_playback_state(id,active_track_id,position_ms,shuffle,repeat_mode,volume,updated_at)
+        VALUES(1,?,1000,0,'off',0.0001,?) ON CONFLICT(id) DO UPDATE SET active_track_id=excluded.active_track_id,
+        position_ms=excluded.position_ms,shuffle=excluded.shuffle,repeat_mode=excluded.repeat_mode,volume=excluded.volume,updated_at=excluded.updated_at`).run(ids[active],now);
+      db.prepare(`INSERT INTO app_settings(key,value_json,updated_at) VALUES('music.selected_playlist_id',?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`).run(JSON.stringify('favorites'),now);
+      const after=readSeed();
+      assert.deepEqual(after.queue,[...queue]);assert.equal(after.state.active_track_id,ids[active]);assert.equal(after.state.shuffle,0);
+      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+      db.exec('COMMIT');
+      await appendFile(join(report,'queue-fixture-initialization.jsonl'),JSON.stringify({at:new Date().toISOString(),
+        path:join(dataDirectory,'zone.sqlite'),fixturePaths:paths,before,after})+'\n');
+    } catch(error) {try{db.exec('ROLLBACK');}catch{} throw error;} finally {db.close();}
+    await launch();
+    const restored=await until(async()=>{
+      const s=await snapshot();return title(s.playback.activeTrackId)===active?s:null;
+    },'fixture bookmark restored');
+    assert.deepEqual(labels(restored.playback.queue),[...queue],'fixture order must be restored before any user action');
+    assert.equal(restored.playback.shuffle,false,'fixture must reopen with shuffle off');
+    assert.equal(restored.playback.repeat,'off','fixture must reopen with repeat off');
+    assert.equal(sql().state?.shuffle,0,'real SQLite must agree with the fixture shuffle state');
+    assert.equal(sql().state?.active_track_id,ids[active]);
+    assert.ok(restored.playback.volume<=0.001,'isolated application volume before any transport action');
     await waitActive(active,false);
   }
   async function songs() {

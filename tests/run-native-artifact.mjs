@@ -118,6 +118,33 @@ function ownedProcesses() {
   const value = result.stdout.trim() ? JSON.parse(result.stdout) : [];
   return Array.isArray(value) ? value : [value];
 }
+async function assertOfflineFixture() {
+  assert.equal(session, undefined, 'Fixture write requires an ended WebDriver session.');
+  // The driver server may stay idle within this one test run. No application
+  // or browser using this run's isolated profile may survive into the write.
+  await until(() => {
+    const result = spawnSync('powershell.exe', ['-NoProfile','-Command', `
+      $data=(Resolve-Path -LiteralPath $env:ZONE_CI_FIXTURE_DATA).Path
+      $db=(Resolve-Path -LiteralPath (Join-Path $data 'zone.sqlite')).Path
+      $appData=(Resolve-Path -LiteralPath $env:APPDATA).Path
+      if($data -ne (Join-Path $appData $env:ZONE_CI_FIXTURE_ID) -or
+        $db -ne (Join-Path $data 'zone.sqlite') -or
+        ((Get-Item -LiteralPath $data).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ((Get-Item -LiteralPath $db).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected fixture path' }
+      $hosts=@(Get-CimInstance Win32_Process | Where-Object {
+        ($_.Name -eq 'zone-player.exe' -and $_.ExecutablePath -eq $env:ZONE_CI_TEST_APP) -or
+        ($_.Name -eq 'msedgewebview2.exe' -and $_.CommandLine -like ('*'+$env:ZONE_CI_FIXTURE_PROFILE+'*'))
+      })
+      if($hosts.Count -ne 0){exit 3}; Write-Output $db
+    `], {windowsHide:true,encoding:'utf8',timeout:15000,env:{...process.env,
+      ZONE_CI_TEST_APP:executable,ZONE_CI_FIXTURE_DATA:dataDirectory,ZONE_CI_FIXTURE_ID:manifest.identifier,
+      ZONE_CI_FIXTURE_PROFILE:join(report,'webview-profile')}});
+    if(result.status===3)return false;
+    assert.equal(result.status,0,'Offline fixture ownership proof: '+result.stderr);
+    assert.equal(resolve(result.stdout.trim()),resolve(dataDirectory,'zone.sqlite'));
+    return true;
+  },'isolated Zone and WebView2 fixture hosts exited');
+}
 async function launch() {
   const created = await request('POST', '/session', { capabilities: { alwaysMatch: { browserName: 'webview2',
     'ms:edgeOptions': { binary: executable, webviewOptions: { userDataFolder: join(report, 'webview-profile') } } } } });
@@ -157,7 +184,7 @@ try {
   await screenshot('01-empty');
   if (queueIntent) {
     const { checkMusicQueueIntent } = await import('./native/musicQueueIntent.mjs');
-    outcome.musicQueueIntent = await checkMusicQueueIntent({ report, dataDirectory, media, paths, originalHashes, command, script, asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot });
+    outcome.musicQueueIntent = await checkMusicQueueIntent({ report, dataDirectory, media, paths, originalHashes, command, script, asynchronous, invoke, click, clickText, launch, closeNormally, assertOfflineFixture, until, screenshot });
     await closeNormally();
     for (let i = 0; i < paths.length; i++) assert.equal(hash(await readFile(paths[i])), originalHashes[i], 'Source audio must remain unchanged.');
     outcome.coverage.musicQueueIntent = outcome.musicQueueIntent.ok;
