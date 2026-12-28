@@ -80,6 +80,15 @@ export async function checkMusicQueueIntent(context) {
     }, name + ' native transport ' + playing);
   }
   async function seed(queue, active) {
+    // The previous app may still be persisting its live bookmark on close.
+    // Normalize live shuffle via the real control before injecting an
+    // independent paused fixture, rather than race an old true value.
+    const shuffleWasOn = await script(() => document.querySelector('.zune-controls button[title="随机播放"]')?.getAttribute('aria-pressed'));
+    if (shuffleWasOn === 'true') {
+      await shuffle();
+      await until(async () => (await snapshot()).playback.shuffle === false && sql().state?.shuffle === 0,
+        'live shuffle disabled in native SQLite before reseeding');
+    }
     await delay(1100);
     await invoke('music_save_playback_state',{playback:{activeTrackId:ids[active],queue:[...queue].map(n=>ids[n]),
       positionSeconds:1,playHistory:[],shuffle:false,repeat:'off',volume:0.0001,selectedPlaylistId:'favorites'}});
@@ -88,6 +97,9 @@ export async function checkMusicQueueIntent(context) {
       const s = await snapshot(); return title(s.playback.activeTrackId) === active ? s : null;
     }, 'fixture bookmark restored');
     assert.deepEqual(labels(restored.playback.queue), [...queue], 'fixture order must be restored before any user action');
+    assert.equal(restored.playback.shuffle, false, 'fixture must reopen with shuffle off');
+    assert.equal(restored.playback.repeat, 'off', 'fixture must reopen with repeat off');
+    assert.equal(sql().state?.shuffle, 0, 'real SQLite must agree with the fixture shuffle state');
     assert.ok(restored.playback.volume <= 0.001, 'isolated application volume set before any transport action');
     await waitActive(active,false);
   }
@@ -163,9 +175,12 @@ export async function checkMusicQueueIntent(context) {
     assert.deepEqual(r.db.queue,added.db.queue);
     assert.equal(r.toast,'队列未改变');
   });
+  // Independent anchor: the old duplicate operation may already have moved B
+  // to the front. Do not let that earlier defect mask the current-item case.
+  await seed('ABCDEF','B');
   await menu('B',next);
   await observe('current-next-noop',r=>{
-    assert.deepEqual(r.db.queue,added.db.queue, 'current item must not be moved to queue front');
+    assert.deepEqual(r.db.queue,[...'ABCDEF'], 'current item must not be moved to queue front');
     assert.equal(r.toast,'队列未改变');
   });
   // Fresh independent fixture prevents the old tail failure cascading into the
