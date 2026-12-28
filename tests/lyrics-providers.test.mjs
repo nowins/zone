@@ -8,7 +8,7 @@ import {
   scoreLyricsCandidate,
   selectDiverseLyricsCandidates,
 } from "../.tmp/visualizer-tests/utils/lyricsProviders.js";
-import { parseAmllTtmlIndex } from "../.tmp/visualizer-tests/utils/amllTtml.js";
+import { matchAmllIndex, parseAmllTtmlIndex } from "../.tmp/visualizer-tests/utils/amllTtml.js";
 
 const query = {
   title: "The Chain",
@@ -114,6 +114,57 @@ test("AMLL JSONL index parsing keeps safe searchable metadata", () => {
     album: "Idol",
     neteaseId: "2048982668",
   }]);
+});
+
+test("AMLL projected fields and raw JSONL share validation and display semantics", () => {
+  const row = {
+    rawLyricFile: "001.ttml", title: "  歌名 ", artists: ["甲", "", " 乙 "], album: "  ", neteaseId: " 42 ",
+  };
+  const raw = JSON.stringify({ rawLyricFile: row.rawLyricFile, metadata: [
+    ["album", ["old"]], ["album", [row.album]], ["album", "invalid"], ["musicName", [0, row.title]],
+    ["artists", [false, ...row.artists]], ["ncmMusicId", [row.neteaseId]], ["ignored", ["other"]],
+  ] });
+  const expected = [{ rawLyricFile: "001.ttml", title: "歌名", artist: "甲 / 乙", album: undefined, neteaseId: "42" }];
+  assert.deepEqual(parseAmllTtmlIndex("\uFEFF" + raw + "\r\nnull\n{}"), expected);
+  assert.deepEqual(parseAmllTtmlIndex([row, { ...row, rawLyricFile: "../outside.ttml" },
+    { ...row, title: null }, { ...row, artists: [" "] }]), expected);
+});
+
+test("AMLL early rejection preserves exhaustive scores, duplicate versions and the top four", () => {
+  const titles = ["信号", "信號", "信号 (Live)", "◯", "Signal", "Signal A", "Signal B", "Ｓｉｇｎａｌ", "123"];
+  const artists = ["Artist", "Artist / Duo", "艺人"];
+  const rows = titles.flatMap(title => artists.flatMap(artist => [undefined, "Set", "Other"].flatMap(album =>
+    ["a", "b"].map(version => ({ title, artist, album, rawLyricFile: version + ".ttml" })))));
+  for (let i = 0; i < rows.length; i++) rows[i].rawLyricFile = String(i).padStart(4, "0") + rows[i].rawLyricFile;
+  rows.push({ ...rows[0], neteaseId: "123", rawLyricFile: "0000c.ttml" });
+  const ordered = [...rows].sort((a, b) => b.rawLyricFile.localeCompare(a.rawLyricFile));
+  for (const title of titles) {
+    for (const album of [undefined, "Set"]) {
+      const q = { title, artist: "Artist", album };
+      const seen = new Set();
+      const all = ordered.filter(entry => {
+        const key = [entry.title, entry.artist, entry.album ?? "", entry.neteaseId ?? ""].join("\0");
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      }).map(entry => ({ entry, score: scoreLyricsCandidate(q, entry) }))
+        .sort((a, b) => b.score.total - a.score.total || b.entry.rawLyricFile.localeCompare(a.entry.rawLyricFile));
+      for (const threshold of [0, 55, 72, 100]) {
+        assert.deepEqual(matchAmllIndex(rows, q, threshold), all.filter(x => x.score.total >= threshold).slice(0, 4));
+      }
+    }
+  }
+});
+
+test("AMLL skips artist and album scoring only for mathematically unreachable rows", () => {
+  let reads = 0;
+  const impossible = { title: "zzzzzzzz", get artist() { reads++; return "Artist"; }, album: "Set", rawLyricFile: "1.ttml" };
+  const q = { title: "aaaaaaaa", artist: "Artist", album: "Set" };
+  assert.deepEqual(matchAmllIndex([impossible], q, 55), []);
+  assert.equal(reads, 0);
+  const borderline = { title: "axxxxxxxxx", artist: "Artist", album: "Set", rawLyricFile: "2.ttml" };
+  const rounded = scoreLyricsCandidate(q, borderline);
+  assert.deepEqual(matchAmllIndex([borderline], q, rounded.total)[0].score, rounded);
 });
 
 test("QQ provider keeps a legacy search fallback for internal API failures", () => {

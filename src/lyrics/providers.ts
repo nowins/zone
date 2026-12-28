@@ -18,7 +18,7 @@ import {
   type LyricsProviderTaskOutcome,
   type LyricsProviderSearchStrategy,
 } from "../utils/lyricsProviderSearch";
-import { parseAmllTtmlIndex, type AmllTtmlIndexEntry } from "../utils/amllTtml";
+import { matchAmllIndex, parseAmllTtmlIndex, type AmllIndexResponse, type AmllTtmlIndexEntry } from "../utils/amllTtml";
 import { rememberAmllLookup, resumedAmllIndex } from "./amllResume";
 import {
   extractQrcLyricContent,
@@ -140,35 +140,21 @@ const amllTtmlProvider: LyricsProviderDefinition = {
     await enforceRateLimit("amll-ttml-db", 1_500, signal);
     const resumed = amllIndexCache ? undefined : resumedAmllIndex(query);
     const index = resumed ?? await loadAmllIndex(signal, timeoutMs);
-    const seen = new Set<string>();
-    const matches = [...index]
-      .sort((left, right) => right.rawLyricFile.localeCompare(left.rawLyricFile))
-      .map((entry): LyricsCandidate | null => {
-        const identity = [entry.title, entry.artist, entry.album ?? "", entry.neteaseId ?? ""].join("\u0000");
-        if (seen.has(identity)) return null;
-        seen.add(identity);
-        const candidateBase = {
-          id: `amll-ttml-db:${entry.rawLyricFile}`,
-          providerId: "amll-ttml-db",
-          providerName: "AMLL TTML DB",
-          title: entry.title,
-          artist: entry.artist,
-          album: entry.album,
-          duration: undefined,
-          instrumental: false,
-          formatHint: "ttml" as const,
-          content: "",
-          reference: `https://github.com/amll-dev/amll-ttml-db/blob/main/raw-lyrics/${entry.rawLyricFile}`,
-        };
-        return {
-          ...candidateBase,
-          score: scoreLyricsCandidate(query, candidateBase),
-        };
-      })
-      .filter((candidate): candidate is LyricsCandidate => candidate !== null)
-      .sort((left, right) => right.score.total - left.score.total || right.id.localeCompare(left.id))
-      .filter((candidate) => candidate.score.total >= AMLL_MANUAL_MATCH_THRESHOLD)
-      .slice(0, 4);
+    const matches = matchAmllIndex(index, query, AMLL_MANUAL_MATCH_THRESHOLD)
+      .map(({ entry, score }): LyricsCandidate => ({
+        id: `amll-ttml-db:${entry.rawLyricFile}`,
+        providerId: "amll-ttml-db",
+        providerName: "AMLL TTML DB",
+        title: entry.title,
+        artist: entry.artist,
+        album: entry.album,
+        duration: undefined,
+        instrumental: false,
+        formatHint: "ttml",
+        content: "",
+        reference: `https://github.com/amll-dev/amll-ttml-db/blob/main/raw-lyrics/${entry.rawLyricFile}`,
+        score,
+      }));
     if (!resumed && !signal.aborted) rememberAmllLookup(query, index, matches);
 
     const lyricTargets = (matches[0]?.score.total ?? 0) >= DEFAULT_LYRICS_MATCH_THRESHOLD
@@ -603,14 +589,16 @@ async function requestProviderText(
   signal: AbortSignal,
   body?: string,
 ) {
-  return raceWithAbort(invokeProviderText(providerId, url, timeoutMs, body), signal);
+  const reply = await raceWithAbort(invokeProvider(providerId, url, timeoutMs, body), signal);
+  if (typeof reply !== "string") throw new Error("在线歌词来源返回了无法识别的数据");
+  return reply;
 }
 
-function invokeProviderText(providerId: string, url: string, timeoutMs: number, body?: string) {
+function invokeProvider(providerId: string, url: string, timeoutMs: number, body?: string) {
   if (import.meta.env.DEV) {
     console.info("[lyrics] provider request", { provider: providerId, timeoutMs });
   }
-  return invoke<string>("request_lyrics_provider", { providerId, url, timeoutMs, body: body ?? null });
+  return invoke<AmllIndexResponse>("request_lyrics_provider", { providerId, url, timeoutMs, body: body ?? null });
 }
 
 async function decodeQqLyricsPart(value: string, signal: AbortSignal) {
@@ -624,7 +612,7 @@ async function decodeQqLyricsPart(value: string, signal: AbortSignal) {
 async function loadAmllIndex(signal: AbortSignal, timeoutMs: number) {
   if (amllIndexCache) return amllIndexCache;
   if (!amllIndexRequest) {
-    amllIndexRequest = invokeProviderText("amll-ttml-db", AMLL_INDEX_URL, timeoutMs)
+    amllIndexRequest = invokeProvider("amll-ttml-db", AMLL_INDEX_URL, timeoutMs)
       .then((content) => {
         const entries = parseAmllTtmlIndex(content);
         if (entries.length === 0) throw new Error("AMLL TTML DB 索引无法解析");
@@ -637,10 +625,7 @@ async function loadAmllIndex(signal: AbortSignal, timeoutMs: number) {
         }
         return entries;
       })
-      .catch((error) => {
-        amllIndexRequest = null;
-        throw error;
-      });
+      .finally(() => { amllIndexRequest = null; });
   }
   return raceWithAbort(amllIndexRequest, signal);
 }

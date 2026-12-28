@@ -105,7 +105,7 @@
 - `src-tauri/src/diagnostics.rs` 与 `src/utils/diagnostics.ts`：本地诊断和保存对话框导出。
 - `src-tauri/src/library.rs`：曲库扫描与目录监听。命令 `select_music_folder`、`watch_music_folders`；底层扫描 helper 供 `music_scan_library` 调用；`LibraryWatcherState`、`MusicFolder`/`Track`/`ScanResult`/`LibraryFilesChanged`、`is_supported_audio`、`track_from_path`、封面提取与缓存（内嵌封面写入缓存目录）、GBK 乱码修复族、`stable_track_id`。
 - `src-tauri/src/lyrics.rs`：本地歌词。命令 `select_lyrics_file`、`export_lyrics_file`（`LYRICS_EXPORT_CONTENT_LIMIT` + 保存对话框写文件）、`load_local_lyrics`；内嵌标签歌词、同目录 sidecar 歌词（`.ttml` → `.lrc` → `.txt`，文件名和扩展名大小写不敏感）、UTF-16/GBK 解码修复。
-- `src-tauri/src/lyrics_provider.rs`：在线歌词中转。命令 `request_lyrics_provider`（白名单校验、超时钳制、响应上限、网关重试）与 `decrypt_qrc_lyrics`，以及全部 provider URL/请求体校验 helper。
+- `src-tauri/src/lyrics_provider.rs`：在线歌词中转。AMLL 索引由独立的 `lyrics_provider/amll.rs` 提取检索字段，返回结构见[歌词专题](lyrics.md)。命令 `request_lyrics_provider`（白名单校验、超时钳制、响应上限、网关重试）与 `decrypt_qrc_lyrics`，以及全部 provider URL/请求体校验 helper。
 - `src-tauri/playback/` 是独立的 Rust 库，负责解码、设备输出、按需频谱、音乐队列与收听策略。可选 `transport` 模块串行处理设备事件和控制请求，`transport/connection.rs` 管理订阅与托盘快照。宿主实现 `Storage`，不向核心传窗口、数据库连接或桌面运行时对象。`src-tauri/src/playback.rs` 适配 Tauri IPC 和任务调度，`playback/store.rs` 实现本地曲目授权及异步写库，`playback/spectrum.rs` 管理 WebView2 只读显示缓冲。协议和验证见[播放专题](playback-visuals.md)。
 - `src-tauri/src/audio_protocol.rs`：`zone-audio` 自定义协议（`serve_audio_protocol`）：CORS 安全的本地音频播放与 Web Audio 分析，含字节范围（`Accept-Ranges`/`Content-Range`）与正确的音频 content type。
 - 上述 Rust 模块各自内带 `#[cfg(test)]` 单元测试。
