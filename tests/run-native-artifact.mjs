@@ -9,6 +9,8 @@ import { hash, validateArtifact, verifyShellIsolation, writeWave } from './nativ
 if (process.platform !== 'win32') throw Error('Native artifact smoke requires a Windows desktop and WebView2.');
 const root = resolve(import.meta.dirname, '..');
 const assetLifecycle = process.argv.includes('--asset-lifecycle');
+const queueIntent = process.argv.includes('--queue-intent');
+if (queueIntent && ['--asset-lifecycle', '--incomplete-audio', '--resources', '--faults', '--handoff', '--journey', '--baselines', '--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Queue intent uses an independent fixture and isolated profile.');
 const incompleteAudio = process.argv.includes('--incomplete-audio');
 if (incompleteAudio && !assetLifecycle) throw Error('Use --incomplete-audio with --asset-lifecycle.');
 if (assetLifecycle && ['--resources', '--faults', '--handoff', '--journey', '--baselines', '--mosaic'].some(flag => process.argv.includes(flag))) {
@@ -19,7 +21,7 @@ const suppliedManifest = argument('manifest', undefined);
 const manifestPath = suppliedManifest ?? JSON.parse(await readFile(join(root, '.tmp/ci-native/latest.json'), 'utf8')).manifest;
 const { manifest, executable } = await validateArtifact(resolve(manifestPath));
 const report = resolve(argument('report', join(dirname(dirname(executable)), 'smoke')));
-if (assetLifecycle && existsSync(report)) throw Error('Asset lifecycle requires a fresh report directory.');
+if ((assetLifecycle || queueIntent) && existsSync(report)) throw Error('This scenario requires a fresh report directory.');
 await mkdir(report, { recursive: true });
 const driverPath = resolve(argument('driver', join(root, '.tmp/ci-tools/msedgedriver.exe')));
 if (!existsSync(driverPath)) throw Error('Run scripts/ci/setup-webdriver.ps1 first.');
@@ -40,8 +42,8 @@ const media = join(report, 'media');
 await mkdir(media);
 const child = join(media, 'Child');
 if (assetLifecycle) await mkdir(child);
-const paths = [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
-const originalHashes = await Promise.all(paths.map((path, i) => writeWave(path, assetLifecycle ? { seconds: 30 + i } : {})));
+const paths = queueIntent ? [...'ABCDEFGH'].map(name => join(media, name + '.wav')) : [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
+const originalHashes = await Promise.all(paths.map((path, i) => writeWave(path, (assetLifecycle || queueIntent) ? { seconds: 30 + i } : {})));
 const server = createServer();
 await new Promise(yes => server.listen(0, '127.0.0.1', yes));
 const port = server.address().port;
@@ -57,7 +59,7 @@ driver.on('error', error => { driverError = error; });
 let session;
 let mayOwnAssetProcess = false;
 const steps = [];
-const assetDeadline = assetLifecycle ? Date.now() + 12 * 60_000 : Infinity;
+const assetDeadline = (assetLifecycle || queueIntent) ? Date.now() + 12 * 60_000 : Infinity;
 const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.executableSha256, identifier: manifest.identifier,
   startedAt: new Date().toISOString(), ok: false, steps,
   coverage: { core: false, sqliteLock: false, unavailableSource: false, shellIsolation: false },
@@ -66,7 +68,7 @@ const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.exec
 async function record(name, details = {}) { steps.push({ name, at: new Date().toISOString(), ...details }); console.log(name); }
 async function request(method, path, body, timeout = 90000) {
   if (driverError) throw driverError;
-  if (method !== 'DELETE' && assetLifecycle) {
+  if (method !== 'DELETE' && (assetLifecycle || queueIntent)) {
     const remaining = assetDeadline - Date.now();
     if (remaining <= 0) throw Error('Asset lifecycle exceeded its 12-minute deadline.');
     timeout = Math.min(timeout, remaining);
@@ -148,11 +150,20 @@ async function closeNormally() {
 try {
   assert.equal(ownedProcesses().length, 0, 'Refuse an already running artifact.');
   await until(() => request('GET', '/status', undefined, 3000), 'WebDriver ready', 15000);
-  mayOwnAssetProcess = assetLifecycle; // Only after we proved the executable was not running.
+  mayOwnAssetProcess = assetLifecycle || queueIntent; // Only after we proved the executable was not running.
   await launch();
   await record('This build launched with an empty isolated library');
   assert.equal((await invoke('music_get_library_snapshot')).tracks.length, 0);
   await screenshot('01-empty');
+  if (queueIntent) {
+    const { checkMusicQueueIntent } = await import('./native/musicQueueIntent.mjs');
+    outcome.musicQueueIntent = await checkMusicQueueIntent({ report, dataDirectory, media, paths, originalHashes, command, script, asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot });
+    await closeNormally();
+    for (let i = 0; i < paths.length; i++) assert.equal(hash(await readFile(paths[i])), originalHashes[i], 'Source audio must remain unchanged.');
+    outcome.coverage.musicQueueIntent = outcome.musicQueueIntent.ok;
+    assert.ok(outcome.musicQueueIntent.ok, 'Queue intent behavior failed; see music-queue-intent.json for all case observations.');
+    await record('Native queue intent menu, transport and cursor checks passed');
+  } else {
   if (process.argv.includes('--handoff')) {
     const artwork = await script(() => {
       const canvas = document.createElement('canvas');
@@ -328,6 +339,7 @@ try {
       launch, closeNormally, until, screenshot, restoreWindow,
     });
     await record('Native music resource checks passed with a generated library and one minute of playback');
+  }
   }
   outcome.ok = true;
 } catch (error) {
