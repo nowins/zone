@@ -47,7 +47,7 @@ fn apply(state: &MusicState, write: &Write) -> Result<Option<MusicPlaySessionEnd
           source: source(l),
           listened_ms: ms(l.seconds),
           max_progress_ms: ms(l.max_progress),
-          end_position_ms: ms(l.max_progress),
+          end_position_ms: ms(l.position),
           outcome: match outcome {
             Outcome::Completed => "completed",
             Outcome::Skipped => "skipped",
@@ -196,6 +196,7 @@ mod tests {
       duration: 12.,
       seconds: 12.,
       max_progress: 12.,
+      position: 12.,
       restart: false,
     };
     writer.start(&listen).await;

@@ -281,6 +281,7 @@ export default function App() {
     seek,
     handleLoadedMetadata,
     handleAudioPause,
+    handleAudioSeeking,
     handleAudioError,
     handleAudioLoadStart,
     handleAudioWaiting,
@@ -1154,6 +1155,7 @@ export default function App() {
           setIsPlaying(true);
           markPodcastPlaying();
         }}
+        onSeeking={handleAudioSeeking}
         onPause={handleAudioPause}
         onWaiting={handleAudioWaiting}
         onStalled={handleAudioWaiting}

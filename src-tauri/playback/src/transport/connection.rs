@@ -175,7 +175,7 @@ impl<S: Storage> Controller<S> {
                     self.save(true).await;
                 }
             }
-            self.finish(Some(Outcome::Stopped)).await;
+            self.finish(Outcome::Stopped).await;
         }
         self.closed = true;
         self.listener = None;

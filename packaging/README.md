@@ -84,6 +84,8 @@ npm run test:msix:hyperv -- -Config .tmp/msix-hyperv-config/matrix.json -Baselin
 
 在单独的隔离产物上运行 `npm run test:ci:artifact -- --handoff`，为两首合成音频生成渐变封面，按暂停状态恢复。检查默认和最小窗口的键盘焦点、舞台和画布原对象交接、空照片层、退场层隔离、减少动态效果与返回清理。冻结退场动画首帧后，逐像素比较避开独立飞行封面及控制区的墙面中央区域。另在退场结束前重新进入，检查原上下文仍然可用、没有重新链接程序和上传已有封面。截图不作速度基准。结果见 `handoff.json` 与成对截图。光焰另用当前工作区组件、受控时钟及测试频带逐像素对照局部与整面清除，结果见 `glow-frames.json`。
 
+音乐收听证据门禁使用 `node --max-old-space-size=512 tests/run-native-artifact.mjs --listen-evidence --manifest <artifact manifest.json> --report <fresh directory> --driver <msedgedriver.exe>`。独立身份与 85/5/8 秒 WAV，真实窗口播放、暂停、定位、主动下一首、自然 EOF、实际 90% 消费及冷重启，以只读 SQLite 的会话和统计变化为判据，报告 `music-listen-evidence.json` 与同阶段截图。只凭原生媒体时钟和持久化证明统计行为，不代表音频环回、设备恢复或所有格式原生输出已通过。
+
 PR 和每晚 UTC 02:00 的运行增加独立故障 job，在另一台干净 runner 下载前一 job 的准确 artifact ID，再运行同一 exe。故障仅作用于该身份的合成资料：真实 SQLite 写锁使保存失败，检查原状态、未保存提示、释放锁后的界面重试；不可用来源扫描须拒绝并保留曲库与列表。使用 `npm run test:ci:faults` 本地复现，手动运行可选择 faults。定时入口须该工作流先经审查进入默认分支才生效；不测试宿主 ACL、真实磁盘满或任意用户数据库损坏。
 
 本地开发代理可使用项目 [zone-qa 技能](../.agents/skills/zone-qa/SKILL.md) 和 `npm run qa -- --layer plan --base origin/main` 按差异建议选测。`fast`、`artifact`、`faults` 和 `auto` 调用确定性入口，输出 `.tmp/qa/` 的退出码、日志、来源／产物 hash 及通过／失败／未执行矩阵。必要专用层未执行时返回 incomplete；没有“AI 认为通过”的覆盖开关，也不自动接受视觉／性能基线。完整环境前提与停止条件见技能，所有推送／设备／安装动作仍沿用本任务和项目授权。

@@ -188,20 +188,9 @@ pub struct Listen {
     pub restart: bool,
     pub start: f64,
     pub max_progress: f64,
+    pub position: f64,
     pub duration: f64,
     pub seconds: f64,
-}
-
-impl Listen {
-    pub fn replacement(&self) -> Outcome {
-        if self.max_progress < 3.0
-            || (self.duration > 0.0 && self.max_progress >= self.duration * 0.5)
-        {
-            Outcome::Replaced
-        } else {
-            Outcome::Skipped
-        }
-    }
 }
 
 /// Single-writer session state. Each source has a unique key; revisions
@@ -259,7 +248,9 @@ impl Session {
         self.ended = false;
         self.position = state.position;
         self.playing = true;
-        if self.listen.is_some() {
+        if let Some(listen) = self.listen.as_mut() {
+            listen.position = state.position;
+            listen.max_progress = listen.max_progress.max(state.position);
             return false;
         }
         if self.history.first() != Some(&state.id) {
@@ -273,6 +264,7 @@ impl Session {
             restart,
             start: state.position,
             max_progress: state.position,
+            position: state.position,
             duration: state.duration,
             seconds: 0.,
         });
@@ -299,6 +291,7 @@ impl Session {
         self.position = s.position;
         self.playing = s.playing;
         listen.max_progress = listen.max_progress.max(s.position);
+        listen.position = s.position;
         listen.duration = s.duration;
         true
     }

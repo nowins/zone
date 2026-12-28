@@ -1170,72 +1170,51 @@ pub(crate) fn clear_library(state: &MusicState) -> Result<(), String> {
 fn classify_session_outcome(
   outcome: &str,
   listened_ms: i64,
-  max_progress_ms: i64,
+  _max_progress_ms: i64,
   duration_ms: Option<i64>,
 ) -> (String, bool, bool, bool) {
   let duration = duration_ms.unwrap_or(0).max(0);
-  let progress = max_progress_ms.max(0);
   let listened = listened_ms.max(0);
-
-  // Effective play: listened beyond max(3s, 1% duration).
-  let effective_threshold = if duration > 0 {
-    (duration / 100).max(3_000)
-  } else {
-    3_000
-  };
-  // Complete: natural completed, or progress/listen reaches 90%.
+  // Keep the existing duration-relative 3s/1%, 90% and 15s/20% thresholds.
+  // Actual consumed media is the evidence; max reached and terminal position
+  // may have changed by a seek and are never consumption.
+  let effective_threshold = (duration / 100).max(3_000);
   let complete_threshold = if duration > 0 {
-    ((duration as f64) * 0.9).round() as i64
+    ((duration as f64) * 0.9).round().max(1.) as i64
   } else {
     i64::MAX
   };
-  // Skip window: early abandon before max(15s, 20% duration).
   let skip_window = if duration > 0 {
     ((duration as f64) * 0.2).round() as i64
   } else {
     15_000
-  }
-  .max(15_000);
+  }.max(15_000);
 
-  let mut normalized = match outcome {
-    "completed" | "skipped" | "replaced" | "stopped" | "error" | "playing" => outcome.to_string(),
-    _ => "stopped".to_string(),
+  // The producer supplies the raw terminal event. EOF is not itself a full
+  // listen (e.g. seek-to-end), and an explicit late departure may still have
+  // consumed enough media. Preserve the existing DB outcome as classification.
+  let terminal = match outcome {
+    "completed" | "skipped" | "replaced" | "stopped" | "error" => outcome,
+    _ => "stopped",
   };
-
-  let counted_complete = normalized == "completed"
-    || progress >= complete_threshold
-    || listened >= complete_threshold;
-  if counted_complete {
-    normalized = "completed".to_string();
-  }
-
-  // Explicit early skip should not be upgraded to play just because it passed 3s.
-  let explicit_skip = matches!(normalized.as_str(), "skipped" | "replaced")
-    && progress >= 3_000
-    && progress < skip_window
-    && listened < effective_threshold.max(skip_window);
-
+  let counted_complete = duration > 0 && listened >= complete_threshold;
   let counted_skip = !counted_complete
-    && (
-      (normalized == "skipped" && progress >= 3_000 && progress < skip_window)
-        || (normalized != "completed"
-          && progress >= 3_000
-          && progress < skip_window
-          && listened < effective_threshold)
-    );
-
-  let counted_play = counted_complete
-    || (!counted_skip && (listened >= effective_threshold || progress >= effective_threshold));
-
-  if counted_skip {
-    normalized = "skipped".to_string();
-  } else if counted_play && normalized == "skipped" {
-    // Long "skip" gestures after meaningful listen become a normal stop/replace.
-    normalized = "stopped".to_string();
-  }
-
-  let _ = explicit_skip;
-  (normalized, counted_play, counted_complete, counted_skip)
+    && matches!(terminal, "skipped" | "replaced")
+    && listened >= 3_000 && listened < skip_window
+    && (duration == 0 || listened < duration / 2);
+  let counted_play = counted_complete || (!counted_skip && listened >= effective_threshold);
+  let classified = if counted_complete {
+    "completed"
+  } else if counted_skip {
+    "skipped"
+  } else if terminal == "completed" || (terminal == "skipped" && counted_play) {
+    "stopped"
+  } else if terminal == "skipped" {
+    "replaced"
+  } else {
+    terminal
+  };
+  (classified.into(), counted_play, counted_complete, counted_skip)
 }
 
 pub(crate) fn start_play_session(
@@ -1333,7 +1312,7 @@ pub(crate) fn end_play_session(
         input.track_id,
         now,
         input.start_position_ms.unwrap_or(0).max(0),
-        input.end_position_ms.unwrap_or(max_progress_ms).max(0),
+        input.end_position_ms.map(|position| position.max(0)),
         input.duration_ms,
         listened_ms,
         outcome,
@@ -2134,6 +2113,69 @@ mod tests {
        JOIN music_track_stats USING(track_id) WHERE id='replay' AND ended_at IS NOT NULL", [],
       |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap();
     assert_eq!(result, ("completed".into(), 1, 1, 120000));
+  }
+
+  #[test]
+  fn seek_position_does_not_establish_music_consumption() {
+    // This is the actual 85s/3.3s original audit input; max position alone
+    // cannot constitute an effective or completed listen.
+    assert_eq!(classify_session_outcome("skipped", 3300, 78740, Some(85000)),
+      ("skipped".into(), false, false, true));
+    // Even actual EOF following a seek is distinct from 90% consumption.
+    assert_eq!(classify_session_outcome("completed", 600, 85000, Some(85000)),
+      ("stopped".into(), false, false, false));
+    assert_eq!(classify_session_outcome("error", 300, 85000, Some(85000)),
+      ("error".into(), false, false, false));
+    assert_eq!(classify_session_outcome("stopped", 0, 78000, Some(85000)),
+      ("stopped".into(), false, false, false));
+    // Genuine complete, short naturally ending media, direct early skip,
+    // and meaningful partly consumed tracks retain explicit semantics.
+    assert_eq!(classify_session_outcome("completed", 85000, 85000, Some(85000)),
+      ("completed".into(), true, true, false));
+    assert_eq!(classify_session_outcome("completed", 1800, 1800, Some(1800)),
+      ("completed".into(), true, true, false));
+    assert_eq!(classify_session_outcome("skipped", 8000, 8000, Some(200000)),
+      ("skipped".into(), false, false, true));
+    assert_eq!(classify_session_outcome("replaced", 80000, 81000, Some(85000)),
+      ("completed".into(), true, true, false));
+  }
+
+  #[test]
+  fn seeked_session_receipt_records_actual_terminal_position_and_is_idempotent() {
+    let root = test_root("seek-session-receipt");
+    let state = MusicState::initialize_at(&root).unwrap();
+    let path = root.join("track.mp3");
+    fs::write(&path, b"id3").unwrap();
+    import_legacy_player_state(&state, serde_json::from_value(serde_json::json!({
+      "tracks": [sample_track("one", &path.to_string_lossy())]
+    })).unwrap()).unwrap();
+    let end = || end_play_session(&state, serde_json::from_value(serde_json::json!({
+      "sessionId":"seek", "trackId":"one", "startPositionMs":0,
+      "durationMs":85000, "listenedMs":3300, "endPositionMs":11000,
+      "maxProgressMs":78740, "outcome":"skipped"
+    })).unwrap()).unwrap();
+    let first = end();
+    assert!(first.counted_skip);
+    assert!(!first.counted_complete);
+    let second = end();
+    assert!(!second.counted_skip);
+    assert_eq!(second.activity.skip_count, 1);
+    assert_eq!(second.activity.completed_count, 0);
+    let db = open_music_db(&state).unwrap();
+    let row: (i64, i64, String, i64) = db.query_row(
+      "SELECT end_position_ms,listened_ms,outcome,total_listen_ms FROM music_play_sessions
+       JOIN music_track_stats USING(track_id) WHERE id='seek' AND ended_at IS NOT NULL", [],
+       |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(row, (11000,3300,"skipped".into(),3300));
+    let unknown = end_play_session(&state, serde_json::from_value(serde_json::json!({
+      "sessionId":"unknown-end", "trackId":"one", "durationMs":85000,
+      "listenedMs":0, "maxProgressMs":85000, "outcome":"stopped"
+    })).unwrap()).unwrap();
+    assert!(!unknown.counted_play && !unknown.counted_complete && !unknown.counted_skip);
+    let actual: Option<i64> = db.query_row(
+      "SELECT end_position_ms FROM music_play_sessions WHERE id='unknown-end'", [],
+      |r| r.get(0)).unwrap();
+    assert_eq!(actual, None, "no final position is better than inventing it from max");
   }
 
   #[test]

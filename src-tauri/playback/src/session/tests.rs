@@ -58,7 +58,7 @@ fn only_confirmed_play_and_consumed_frames_can_count() {
     assert!(!s.observe(&state("a", 5, 0.), false));
     let heard = s.finish().unwrap();
     assert_eq!((heard.seconds, heard.max_progress), (8., 35.));
-    assert_eq!(heard.replacement(), Outcome::Skipped);
+    assert_eq!(heard.position, 1.);
     assert!(s.finish().is_none());
     assert!(!s.observe(&state("a", 5, 120.), false));
     assert!(s.started(&state("a", 6, 0.), true, || "second".into()));
@@ -90,4 +90,18 @@ fn invalid_permutations_cannot_inject_tracks_or_duplicate_items() {
     );
     assert_eq!(queue.order(), ["b", "a"]);
     assert_eq!(queue.ids(), ids);
+}
+
+#[test]
+fn forward_and_backward_seek_preserve_consumed_and_terminal_clocks() {
+    let q = Queue::new(vec!["song".into()], None, Repeat::Off, false).unwrap();
+    let mut s = Session::new(q, vec![]);
+    assert!(s.started(&state("a", 1, 0.), false, || "seek".into()));
+    assert!(s.observe(&state("a", 1, 3.), false));
+    assert!(s.observe(&state("a", 2, 114.), true));
+    assert!(s.observe(&state("a", 2, 114.5), false));
+    assert!(s.observe(&state("a", 3, 10.), true));
+    let heard = s.finish().unwrap();
+    assert_eq!((heard.seconds, heard.max_progress, heard.position), (3.5, 114.5, 10.));
+    assert!(s.finish().is_none());
 }

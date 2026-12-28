@@ -327,9 +327,8 @@ impl<S: Storage> Controller<S> {
         self.checkpoint = Instant::now();
     }
 
-    async fn finish(&mut self, outcome: Option<Outcome>) {
+    async fn finish(&mut self, outcome: Outcome) {
         if let Some(listen) = self.session.finish() {
-            let outcome = outcome.unwrap_or_else(|| listen.replacement());
             self.writer.finish(listen, outcome).await;
         }
     }
@@ -362,7 +361,7 @@ impl<S: Storage> Controller<S> {
         self.closed = true;
         self.listener = None;
         if !self.fallback {
-            self.finish(None).await;
+            self.finish(Outcome::Replaced).await;
         }
         Ok(())
     }
@@ -400,7 +399,7 @@ impl<S: Storage> Controller<S> {
                 };
                 self.advance(reason).await;
             }
-            Action::Restart => self.switch(Step::Restart, false, None, None).await,
+            Action::Restart => self.switch(Step::Restart, false, Outcome::Replaced, None).await,
             action => {
                 let seek = matches!(action, Action::Seek(_));
                 let play = matches!(action, Action::Play);
@@ -442,7 +441,7 @@ impl<S: Storage> Controller<S> {
         self.state = state;
         match event {
             Event::Ended => {
-                self.finish(Some(Outcome::Completed)).await;
+                self.finish(Outcome::Completed).await;
                 self.advance(Advance::Ended).await;
             }
             Event::Error(_) => self.failed(None).await,
@@ -496,7 +495,11 @@ impl<S: Storage> Controller<S> {
             }
             return;
         }
-        let outcome = (reason == Advance::Previous).then_some(Outcome::Replaced);
+        let outcome = match reason {
+            Advance::Next => Outcome::Skipped,
+            Advance::Previous => Outcome::Replaced,
+            Advance::Ended => Outcome::Completed,
+        };
         self.switch(step, reshuffle, outcome, refill).await;
     }
 
@@ -504,7 +507,7 @@ impl<S: Storage> Controller<S> {
         &mut self,
         step: Step,
         reshuffle: bool,
-        outcome: Option<Outcome>,
+        outcome: Outcome,
         refill: Option<Recommendation>,
     ) {
         let restart = step == Step::Restart;

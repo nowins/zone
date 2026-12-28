@@ -422,3 +422,96 @@ test("reconnect keeps a shuffled live session, drains in-flight events and rotat
     for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
   }
 });
+
+test("compatibility music counts media consumed, not seek or wall-clock time", async () => {
+  const dom = new JSDOM('<div id="root"></div>', { url: "https://zone.test" });
+  Object.assign(globalThis, {window:dom.window, document:dom.window.document, localStorage:dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT:true});
+  const noop = () => {};
+  const starts = [], ends = [];
+  const realNow = Date.now;
+  let clock = 100000, controls;
+  Date.now = () => clock;
+  window.__TAURI_INTERNALS__ = { invoke: async (name, { session } = {}) => {
+    if (name === "music_session_start") starts.push(session);
+    if (name === "music_session_end") {
+      ends.push(session);
+      return { trackId: session.trackId, activity: {addedAt: 1, playCount: 0, completedCount: 0, skipCount: 0} };
+    }
+  }};
+  const audio = {currentTime:0, duration:120, paused:true, seeking:false, readyState:4, src:"",
+    load() {this.currentTime=0;}, removeAttribute:noop, pause() {this.paused = true;}, play() {this.paused = false; return Promise.resolve();}};
+  const audioRef = {current:audio}, sessionRef = {current:null};
+  const engine = {cancelBeatAnalysis:noop,resumeAudioGraph:noop,preAnalyzeBeatGrid:noop,publishIdleBeatFrame:noop,publishPodcastVisualizerReset:noop,
+    visualizerUnavailableRef:{},realtimeBeatRef:{},offlineBeatGridRef:{},beatFrameRef:{}};
+  function Fixture() {
+    const [activeTrackId,setActiveTrackId] = useState("one"), [queue,setQueue] = useState(["one","two"]), [playHistory,setPlayHistory] = useState([]);
+    controls = usePlaybackControls({audioRef,playbackSessionRef:sessionRef,audioEngineRef:{current:engine},showActionNotice:noop,
+      tracks,restored:true,setTrackActivity:noop,activeTrackId,setActiveTrackId,queue,setQueue,playHistory,setPlayHistory,
+      podcast:{activePodcastEpisode:null,podcastPlaybackRate:1,podcastSessionHydrated:true,setPodcastPlaybackStatus:noop,cancelPendingQueueConsume:noop,
+        cancelPendingPodcastAutofill:noop,cancelPodcastSessionRestore:noop,clearActivePodcast:noop,flushPodcastProgress:noop,
+        persistPodcastProgress:noop,resumePodcastProgressWrites:noop,consumePendingPodcastQueueEpisode:noop,handleEpisodeEnded:noop}});
+    return null;
+  }
+  const root = createRoot(document.getElementById("root"));
+  const tick = async (position, wall=0) => {
+    clock += wall; audio.currentTime = position;
+    await act(async () => controls.handleTimeUpdate(position,120));
+  };
+  try {
+    await act(async () => root.render(React.createElement(React.StrictMode,null,React.createElement(Fixture))));
+    await act(async () => controls.togglePlay());
+    assert.equal(starts.length,1);
+    await tick(2,2000);
+    // Ten seconds pass in a stalled/buffering media element with no consumed frames.
+    await tick(2,10000);
+    await act(async () => controls.seek(116));
+    await tick(117,1000);
+    await act(async () => controls.pausePlayback());
+    await tick(117,60000);
+    await act(async () => controls.togglePlay());
+    await tick(118,1000);
+    await act(async () => controls.seek(10));
+    await tick(11,1000);
+    await act(async () => controls.playTrack(tracks[1]));
+    assert.equal(ends.length,1);
+    assert.deepEqual({listened:ends[0].listenedMs, max:ends[0].maxProgressMs, final:ends[0].endPositionMs, reason:ends[0].outcome},
+      {listened:5000,max:118000,final:11000,reason:"replaced"});
+
+    // Seeking to the end and a real Ended notification carry raw EOF, not
+    // completion credit. The store decides credit from the consumption.
+    assert.equal(starts.length,2);
+    await act(async () => controls.seek(119));
+    await tick(120,1000);
+    await act(async () => controls.onEnded());
+    await act(async () => controls.onEnded());
+    assert.equal(ends.length,2,"duplicate EOF must not open another settlement");
+    assert.deepEqual({listened:ends[1].listenedMs,final:ends[1].endPositionMs,reason:ends[1].outcome},
+      {listened:1000,final:120000,reason:"completed"});
+    await act(async () => controls.playTrack(tracks[0]));
+    await tick(3.5,3500);
+    await act(async () => controls.seek(116));
+    await act(async () => controls.move(1));
+    assert.equal(ends.length,3);
+    assert.equal(ends[2].outcome,"skipped");
+    assert.equal(ends[2].listenedMs,3500);
+    await tick(2,2000);
+    audio.paused=true;
+    await act(async () => controls.handleAudioError());
+    await act(async () => controls.handleAudioError());
+    assert.equal(ends.length,4);
+    assert.equal(ends[3].outcome,"error");
+    assert.equal(ends[3].listenedMs,2000);
+    await act(async () => controls.togglePlay());
+    await tick(4,2000);
+    await act(async () => controls.finishWindowPlayback());
+    assert.equal(ends.length,5);
+    assert.equal(ends[4].outcome,"stopped");
+    assert.equal(ends[4].listenedMs,2000);
+    assert.equal(new Set(ends.map(s=>s.sessionId)).size,5);
+    assert.deepEqual(ends.map(s=>s.sessionId),starts.map(s=>s.sessionId));
+  } finally {
+    Date.now=realNow;
+    await act(async () => root.unmount());dom.window.close();
+    for(const key of ["window","document","localStorage","IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+  }
+});
