@@ -1,6 +1,6 @@
 # Zone 动效系统：Alive in Motion
 
-本文档是 Zone 动效系统的说明书：设计原则、token 体系、`src/motion/` 内核 API，以及新组件接入动效的标准做法。改动动效前请先读这里；改变约定或 API 时同步本文，全局规则或入口变化才更新根目录 `AGENTS.md`。表中数值是当前实现，以 `src/motion/tokens.ts` 为事实源，可按任务需求验证后调整。
+动效实现与参数以 [tokens.ts](../src/motion/tokens.ts) 和对应模块为准。
 
 ## 设计原则
 
@@ -33,39 +33,29 @@ src/motion/*.ts               内核：弹簧/补间/动画器/FLIP/Presence/页
 
 **不要在 CSS 里硬编码时长和缓动曲线**；也不要在 CSS 里重新定义这些变量——它们由 `applyMotionTokens()`（`src/main.tsx` 启动时调用）注入。
 
-| CSS 变量 | 值 | 用途 |
-| --- | --- | --- |
-| `--motion-instant` | 80ms | reduced-motion 下的近似即时反馈 |
-| `--motion-press` | 110ms | 按压回弹、图标切换 |
-| `--motion-micro` | 160ms | 浮层过渡、常规交互退场 |
-| `--motion-content` | 220ms | 内容出现、feather 入场 |
-| `--motion-page` | 260ms | 页面入场、舞台溶解 |
-| `--motion-browse` | 640ms | 收藏与播客内容区域的轻移收稳 |
-| `--motion-browse-reveal` | 180ms | 文本区域整体显现、封面逐项显现 |
-| `--motion-chrome` | 700ms | 正在播放页 chrome 隐没（刻意慢） |
-| `--motion-cycle` | 800ms | 慢速环境循环（cycle 磁贴交叉淡化） |
-| `--motion-loader` | 4500ms | 长循环加载器（Metro 轨道），不是过渡时长 |
-| `--motion-ease-standard` | (0.23,1,0.32,1) | 强 ease-out，默认交互曲线 |
-| `--motion-ease-entrance` | (0.18,0.88,0.24,1) | 入场专用 |
-| `--motion-ease-exit` | (0.55,0.06,0.68,0.19) | 加速离场，**退场专用** |
-| `--motion-ease-emphasis` | (0.175,0.885,0.32,1.275) | 轻微过冲（tilt 按压） |
-| `--motion-ease-dissolve` | (0.4,0,0.6,1) | 正在播放闲置隐藏的渐缓溶解 |
-| `--motion-ease-browse` | (0.215,0.61,0.355,1) | 浏览内容的小位移减速 |
-| `--motion-drift-s/m/l` | 8/22/48px | 位移幅度三档 |
-| `--motion-stagger-step/max` | 24/144ms | 列表错峰步进与上限 |
-| `--motion-feather-scale` | 0.96 | feather 入场起始缩放 |
+- `--motion-` 时长按用途选择。`instant` 用于减少动态，`press` 用于按压和图标切换，`micro` 用于浮层与交互退场，`content` 用于内容入场，`page` 用于页面与舞台。浏览位移与显现分别用 `browse` 和 `browse-reveal`，闲置退隐用 `chrome`。`cycle` 与 `loader` 只用于环境循环与加载器。
+- `--motion-ease-` 中 `standard` 默认，`entrance` 和 `exit` 各限入场和退场，`emphasis` 用于按压过冲，`dissolve` 用于闲置溶解，`browse` 用于小位移减速。
+- 位移用 `--motion-drift-s/m/l`，列表错峰步进和上限用 `--motion-stagger-step/max`，入场起始缩放用 `--motion-feather-scale`。
 
 TS 侧对应常量：`MOTION_DURATIONS`、`MOTION_EASINGS`、`MOTION_DRIFT`、`MOTION_STAGGER`、`SPRING_PRESETS`（`snappy` 近临界阻尼 / `gentle` 页面级 / `bouncy` 约 20% 过冲）。其中 `snappy` 是现役生产预设（共享封面 FLIP、quickplay 滚轮）；磁贴重排／尺寸调整的 FLIP 使用 `TILE_MOTION` 时长与 navigation 曲线；`gentle` / `bouncy` 仍是**备料预设**。
+
+### 舞台与调色
 
 通用短时长原则用于交互反馈，不给分层编排、悬停等待、循环加载或音频 DSP 包络套统一上限。正在播放入场和 Canvas 收敛使用 `tokens.ts` 中的 `NOW_PLAYING_MOTION`，不要在组件中复制时长。
 
 拼贴与艺术家照片使用 `NOW_PLAYING_MOTION.mosaicPaletteInterval`／`mosaicPaletteTransition` 的 20 秒选色与 4 秒线性 RGBA 接续，由 `mosaicPalette.ts` 维护。拼贴整体固定，只让单格入场和翻面；照片保留 32 秒平移／缩放，每片独立初始化光路。暂停冻结环境色与照片／点光场时钟；减少动态效果收稳颜色；隐藏后停止绘制，恢复时不补算隐藏时长。
 
+### 浏览交接与内容入场
+
 收藏、播客浏览及 quickplay 的页面交接共用 `BROWSE_MOTION`：内容区域横向位移 22px、640ms 用 browse 曲线减速收稳，透明度显现独立为 180ms，使用 dissolve 曲线从浅到明逐渐显现。向后一个分类／分区前进时，内容从左侧轻移到位；返回时镜像方向。区域同步移动，封面逐项按 46ms 步进显现，等待封顶 506ms，完整入场最迟 686ms 收稳。旧数据在原位用 80ms 淡出，不拖着旧文字长时间重叠；移动内容上的输入用 160ms 收稳。分类导航、搜索、数量和播放列表左侧索引不参加入场，也不提前加速右侧动画。进入播放列表时，旧页面像素副本静态裁切到右侧，不能盖住新左栏。顶层进入收藏／播客也委托同一内容控制器，内部导航接管时清除顶层旧画面，不叠加两层退场。quickplay 只动画可见内容分组，根节点、大字背景和视差底图保持稳定，不叠加整页与分组位移；返回首页不重播首次磁贴翻入。设置仍使用 `NAVIGATION_MOTION` 的页面编排；事实源均为 `tokens.ts`。
 
 `contentEntrance.ts` 区分封面条目和文本列表：艺术家、专辑、播客节目及 quickplay 封面按阅读顺序从完全透明逐项显现，父区域只负责位移，避免双重淡入。含封面的区域中，标题和其他不包含封面的直属文字块独立显现并继承同一次区域位移；反向交接同时保留文字与封面的当前透明度。歌曲表格、播客单集和待播列表由区域整体显现，行本身不启动动画，捕获文字帧也不遍历读取歌曲行样式。歌曲表头与正文共用一个表格区域，播放列表右侧标题与歌曲放在 `.playlist-detail` 中共用一个内容区域，外层分隔线、左侧索引及新建按钮保持稳定。均匀歌曲行与规则网格每区测两个条目，按恢复后的滚动位置选取可见内容；分页播客与全景封面按实际矩形处理不同尺寸内容，最多 12 区、48 个选中条目。专辑网格的延迟渲染占位按封面实际宽度和两行文字预留高度，避免入场测量后塌缩、漏掉底边封面。不增加加载等待，不给屏外条目启动动画。
 
+### 播放控件退隐
+
 正在播放闲置隐藏是自动退隐的刻意例外：返回、队列、底部控制区共用 chrome 档 700ms 与 dissolve 曲线，在原位同步降低透明度；唤回用 content 档 220ms 与 standard 曲线，CSS transition 从中间值反向接续，不重新挂载或重播入场。歌曲信息不随闲置状态变暗。用户主动隐藏队列仍走 micro 档 Presence；reduced-motion 下两类过渡均收缩至 instant 档。暂停、焦点和操作中的计时保护见 [播放视觉规范](engineering/playback-visuals.md)。
+
+### 磁贴活动与预加载
 
 `tokens.ts` 中的 `TILE_MOTION` 统一维护磁贴长按、首次更新、后续更新间隔、背面停留、peek／flip／单格翻面及入场错峰参数。当前首轮更新在可见后 18–42 秒就绪，翻面完成后等待 45–90 秒，封面墙单格替换完成后等待 24–48 秒，背面停留 5 秒。`tileScheduler.ts` 在同一窗口串行调度翻面与封面墙替换：一次只运行一个完整周期（含停留与翻回），完成后至少静置 4 秒；就绪时间只是最早开始时间，多块磁贴排队时会进一步推迟。已更新的磁贴恢复可见或完成互动后的周期采用后续间隔，不重播较短的首轮等待。小磁贴与关闭动态的磁贴不循环。
 
@@ -73,13 +63,19 @@ TS 侧对应常量：`MOTION_DURATIONS`、`MOTION_EASINGS`、`MOTION_DRIFT`、`M
 
 每段翻面／滑动捕获真实内容，动画完成不按最新数组下标重新取图。`MosaicFrames` 预加载候选封面，边缘处交接后保持同一内容至落位；图片池长度变化在本段完成后调整布局。`CycleFrames` 同样按内容身份保留淡入与淡出两面，并接入磁贴串行调度、可见性、互动及 reduced-motion 守卫。父组件刷新只供应后续内容，不覆盖正在显示的面板。运行时回归见 `tests/tileInteraction.test.mjs`。
 
+### 全景与滚动
+
 `PANORAMA_MOTION` 维护首页视差、拖动惯性和滚动条停留：背景大字跟随横向滚动的 22%，最大行程 480px。背景字始终是同一个不可交互的视差平面。高 DPI 下按固定字形分成四个局部绘制区域，留出字距外伸和下行笔画的空间。更改字号、字体、裁切或分段后核对原整词的宽高、基线与滚动截图。浅色首页不挂载空白底色平面。深色底色平面按 token 扩展，跟随滚动的 8%，最大行程 240px。`useQuickplayPanorama` 直接写 DOM transform、滚动条位置及分组按钮的边界禁用状态，不用逐帧 React state；返回页面时在同一 layout effect 内恢复位置，不闪现高亮滚动条。粗步进滚轮、鼠标分组按钮与拖动释放使用可打断的 `snappy` 弹簧；触控板横向输入、细小或带小数的连续输入、滑块拖动和键盘定位不叠加惯性。拖动释放将实际速度传入弹簧，不从零速度重启。短滚动条在最后一次位移后停留 700ms，再按 micro 档回到低透明度；拖住滑块时保持高亮，键盘焦点由 `:focus-visible` 保持清晰可见。页面隐藏或卸载时取消动画与显隐计时器，reduced-motion 下停止视差、即时定位并收缩淡出；没有持续空闲动画。
 
 收藏的纵向滚动区与首页内部纵向列表通过 `useWheelScroll` 接入同一弹簧。`wheelScroll.ts` 使用信号启发式：行／页单位或纯纵向、整数且至少 `SCROLL_MOTION.coarseDelta` 的像素步进接续到累积目标，当前阈值 50px；这不是硬件识别。细小、带小数、斜向、Shift 与缩放输入保留原有归属。滚动边界保持列表归属，不启动空转；原生滚动定位、拖滚动条、键盘、指针按下、窗口调整、隐藏和卸载立即停止接续，reduced-motion 下保留原生滚动。滚动位置逐帧写 DOM，不用 React state。
 
+### 翻面与编辑
+
 `FlipTile` 的 peek 让正反两块完整面板沿同一进度向上滑动，以 2000ms 和 `(0.1,0.9,0.2,1)` 减速收稳；返回时将隐藏的正面放到背面下方，继续向上交接，完成后仅归位隐藏面板。封面和文字一起移动，背面沿用封面或所选纯色。整块 flip 与 `MosaicFrames` 单格翻面共用连续的 cubic 加速／减速进度，两半使用同一个计时，在侧面保持连续速度；单格在隐藏边缘同步交接已捕获的封面，然后继续落位。
 
 编辑态通过稳定的 `.quick-pin-surface` 在 240ms 内将选中磁贴放大至 1.05，其余磁贴缩至 0.95、透明度降至 0.52，播客更新角标跟随同一表面。重排／尺寸调整使用 400ms FLIP；拖动中只显示浮起的磁贴，浮层从来源表面的当前缩放与透明度接续浮起。松手及取消均捕获浮层的可见表面矩形和透明度，真实磁贴补偿编辑态居中缩放，从该姿态用 500ms 落位；释放位置采用最后一次指针坐标。再次拖动先捕获当前动画矩形，避免从旧终点重启；键盘焦点仍有独立描边。reduced-motion 下取消位移和缩放，直接落位，保留选中与退暗提示。
+
+### 其他局部编排
 
 其他已登记的当前编排：歌词加载呼吸 1.1s、歌词行移动的 `cubic-bezier(0.77,0,0.175,1)`、`TILE_MOTION` 中的 Lumia/Metro 校准组（flip 两半各 200ms、`MosaicFrames` 单格半翻 280ms、cycle 离场清理 900ms、quickplay 磁贴入场错峰 46ms 步进/460ms 封顶与 900ms 挂载窗口）。收藏封面播放／详情动作使用 `COLLECTION_MOTION.albumHoverDelay` 的 700ms 停留判断，随后以 press 档淡入，移出立即隐藏并停止命中。CSS 的延后 `visibility` 在等待期间保持按钮不可见、不可点击，移出取消等待、重入重新计时，不引入组件计时器或逐帧更新。`CollectionAlbumTile` 在键盘聚焦或按键时保持动作可见，直到焦点移出当前专辑，避免 Tab 交接时隐藏下一目标；鼠标选择清除键盘显现状态且不跳过等待。reduced-motion 保留停留判断并取消显隐补间。调整时检验对应交互与 reduced-motion，不将这些参数当成必须另行审批的永久限制。
 
