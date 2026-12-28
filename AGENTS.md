@@ -9,6 +9,7 @@ Zune 4.8 风格的本地音乐播放器，Tauri 2 + React 18 + TypeScript strict
 | 涉及的任务 | 修改前读取 |
 | --- | --- |
 | 模块定位、App 接线、架构或跨模块重构 | [代码导航与架构](design/engineering/architecture.md) |
+| 产品成熟化阶段、跨会话续作或资产/播放专项实施规划 | [产品成熟化路线图](design/engineering/product-roadmap.md) |
 | 播放与托盘生命周期、页面交接、持续绘制、封面缓存、歌词索引或其他性能敏感改动 | [性能基线与回归验证](design/engineering/performance.md) |
 | 音乐播放控制、Web Audio、节拍分析、拼贴与光焰 | [播放与正在播放视觉](design/engineering/playback-visuals.md) |
 | 歌词加载、Provider、解析、缓存、同步或导出 | [歌词子系统](design/engineering/lyrics.md) |
