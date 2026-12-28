@@ -170,10 +170,11 @@
 | 5. 同路径替换和不完整文件保护 | 缺失保护；与第4项共用扫描/写入边界，不能重叠修改 | 不完整文件已合入 `461a643` / `d141ac8`；旧实际5首→新1首，4文件暂不可用，真实重启与恢复保留原6s/用户资料；同路径有效录音替换仍待身份迁移 |
 | 6. 验证稳定身份契约 | 可先做只读设计/小夹具；生产迁移依赖2–5 | [独立实证预研](music-track-identity-research.md)完成（NTFS、4种真格式合成样本及十万行 SQLite 实验）；生产方案未验，旧 ID、同卷改名/副本/跨卷、同 File ID 覆盖与仅改元数据必须区别 |
 | 7. 决定实际数据库迁移与正式备份格式 | 内部恢复通过、稳定身份契约与实测 | 待决策，不提前承诺跨版本格式 |
-| 可并行：明确队列菜单、随机插入、队列内跳转、SmartDJ、收听统计 | 各自失败回归；SmartDJ 依赖跳转/新来源语义。与缺失保护若共用播放 hook、与备份若共用 store，先划清文件/片段或串行。完整队列项与持久化仍依赖身份契约 | 已复现，未修；播放审计报告在上文 |
+| 可并行：明确队列菜单、随机插入、队列内跳转、SmartDJ、收听统计 | 各自失败回归；SmartDJ 依赖跳转/新来源语义。与缺失保护若共用播放 hook、与备份若共用 store，先划清文件/片段或串行。完整队列项与持久化仍依赖身份契约 | 明确队列意图及点选游标已合入 `691eb71`，真实旧6/13→新13/13；SmartDJ及收听统计独立候选自动化通过，待原生验收；完整会话持久化未完成 |
 
 2026-12-28 首轮原生验收：实际产品候选 `9dffa0631de763ed2d5baf1c0f1fbaf96d5f9133`，EXE SHA256 `9485e002dc52bd0ade7e4c31344ccaf7c571b4c179388fd7fb9eab814787ce19`；同一二进制完整复验通过，正式源合入截至 `e79dad5`（包含备份及文档）。隔离 WS 证据 `D:/Projects/zone-missing-assets/.tmp/qa/assets-9dffa06-rerun-20261228-234228/`（`result.json`, `music-asset-lifecycle.json`, `asset-*.png`, Shell 前后记录）；原真实失败和对比 `D:/Projects/zone-missing-assets/.tmp/missing-assets-evidence/integrated-comparison-final.json`。前端930项、来源 Rust 275项及联合4项、C核心备份9项实际分别通过；尚非完整正式产品验收，不含听感、设备、托盘重建、路径别名/跨卷或用户真实资料库。
 2026-12-29 第二轮原生验收：旧 `9dffa06` 实际混合扫描错误5首、截断原文件元数据1,323,044→1,024B并仍可播；新 `267c79b75ad16d5f4d73914f2925b1af7ba66d8e`，EXE SHA256 `aef89b3aa4b72fcf6082902c41f11550ea431866a2ff127a04143147479760eb`，相同夹具正确1首、4个暂时不可用，A保留可信元数据、收藏/歌单/队列/历史/固定/统计和6s暂停；真实B删除与暂不可用区别，重启后状态一致、恢复原文件同ID暂停、明确清库不删媒体。原生15/15，前端933/933，Rust288项，另七种真实格式与历史 V1 包核验，Release构建通过；原生证据 `D:/Projects/zone-missing-assets/.tmp/qa/incomplete-old-9dffa06-20261228-235835/` 与 `incomplete-new-267c79b-20261229-000434/`（`result.json`、`music-asset-lifecycle.json`、`asset-*.png`）。仍未覆盖全格式尾部损坏、原始路径兼容音路独立授权、可用文件合法录音替换及真实音质/设备。
+2026-12-29 队列实机验收：旧 `267c79b`（旧6/13，通过的普通随机下一首保持）与新联合 `3bfc231ce7844c5392812ddef35e2aa2107b64e3`（EXE SHA256 `00d297441a7c60b4986c633be47b5041ab984a44541ff2bbe417b07e2da38e5a`）用同最终测试夹具真实对照，新13/13、Shell隔离通过。明确尾插 ABFCDE→ABCDEF，重复追加不动且如实提示，随机现有队列点选只移动游标，关随机保持基础 ABGCDEF，ABAC 追加 H → ABACH。正式精确合入队列修复 `691eb71` 与原生测试截至 `feff182`；证据 `D:/Projects/zone-queue-native-integration/.tmp/queue-native-evidence/`（`old-default-002/`, `new-default-003/`, `final-real-queue-comparison.json`）；独立前端935/935，完整联合938/938。完整重复位置身份、随机顺序跨退出恢复、SmartDJ和收听另外验收，不冒称完成整个 Phase 2。
 阶段 0–5 验收后把通过命令、证据及剩余风险更新至所属专题，本路线图只维护跨阶段依赖与状态。必要验收失败不提交；已有预备代码不等于完成。
 
 ## 暂缓事项
