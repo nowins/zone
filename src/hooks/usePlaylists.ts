@@ -51,12 +51,12 @@ export function usePlaylists({
   useEffect(() => {
     if (!restored) return;
     setHomePins((current) => {
-      const next = reconcileHomePins(current, tracks, playlists);
+      const next = reconcileHomePins(current, playlists);
       return next.length === current.length && next.every((pin, index) => pin.id === current[index]?.id)
         ? current
         : next;
     });
-  }, [playlists, restored, tracks]);
+  }, [playlists, restored]);
 
   const favoriteTrackIds = useMemo<Set<string>>(() => {
     const favorites = playlists.find((playlist) => playlist.id === DEFAULT_PLAYLIST_ID);

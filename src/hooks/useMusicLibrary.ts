@@ -3,7 +3,6 @@ import { invoke } from "../app/viewRequests.js";
 import { musicScanLibrary } from "../app/musicLibraryApi";
 import { mergeScanPaths, useLibraryWatcher } from "./useLibraryWatcher";
 import { buildCollectionIndex } from "../utils/collectionEntities";
-import { reconcileQueueWithLibrary } from "../utils/playback";
 import { createTrackActivity } from "../utils/smartPlaylist";
 import type {
   MusicFolder,
@@ -15,11 +14,9 @@ type ScanRequest = { folders: MusicFolder[]; automatic: boolean; paths?: string[
 
 type UseMusicLibraryParams = {
   persistenceReady?: boolean;
-  setQueue: React.Dispatch<React.SetStateAction<string[]>>;
 };
 
 export function useMusicLibrary({
-  setQueue,
   persistenceReady = true,
 }: UseMusicLibraryParams) {
   const activityMigrationRef = useRef(false);
@@ -109,9 +106,7 @@ export function useMusicLibrary({
           if (result.tracks) {
             current = result.tracks;
             scanRevisions.set(current, result.libraryRevision);
-            const scannedIds = current.map((track) => track.id);
             setTracks(current);
-            setQueue((queue) => reconcileQueueWithLibrary(queue, scannedIds));
           } else if (known !== result.libraryRevision) {
             throw new Error("曲库版本不一致");
           }

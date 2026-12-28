@@ -189,7 +189,7 @@ export default function App() {
     artists,
     addFolder,
     rescan,
-  } = useMusicLibrary({ setQueue, persistenceReady: libraryPersistenceReady });
+  } = useMusicLibrary({ persistenceReady: libraryPersistenceReady });
   const coverAccess = useMemo(() => createCoverAccess(tracks), [tracks]);
   const metadata = useMetadataEnrichment({
     tracks,
@@ -519,7 +519,7 @@ export default function App() {
         setTracks(snapshot.tracks ?? []);
         if (live) {
           podcastTransport.cancelPodcastSessionRestore();
-          restoreNative(live.source);
+          restoreNative(live.source, playback.queue);
         } else {
           restoreMusicPosition(playback.activeTrackId, playback.positionSeconds);
           setActiveTrackId(playback.activeTrackId);
@@ -555,6 +555,7 @@ export default function App() {
             if (!state || !Array.isArray(state.tracks)) throw new Error("Invalid legacy snapshot");
             setFolders(state.folders ?? []);
             setTracks(state.tracks ?? []);
+            restoreMusicPosition(state.activeTrackId ?? null, state.positionSeconds ?? 0);
             setActiveTrackId(state.activeTrackId ?? null);
             setQueue(state.queue ?? []);
             setPlayHistory(state.playHistory ?? []);

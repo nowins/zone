@@ -12,7 +12,7 @@ import {
   insertTracksIntoQueue,
   playbackSourceKey,
   reconcileActiveTrack,
-  reconcileQueueWithLibrary,
+  projectPlayableQueue,
   resolvePreviousAction,
   resolveQueueMove,
   type QueueInsertMode,
@@ -277,6 +277,7 @@ export function usePlaybackControls({
     if (activeTrack) return { kind: "music" as const, track: activeTrack };
     return null;
   }, [activePodcastEpisode, activeTrack, podcastSessionHydrated, podcast.podcastPreferencesReady]);
+  const unavailableMusicTrackId = podcastSessionHydrated && !activePodcastEpisode && !activeTrack ? activeTrackId : null;
   const activePlaybackSourceKey = activePlayback?.kind === "podcast"
     ? `podcast\0${activePlayback.episode.episodeId}\0${activePlayback.episode.playbackLocalPath ?? "stream"}`
     : activePlayback
@@ -284,7 +285,7 @@ export function usePlaybackControls({
       : null;
 
   const baseQueueIds = useMemo(
-    () => (queue.length > 0 ? queue : tracks.map((track) => track.id)),
+    () => projectPlayableQueue(queue, tracks.map((track) => track.id)),
     [queue, tracks],
   );
 
@@ -339,25 +340,23 @@ export function usePlaybackControls({
 
   const activePlaybackIndex = useMemo(() => playbackQueueIds.indexOf(activeTrackId ?? ""),
     [playbackQueueIds, activeTrackId]);
-  const canMovePrevious = !activePodcastEpisode && Boolean(activeTrack) && (
-    repeat === "all" ? playbackQueueIds.length > 1 : activePlaybackIndex > 0
-  );
-  const canMoveNext = !activePodcastEpisode && Boolean(activeTrack) && (
-    repeat === "all"
+  // An unavailable selection remains selected until the user deliberately
+  // moves to another playable item. With no playable cursor, navigation uses
+  // the projected queue edge (the same rule as resolveQueueMove).
+  const canMovePrevious = !activePodcastEpisode && (unavailableMusicTrackId
+    ? playbackQueueIds.length > 0
+    : Boolean(activeTrack) && (repeat === "all" ? playbackQueueIds.length > 1 : activePlaybackIndex > 0));
+  const canMoveNext = !activePodcastEpisode && (unavailableMusicTrackId
+    ? playbackQueueIds.length > 0
+    : Boolean(activeTrack) && (repeat === "all"
       ? playbackQueueIds.length > 1
-      : activePlaybackIndex >= 0 && activePlaybackIndex < playbackQueueIds.length - 1
-  );
+      : activePlaybackIndex >= 0 && activePlaybackIndex < playbackQueueIds.length - 1));
 
   useEffect(() => {
     if (!restored) return;
     const libraryIds = tracks.map((track) => track.id);
 
-    setQueue((current) => reconcileQueueWithLibrary(current, libraryIds));
-    setPlayHistory((current) => {
-      const validIds = new Set(libraryIds);
-      const next = current.filter((id) => validIds.has(id));
-      return next.length === current.length ? current : next;
-    });
+    setQueue(current => current.length ? current : libraryIds.length ? libraryIds : current);
     setActiveTrackId((current) => reconcileActiveTrack(current, queue, libraryIds));
   }, [restored, tracks]);
 
@@ -370,7 +369,7 @@ export function usePlaybackControls({
       return;
     }
 
-    setShuffleOrder(createShuffleOrder(baseQueueIds, activeTrackId));
+    setShuffleOrder(current => haveSameQueueItems(current, baseQueueIds) ? current : createShuffleOrder(baseQueueIds, activeTrackId));
   }, [baseQueueIds, shuffle]);
 
   function beginPlayAttempt() {
@@ -533,6 +532,23 @@ export function usePlaybackControls({
       audio.pause();
       audio.removeAttribute("src");
       audio.load();
+      // A disappeared selection is unavailable, not replaced. Stop sound and
+      // keep its bookmark so the same ID can reappear without autoplay.
+      if (unavailableMusicTrackId) {
+        // A view can reattach after its live file disappeared. Close that
+        // acquired lease rather than leave an invisible transport playing.
+        const attached = connectionRef.current;
+        if (attached?.state.id === unavailableMusicTrackId) {
+          const quiet = () => {};
+          connectionRef.current = null;
+          nativeRef.current = new NativePlayback(attached.state.id, volume, null, {
+            loaded: () => 0, time: quiet, ended: quiet, track: quiet, stopped: quiet, failed: quiet,
+          }, undefined, attached);
+          retireNative();
+        }
+        musicPlaybackIntentRef.current = false;
+        pendingMusicResumeRef.current = { trackId: unavailableMusicTrackId, position: getMusicPosition() };
+      }
       setProgress(0);
       setDuration(0);
       setIsPlaying(false);
@@ -681,7 +697,7 @@ export function usePlaybackControls({
       resumeGraph: resumeAudioGraph,
     });
     return releaseSource;
-  }, [activePlaybackSourceKey]);
+  }, [activePlaybackSourceKey, unavailableMusicTrackId]);
 
   function stopPodcastForMusic() {
     flushPodcastProgress();
@@ -1052,7 +1068,7 @@ export function usePlaybackControls({
       persistPodcastProgress(currentTime, trackDuration);
       return;
     }
-    if (pendingMusicResumeRef.current?.trackId === activeTrackId) return;
+    if (!activeTrack || pendingMusicResumeRef.current?.trackId === activeTrackId) return;
     if (activeTrackId) musicPositionRef.current = { trackId: activeTrackId, position: Math.max(0, currentTime) };
     setProgress(currentTime);
     const session = playbackSessionRef.current;
@@ -1084,9 +1100,9 @@ export function usePlaybackControls({
     if (delta === 1 && reason === "user") recordSkipIfEligible();
     if (delta === -1 && reason === "user") {
       const currentTime = currentMedia()?.currentTime ?? positionSource.read();
-      if (resolvePreviousAction(currentTime, adaptivePrevious) === "restart" && activeTrackId) {
+      if (resolvePreviousAction(currentTime, adaptivePrevious) === "restart" && activeTrack) {
         restartCurrentPlayback();
-        return { kind: "restart", trackId: activeTrackId };
+        return { kind: "restart", trackId: activeTrack.id };
       }
     }
 
@@ -1125,6 +1141,7 @@ export function usePlaybackControls({
       handleEpisodeEnded(audioRef.current?.duration ?? 0);
       return;
     }
+    if (!activeTrack) return; // A stale ended event cannot advance an unavailable selection.
     markCompletedPlayback();
     if (repeat === "one" && currentMedia()) {
       restartCurrentPlayback();
@@ -1140,7 +1157,7 @@ export function usePlaybackControls({
 
   function seek(value: number) {
     const media = currentMedia();
-    if (!media || !Number.isFinite(value)) return;
+    if (!media || !Number.isFinite(value) || (!activePodcastEpisodeRef.current && !activeTrack)) return;
     value = Math.max(0, Number.isFinite(media.duration) && media.duration > 0 ? Math.min(media.duration, value) : value);
     podcast.cancelPendingPodcastAutofill();
     const podcastEpisode = activePodcastEpisodeRef.current;
@@ -1160,7 +1177,7 @@ export function usePlaybackControls({
   }
 
   function restorePosition(nextDuration: number) {
-    if (pendingMusicResumeRef.current?.trackId !== activeTrackId) return null;
+    if (!activeTrack || pendingMusicResumeRef.current?.trackId !== activeTrackId) return null;
     const resume = pendingMusicResumeRef.current;
     pendingMusicResumeRef.current = null;
     const position = nextDuration > 0 && resume.position < nextDuration - 1 ? Math.max(0, resume.position) : 0;
@@ -1240,6 +1257,10 @@ export function usePlaybackControls({
       podcastPlaybackIntentRef.current=!podcastPlaybackIntentRef.current;
       beginPlayAttempt();audio.pause();setIsPlaying(false);
       setPodcastPlaybackStatus(podcastPlaybackIntentRef.current?"loading":"paused");return;
+    }
+    if (!activePlayback && activeTrackId && !activePodcastEpisodeRef.current) {
+      showActionNotice("当前歌曲暂不可用，请恢复文件或选择其他歌曲");
+      return;
     }
     if (!audio || !activePlayback) return;
 
@@ -1334,7 +1355,7 @@ export function usePlaybackControls({
     musicPositionRef.current = restored;
   }
 
-  function restoreNative(connection: NativeConnection) {
+  function restoreNative(connection: NativeConnection, durableQueue?: string[]) {
     const { state, queue, repeat, adaptivePrevious } = connection;
     const order = state.change?.shuffled;
     connectionRef.current = connection;
@@ -1343,7 +1364,8 @@ export function usePlaybackControls({
     pendingMusicResumeRef.current = null;
     musicPositionRef.current = { trackId: state.id, position: state.position };
     setActiveTrackId(state.id);
-    setQueue(queue);
+    // The host owns the transport projection, not unavailable queue entries.
+    setQueue(durableQueue ?? queue);
     setPlayHistory(state.change?.history ?? []);
     setShuffle(Boolean(order));
     setShuffleOrder(order ?? []);
@@ -1364,7 +1386,7 @@ export function usePlaybackControls({
     const episode = activePodcastEpisodeRef.current;
     const session = playbackSessionRef.current;
     const audio = audioRef.current;
-    if (!episode && session && !session.finalized && session.trackId === activeTrackId &&
+    if (!episode && activeTrack && session && !session.finalized && session.trackId === activeTrackId &&
         audio && audio.readyState >= 1 && Number.isFinite(audio.currentTime)) {
       session.maxProgress = Math.max(session.maxProgress, audio.currentTime);
       musicPositionRef.current = { trackId: session.trackId, position: audio.currentTime };

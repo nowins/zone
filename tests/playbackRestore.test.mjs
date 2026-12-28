@@ -17,7 +17,7 @@ test("restored music stays paused, restores position and explicit actions still 
   const dom = new JSDOM('<div id="root"></div>', { url: "https://zone.test" });
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT: true });
   const noop = () => {};
-  let plays = 0, state, hydrate, history;
+  let plays = 0, state, hydrate, history, changeLibrary, durableQueue, durableActive, clearLibrary, seedHistory;
   const starts = [], ends = [], analyses = [], radio = [];
   let loadFeatures = () => ({});
   window.__TAURI_INTERNALS__ = { invoke: async (name, {session} = {}) => {
@@ -36,7 +36,9 @@ test("restored music stays paused, restores position and explicit actions still 
     visualizerUnavailableRef: {}, realtimeBeatRef: {}, offlineBeatGridRef: {}, beatFrameRef: {} };
   function Fixture() {
     const [activeTrackId, setActiveTrackId] = useState(null), [queue, setQueue] = useState([]), [playHistory, setPlayHistory] = useState([]), [library, setLibrary] = useState([]);
-    history = playHistory;
+    history = playHistory; durableQueue = queue; durableActive = activeTrackId; changeLibrary = setLibrary;
+    seedHistory = setPlayHistory;
+    clearLibrary = () => { state.restoreMusicPosition(null, 0); setLibrary([]); setActiveTrackId(null); setQueue([]); setPlayHistory([]); };
     state = usePlaybackControls({ audioRef, playbackSessionRef: sessionRef, audioEngineRef: { current: engine }, showActionNotice: noop,
       tracks: library, restored: true, setTrackActivity: noop, activeTrackId, setActiveTrackId, queue, setQueue, playHistory, setPlayHistory,
       podcast: { activePodcastEpisode: null, podcastPlaybackRate: 1, podcastSessionHydrated: true, setPodcastPlaybackStatus: noop,
@@ -51,6 +53,30 @@ test("restored music stays paused, restores position and explicit actions still 
     await act(async () => hydrate());
     assert.equal(plays, 0); assert.equal(state.progress, 42); assert.equal(state.getMusicPosition(), 42);
     await act(async () => state.handleLoadedMetadata(audio)); assert.equal(audio.currentTime, 42); assert.equal(state.isPlaying, false);
+    await act(async () => seedHistory(["one", "two"]));
+    await act(async () => changeLibrary([tracks[1]]));
+    assert.equal(durableActive, "one", "missing paused track must not be silently replaced");
+    assert.deepEqual(durableQueue, ["one", "two"]);
+    assert.deepEqual(history, ["one", "two"]);
+    assert.deepEqual(state.playbackQueueIds, ["two"]);
+    assert.equal(state.canMoveNext, true);
+    assert.equal(state.canMovePrevious, true);
+    assert.equal(state.activeTrack, null);
+    assert.equal(state.getMusicPosition(), 42);
+    assert.equal(plays, 0);
+    await act(async () => {
+      state.togglePlay(); state.handleTimeUpdate(0, 120); state.handleLoadedMetadata(audio); state.seek(0); state.onEnded();
+    });
+    assert.equal(durableActive, "one");
+    assert.equal(state.getMusicPosition(), 42, "stale media events cannot overwrite a missing selected track bookmark");
+    assert.equal(plays, 0, "missing selected track cannot play a substitute");
+    await act(async () => changeLibrary(tracks));
+    await act(async () => state.handleLoadedMetadata(audio));
+    assert.equal(durableActive, "one");
+    assert.equal(state.getMusicPosition(), 42);
+    assert.equal(audio.currentTime, 42);
+    assert.equal(plays, 0);
+    await act(async () => seedHistory([]));
     assert.deepEqual({starts:starts.length,analyses,history}, {starts:0,analyses:[],history:[]}, "restoring a selection is not listening");
     await act(async () => state.togglePlay()); assert.equal(plays, 1); assert.equal(state.isPlaying, true);
     assert.deepEqual(starts.map(s => [s.trackId,s.startPositionMs]), [["one",42000]]);
@@ -89,6 +115,18 @@ test("restored music stays paused, restores position and explicit actions still 
     await act(async () => { await state.startSmartDj(seed); });
     assert.equal(state.getIsSmartDjActive(), true, "metadata-only recommendations survive feature failures");
     assert.equal(radio.length, 1);
+    await act(async () => { state.clearSmartDjSession(); clearLibrary(); });
+    assert.deepEqual(durableQueue, []);
+    assert.equal(durableActive, null);
+    assert.deepEqual(history, []);
+    assert.equal(state.getMusicPosition(), 0);
+    await act(async () => hydrate());
+    await act(async () => changeLibrary([tracks[1]]));
+    audio.play = async () => { plays++; audio.paused = false; };
+    await act(async () => state.move(1));
+    assert.equal(durableActive, "two", "explicit next, unlike a scan, moves to an available track");
+    assert.deepEqual(durableQueue, ["one", "two"]);
+    assert.equal(state.getMusicPosition(), 0);
   } finally {
     await act(async () => root.unmount()); dom.window.close();
     for (const key of ["window", "document", "localStorage", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
@@ -323,7 +361,7 @@ test("reconnect keeps a shuffled live session, drains in-flight events and rotat
     publishIdleBeatFrame: noop, publishPodcastVisualizerReset: noop, visualizerUnavailableRef: {}, realtimeBeatRef: {}, offlineBeatGridRef: {}, beatFrameRef: {} };
   const events = {}, actions = [], radios = [], programs = [];
   const state = { id: "one", key: "same-source", playing: true, duration: 140, volume: .4, position: 37, revision: 4,
-    managed: true, event: "track", sequence: 20, change: { history: ["one","two"], shuffled: ["two", "one"] } };
+    managed: true, event: "track", sequence: 20, change: { history: ["one","missing","two"], shuffled: ["two", "one"] } };
   window.__TAURI_INTERNALS__ = { invoke: async (name, args) => {
     if (name === "music_upsert_radio_session") radios.push(args.session);
     if (name === "music_transport" && args.action.kind === "configure") programs.push(args.action.value);
@@ -331,10 +369,11 @@ test("reconnect keeps a shuffled live session, drains in-flight events and rotat
       actions.push([args.action?.kind ?? "load", args.lease]);
     }
   } };
-  let controls, hydrate;
+  let controls, hydrate, durableQueue, durableHistory;
   function Fixture() {
     const [activeTrackId, setActiveTrackId] = useState(null), [queue, setQueue] = useState([]);
     const [library, setLibrary] = useState([]), [playHistory, setPlayHistory] = useState([]);
+    durableQueue = queue; durableHistory = playHistory;
     controls = usePlaybackControls({ audioRef: { current: audio }, playbackSessionRef: {current: null}, audioEngineRef: { current: engine },
       showActionNotice: noop, tracks: library, restored: true, setTrackActivity: noop, activeTrackId, setActiveTrackId, queue, setQueue, playHistory, setPlayHistory,
       podcast: { activePodcastEpisode: null, podcastSessionHydrated: true, setPodcastPlaybackStatus: noop, cancelPendingAutofill: noop,
@@ -344,7 +383,7 @@ test("reconnect keeps a shuffled live session, drains in-flight events and rotat
       controls.restoreNative({ state, events, pending: [
         { ...state, sequence: 19, position: 1, event: "position" },
         { ...state, sequence: 21, position: 37.5, event: "position" },
-      ], lease: "new-view", queue: ["one", "two"], adaptivePrevious: true, repeat: "off" });
+      ], lease: "new-view", queue: ["one", "two"], adaptivePrevious: true, repeat: "off" }, ["one", "missing", "two"]);
     };
     return null;
   }
@@ -357,6 +396,8 @@ test("reconnect keeps a shuffled live session, drains in-flight events and rotat
     assert.equal(controls.volume, .4);
     assert.deepEqual(controls.playbackQueueIds, ["two","one"], "the current song stays second");
     assert.deepEqual(actions, []);
+    assert.deepEqual(durableQueue, ["one", "missing", "two"]);
+    assert.deepEqual(durableHistory, ["one", "missing", "two"]);
     await act(async () => events.onmessage({ ...state, sequence: 22, playing: false, position: 38, event: "transport" }));
     assert.equal(controls.isPlaying, false);
     await act(async () => controls.move(-1));

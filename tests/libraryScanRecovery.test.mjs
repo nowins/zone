@@ -35,7 +35,7 @@ test("failed scans preserve the active library and returning tracks retain prior
     globalThis.scanFixture = () => ({ tracks: [], folders: ["music"], skipped: 0, libraryRevision: 2 });
     await act(() => state.rescan());
     assert.deepEqual(state.tracks, []);
-    assert.deepEqual(queue, []);
+    assert.deepEqual(queue, ["one"], "a successful empty scan is availability loss, not a user deletion");
     assert.equal(state.trackActivity.one.playCount, 7);
     globalThis.scanFixture = () => ({ tracks: [track], folders: ["music"], skipped: 0, libraryRevision: 3 });
     await act(() => state.rescan());

@@ -61,7 +61,7 @@ test("podcast pins share the home pin pipeline without music payloads", () => {
   );
   includes(
     homePinsSource,
-    /pin\.kind === "podcastFeed"\) return true;/,
+    /pin\.kind !== "playlist"\) return true;/,
     "music library reconcile must not drop podcast pins it cannot resolve",
   );
   includes(

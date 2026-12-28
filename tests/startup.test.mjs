@@ -181,6 +181,31 @@ test("a feed read failure never removes a saved podcast tile", async t => {
   assert.ok(!env.commands.includes("music_save_home_pins"));
 });
 
+test("cold startup with missing selected media never writes a destructive snapshot and restores it when available", async t => {
+  const second = { ...track, id: "second", title: "Second", path: "C:/fixture/second.wav" };
+  const record = { ...snapshot([second]), homePins: [{ kind: "track", targetId: track.id, createdAt: 1 }],
+    playback: { ...snapshot([track, second]).playback, playHistory: [track.id, second.id] } };
+  let available = false;
+  const env = environment(t, { music_get_library_snapshot: () => ({ ...record, tracks: available ? [track, second] : [second] }) });
+  await env.mount();
+  await settleSaves();
+  assert.equal(document.querySelector("audio").getAttribute("src"), null, "the missing A is not replaced by B");
+  assert.equal(document.querySelector(`[data-pin-id="track:${track.id}"]`), null);
+  assert.deepEqual(env.calls.filter(c => ["music_save_home_pins", "music_save_playback_state"].includes(c.command)), []);
+  // Simulate a later open of the same SQLite snapshot after the file returns.
+  available = true;
+  await env.mount(h(App, { key: "reopened" }));
+  await settleSaves();
+  const audio = document.querySelector("audio");
+  Object.defineProperty(audio, "duration", { value: 120, configurable: true });
+  await act(async () => audio.dispatchEvent(new window.Event("loadedmetadata")));
+  assert.equal(audio.getAttribute("src"), `asset://${track.path}`);
+  assert.equal(audio.currentTime, 42);
+  assert.equal(audio.paused, true);
+  assert.ok(document.querySelector(`[data-pin-id="track:${track.id}"]`));
+  assert.deepEqual(env.calls.filter(c => ["music_save_home_pins", "music_save_playback_state"].includes(c.command)), []);
+});
+
 test("a recovered empty library reveals the real empty state only after recovery", async t => {
   const music = deferred(); const env = environment(t, { music_get_library_snapshot: () => music.promise });
   await env.mount(); assert.equal(document.querySelector(".quickplay"), null);

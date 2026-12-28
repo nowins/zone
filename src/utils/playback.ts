@@ -80,21 +80,21 @@ export function haveSameQueueItems(left: string[], right: string[]) {
   return counts.size === 0;
 }
 
-export function reconcileQueueWithLibrary(queue: string[], libraryIds: string[]) {
+/** A queue is user intent; availability is only a view for the transport. */
+export function projectPlayableQueue(queue: string[], libraryIds: string[]) {
+  if (queue.length === 0) return libraryIds;
   const validIds = new Set(libraryIds);
-  const preserved = queue.filter((id) => validIds.has(id));
-  if (preserved.length === queue.length && (queue.length > 0 || libraryIds.length === 0)) return queue;
-  return preserved.length > 0 ? preserved : [...libraryIds];
+  const playable = queue.filter(id => validIds.has(id));
+  return playable.length === queue.length ? queue : playable;
 }
 
+/** Initial selection only. A missing selection still owns its saved position. */
 export function reconcileActiveTrack(
   activeTrackId: string | null,
   queue: string[],
   libraryIds: string[],
 ) {
-  const validIds = new Set(libraryIds);
-  if (activeTrackId && validIds.has(activeTrackId)) return activeTrackId;
-  return queue.find((id) => validIds.has(id)) ?? libraryIds[0] ?? null;
+  return activeTrackId ?? projectPlayableQueue(queue, libraryIds)[0] ?? null;
 }
 
 
