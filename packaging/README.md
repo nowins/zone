@@ -74,6 +74,8 @@ npm run test:msix:hyperv -- -Config .tmp/msix-hyperv-config/matrix.json -Baselin
 
 自动流程包括：空库启动；调用正式扫描命令并显示两首夹具歌曲；通过正式本地音频协议读取 Range；从真实界面喜欢歌曲和创建列表；确认写入 SQLite；通过真实窗口关闭控件退出并核实进程结束；重新启动同一 exe，核对歌曲、喜欢、列表和关闭偏好。没有 mock IPC、替换前端或注入额外 Rust 测试宿主。失败尽量保存截图、HTML、驱动日志及 `result.json`，结果绑定来源和 exe hash，WebView2 profile 不上传。
 
+`npm run test:ci:assets -- --manifest <artifact manifest.json> --report <新的报告目录> --driver <msedgedriver.exe>` 使用同一原生 runner 的独立 CI 身份、真实 WebView2、生成的两首 30/31 秒 WAV 和独立 SQLite。先在测试库中通过正式持久化命令建立 A 的 8 次播放统计、收藏、歌单、队列、历史、固定磁贴及 6 秒暂停断点，再走真实 UI 扫描、改名和原路径恢复，逐阶段比较数据库与播放器状态。通过正式扫描命令提交父/子目录集合，验证重叠、禁用来源（区别于文件缺失）、重新启用和有效归属；目前设置界面没有禁用来源入口，因此这里不声称 UI 禁用测试。实际双击歌曲 B、播放、暂停、删除/恢复测试文件、最后通过 UI 确认清空，重新打开检查数据库清空而 WAV 哈希未变。产出 `music-asset-lifecycle.json`、各阶段截图和 runner `result.json`/Shell 对照。该单独场景不能与其他扩展参数合并（使用专有两文件夹具和清库步骤），12 分钟截止时间、Node 512 MiB 堆上限；只允许清理本次 runner 启动的隔离 exe 进程。真实身份和设备验证必须实际执行后才能记为通过，不覆盖 NTFS 路径别名、符号链接、托盘 WebView 重建或扬声器听感。
+
 `npm run test:ci:resources` 复用以上隔离检查，另生成 429 首 WAV 的临时资料库并实际播放一分钟。检查封面按需授权、暂停重启、进度与统计写入、切歌、播放队列、最小化和托盘恢复。另绕过界面串行队列，向真实宿主并发提交静音加载，逐轮检查仅一个请求成功、实际会话和曲目与成功回执一致，记录到 `simultaneous-loads.json`。前台和托盘分别从原生输出的音频帧核对合成音的 440 Hz 信号。托盘先确认正常采样关闭，再为测试临时取样。检查光焰隐藏时停绘、恢复时重绘。四声道兼容路径通过 Web Audio 分析器验证，返回原生音乐时检查元素释放和音频图挂起。只在本次 CI 身份数据库内设置计数触发器并准备离线播客，核对切换音源、倍速、长时隐藏和独立进度保存。产出 `music-resources.json` 和队列截图。可与 `--faults --baselines --mosaic` 合并在同一新产物上运行。该流程按低音量播放测试音，不修改系统音量、不读取系统输出，不能证明扬声器听感。
 
 运行 `npm run test:ci:artifact -- --handoff --journey` 可在交接检查之后，用生成的 59 首 WAV、封面和 80 行本地歌词检查 quickplay 标题与封面进入、按需显示的队列和歌词、窄窗减弱动效、跳转及返回。检查结果见 `journey.json`，其中可读时间为点击后前景合成不透明度首次达到 90% 的动画帧采样，只作同条件观察。

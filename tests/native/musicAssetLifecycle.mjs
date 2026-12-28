@@ -1,0 +1,243 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { existsSync } from 'node:fs';
+import { readFile, rename, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { hash, within } from './artifactSupport.mjs';
+
+// Reuses the normal artifact runner's verified isolated identity, real WebView2,
+// production IPC/UI and generated assets. No real library or user profile access.
+export async function checkMusicAssetLifecycle(context) {
+  const { report, dataDirectory, media, child, paths, originalHashes, restored,
+    script, asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot } = context;
+  const [pathA, pathB] = paths;
+  assert.ok(paths.every(path => within(media, path)) && within(media, child) && within(report, media));
+  assert.equal(restored.tracks.length, 2);
+  const a = restored.tracks.find(t => t.path === pathA), b = restored.tracks.find(t => t.path === pathB);
+  assert.ok(a && b && a.id !== b.id);
+  const list = restored.playlists.find(p => p.id !== 'favorites');
+  const favorite = restored.playlists.find(p => p.id === 'favorites');
+  assert.ok(list && favorite);
+  const ids = [a.id, b.id];
+  const parentSource = { path: media, name: 'Parent' }, childSource = { path: child, name: 'Child' };
+  const pin = { id: `track:${a.id}`, kind: 'track', targetId: a.id, createdAt: 100, size: 'medium', tone: 'cover', live: false };
+  const cases = [];
+  const result = { fixture: { ids, hashes: originalHashes, lengthsSeconds: [30, 31], initialPosition: 6, initialPlayCount: 8 },
+    cases, ok: false, boundaries: ['Seeded user activity via production persistence IPC (not eight real listens).',
+      'Directory selection changes use the actual scan command since the current Settings UI does not offer source disable.',
+      'No NTFS alias, case-spelling equivalence, symlink/junction behavior, audible-output, or tray-release/reconnect claim.'] };
+  const save = () => writeFile(join(report, 'music-asset-lifecycle.json'), JSON.stringify(result, null, 2));
+  const snapshot = () => invoke('music_get_library_snapshot');
+  const status = () => invoke('music_transport_status');
+  const waitPaused = (position, label) => until(async () => {
+    const s = await status(); return s?.id === a.id && !s.playing && Math.abs(s.position - position) < .1;
+  }, label);
+  const waitAbsent = label => until(async () => await status() === null, label);
+  const sqlite = () => {
+    const db = new DatabaseSync(join(dataDirectory, 'zone.sqlite'), { readOnly: true });
+    try {
+      db.exec('PRAGMA busy_timeout=2000; BEGIN');
+      return {
+        tracks: db.prepare(`SELECT t.id,t.path,t.folder_path,t.missing,t.title,s.play_count FROM music_tracks t
+          LEFT JOIN music_track_stats s ON t.id=s.track_id ORDER BY t.path`).all(),
+        folders: db.prepare('SELECT path,enabled FROM music_folders ORDER BY path').all(),
+        playback: db.prepare('SELECT active_track_id,position_ms FROM music_playback_state WHERE id=1').get() ?? null,
+        queue: db.prepare('SELECT track_id FROM music_queue_items ORDER BY position').all().map(r => r.track_id),
+        history: db.prepare('SELECT track_id FROM music_play_history ORDER BY position').all().map(r => r.track_id),
+        items: db.prepare('SELECT playlist_id,track_id FROM music_playlist_items ORDER BY playlist_id,position').all(),
+        pins: db.prepare('SELECT id,kind,target_id,size,tone,live FROM music_home_pins ORDER BY position').all(),
+      };
+    } finally { db.close(); }
+  };
+  const ui = () => script(() => ({ player: document.querySelector('.zune-progress-heading')?.textContent?.trim(),
+    bar: Number(document.querySelector('.zune-progress input')?.value),
+    playTitle: document.querySelector('.zune-play')?.title,
+    element: { paused: document.querySelector('audio')?.paused, source: document.querySelector('audio')?.currentSrc },
+    note: document.querySelector('.scan-state')?.textContent,
+    pins: [...document.querySelectorAll('[data-pin-id]')].map(node => node.dataset.pinId),
+    rows: [...document.querySelectorAll('.collection-track-row')].map(node => ({ title: node.querySelector('strong')?.textContent,
+      favorite: node.querySelector('.collection-track-favorite')?.getAttribute('aria-pressed') })) }));
+  async function capture(label) {
+    // Position/playlist/pin writes are debounced by 250/400ms; allow a full idle interval.
+    await delay(1250);
+    const s = await snapshot();
+    const row = { label, at: new Date().toISOString(), revision: s.libraryRevision,
+      tracks: s.tracks.map(t => ({ id: t.id, path: t.path })), folders: s.folders,
+      playback: s.playback, playlists: s.playlists, pins: s.homePins, db: sqlite(), native: await status(), ui: await ui() };
+    cases.push(row); await save(); await screenshot(`asset-${label}`); return row;
+  }
+  const rowFor = (row, id) => row.db.tracks.find(t => t.id === id);
+  const enabled = row => row.db.folders.filter(f => f.enabled).map(f => f.path).sort();
+  const visibleIds = row => row.tracks.map(t => t.id).sort();
+  const visibleTitles = row => row.ui.rows.map(t => t.title).sort();
+  function preserve(row, position = 6) {
+    assert.equal(row.playback.activeTrackId, a.id, `${row.label}: durable selected ID`);
+    assert.equal(row.playback.positionSeconds, position, `${row.label}: bookmark`);
+    assert.deepEqual(row.playback.queue, ids);
+    assert.deepEqual(row.playback.playHistory, [a.id]);
+    assert.deepEqual(row.playlists.find(p => p.id === 'favorites')?.trackIds, [a.id]);
+    assert.deepEqual(row.playlists.find(p => p.id === list.id)?.trackIds, ids);
+    assert.ok(row.pins.some(p => p.id === pin.id && p.targetId === a.id && p.size === pin.size));
+    assert.equal(row.db.playback?.active_track_id, a.id);
+    assert.equal(row.db.playback?.position_ms, position * 1000);
+    assert.deepEqual(row.db.queue, ids); assert.deepEqual(row.db.history, [a.id]);
+    assert.deepEqual(row.db.items.filter(i => i.playlist_id === list.id).map(i => i.track_id), ids);
+    assert.deepEqual(row.db.items.filter(i => i.playlist_id === 'favorites').map(i => i.track_id), [a.id]);
+    assert.ok(row.db.pins.some(p => p.id === pin.id && p.target_id === a.id && p.size === pin.size && p.live === 0));
+    assert.equal(rowFor(row, a.id)?.play_count, 8);
+    assert.equal(row.ui.element.paused, true);
+    assert.notEqual(row.ui.playTitle, '暂停');
+  }
+  function pausedA(row, position = 6) {
+    preserve(row, position);
+    assert.ok(Math.abs(row.ui.bar - position) < .1, `${row.label}: restored clock`);
+    assert.ok(row.ui.player?.includes(a.title), `${row.label}: original title`);
+    assert.ok(row.native?.id === a.id && !row.native.playing && Math.abs(row.native.position - position) < .1,
+      `${row.label}: real paused native decoder`);
+  }
+  function unavailable(row, position = 6) {
+    preserve(row, position);
+    assert.ok(!row.ui.player?.includes(b.title), `${row.label}: B was not substituted`);
+    assert.equal(row.native, null, `${row.label}: no invisible native source`);
+    assert.equal(row.ui.element.source ?? '', '', `${row.label}: no element media source`);
+  }
+  const quickplay = async () => {
+    // Existing primary pivot label, same entry users use; if already on Quickplay it is harmless.
+    await clickText('//nav[@aria-label="主要导航"]', 'quickplay');
+    await until(() => script(() => !!document.querySelector('.quickplay')), 'Quickplay ready');
+  };
+  const songs = async () => {
+    await clickText('//nav[@aria-label="主要导航"]', '收藏');
+    await clickText('//nav[@aria-label="收藏视图"]', '歌曲');
+  };
+  const settings = async () => {
+    if (!await script(() => document.querySelector('.titlebar-settings')?.classList.contains('active'))) {
+      await click('css selector', '.titlebar-settings');
+    }
+    await clickText('//nav[@aria-label="设置分区"]', '音乐');
+    await until(() => script(() => !!document.querySelector('.scan-state')), 'Settings scan controls');
+  };
+  async function manualScan(predicate, label) {
+    await settings();
+    await until(() => script(() => {
+      const b = [...document.querySelectorAll('button')].find(e => e.textContent.trim() === '重新扫描资料库');
+      if (!b || b.disabled) return false;
+      b.click(); return true;
+    }), `${label}: manual scan`);
+    await until(async () => !await script(() => !!document.querySelector('.scan-state.scanning')) && predicate(await snapshot()), `${label}: applied scan`, 30000);
+  }
+  async function changeSources(folders) {
+    const reply = await asynchronous(async folders => {
+      const api = window.__TAURI_INTERNALS__, progress = api.transformCallback(() => {});
+      try { return await api.invoke('music_scan_library', { folders, progress: '__CHANNEL__:' + progress }); }
+      finally { api.unregisterCallback(progress); }
+    }, folders);
+    assert.ok(reply && Array.isArray(reply.tracks), 'Real scan result expected');
+    await closeNormally(); await launch();
+    return reply;
+  }
+  async function seed(position) {
+    await invoke('music_save_playlists', { playlists: [{ ...favorite, trackIds: [a.id] }, { ...list, trackIds: ids }], removedIds: [] });
+    await invoke('music_save_home_pins', { pins: [pin] });
+    await invoke('music_save_track_activity', { activity: { [a.id]: { addedAt: 100, playCount: 8, completedCount: 5, skipCount: 2, lastPlayedAt: 200 } } });
+    await invoke('music_save_playback_state', { playback: { activeTrackId: a.id, positionSeconds: position, queue: ids,
+      playHistory: [a.id], volume: 0.0001, shuffle: false, repeat: 'off', selectedPlaylistId: list.id } });
+    await closeNormally(); await launch();
+    await waitPaused(position, 'Seeded A paused');
+  }
+  const renamed = join(media, 'Renamed original.wav');
+  const shelfB = join(report, 'removed-B.wav');
+  assert.ok(!existsSync(renamed) && !existsSync(shelfB));
+  try {
+    await seed(6);
+    const before = await capture('baseline'); pausedA(before);
+    assert.ok(before.ui.pins.includes(pin.id));
+    await rename(pathA, renamed);
+    await manualScan(s => !s.tracks.some(t => t.id === a.id) && s.tracks.some(t => t.path === renamed), 'rename');
+    await quickplay(); await waitAbsent('Missing A released native source');
+    const missing = await capture('rename-missing'); unavailable(missing);
+    assert.equal(rowFor(missing, a.id).missing, 1);
+    assert.ok(!missing.ui.pins.includes(pin.id), 'Unavailable pin is hidden, not deleted');
+    assert.equal(hash(await readFile(renamed)), originalHashes[0]);
+    await rename(renamed, pathA);
+    await manualScan(s => s.tracks.some(t => t.id === a.id && t.path === pathA), 'return-original');
+    await quickplay();
+    await waitPaused(6, 'A resumed paused');
+    const returned = await capture('restored-path'); pausedA(returned);
+    assert.ok(returned.ui.pins.includes(pin.id));
+    assert.equal(rowFor(returned, a.id).missing, 0);
+
+    // B: real parent and child directory overlap; both contain distinct fixture WAVs.
+    await changeSources([parentSource, childSource]); await songs(); await waitPaused(6, 'Overlapping sources reopened A paused');
+    const overlap = await capture('overlap-restart'); pausedA(overlap);
+    assert.deepEqual(visibleIds(overlap), [...ids].sort()); assert.deepEqual(visibleTitles(overlap), [a.title, b.title].sort());
+    assert.deepEqual(enabled(overlap), [media, child].sort());
+    assert.equal(overlap.db.tracks.filter(t => t.missing === 0).length, 2);
+    await seed(1.25);
+    await changeSources([childSource]); await songs(); await waitAbsent('Parent disabled: no native source');
+    const disabledParent = await capture('parent-disabled'); unavailable(disabledParent, 1.25);
+    assert.deepEqual(visibleIds(disabledParent), [b.id]); assert.deepEqual(visibleTitles(disabledParent), [b.title]);
+    assert.deepEqual(enabled(disabledParent), [child]);
+    assert.equal(rowFor(disabledParent, a.id).missing, 0, 'Disabled directory is not physical file loss');
+    await changeSources([]); await songs(); await waitAbsent('All disabled: no native source');
+    const disabledAll = await capture('all-disabled-restart'); unavailable(disabledAll, 1.25);
+    assert.deepEqual(visibleIds(disabledAll), []); assert.deepEqual(visibleTitles(disabledAll), []); assert.deepEqual(enabled(disabledAll), []);
+    assert.equal(rowFor(disabledAll, a.id).missing, 0); assert.equal(rowFor(disabledAll, b.id).missing, 0);
+    await changeSources([parentSource]); await songs(); await waitPaused(1.25, 'Parent re-enabled: A paused');
+    const reenabled = await capture('parent-enabled'); pausedA(reenabled, 1.25);
+    assert.deepEqual(visibleIds(reenabled), [...ids].sort()); assert.deepEqual(visibleTitles(reenabled), [a.title, b.title].sort());
+    assert.deepEqual(enabled(reenabled), [media]);
+    assert.equal(rowFor(reenabled, b.id).folder_path, media);
+
+    await songs();
+    await script(id => {
+      const song = document.querySelector(`.collection-track-main[data-collection-focus$=":${id}"]`);
+      if (!song) throw Error('Expected B track row');
+      song.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+    }, b.id);
+    await until(async () => { const s = await status(); return s?.id === b.id && s.playing && s.position > .25; }, 'Explicit B selection starts real playback');
+    await click('css selector', '.zune-play');
+    await until(async () => { const s = await status(); return s?.id === b.id && !s.playing; }, 'Pause B');
+    const explicit = await capture('explicit-B');
+    assert.equal(explicit.playback.activeTrackId, b.id);
+    assert.equal(explicit.db.history[0], b.id);
+    assert.ok(explicit.db.history.includes(a.id));
+    assert.equal(explicit.native?.id, b.id); assert.equal(explicit.native.playing, false);
+
+    // B's effective owner changed to Parent. A genuine disappearance now sets missing,
+    // unlike disabling Child. Return B's bytes even if a test assertion fails.
+    await rename(pathB, shelfB);
+    await manualScan(s => !s.tracks.some(t => t.id === b.id), 'physical-B-loss');
+    await closeNormally(); await launch(); await songs(); await waitAbsent('Physical B missing: no native source');
+    const deleted = await capture('physical-B-loss-restart');
+    assert.deepEqual(visibleIds(deleted), [a.id]); assert.deepEqual(visibleTitles(deleted), [a.title]);
+    assert.equal(rowFor(deleted, b.id).missing, 1);
+    assert.equal(deleted.playback.activeTrackId, b.id);
+    assert.equal(deleted.playback.positionSeconds, explicit.playback.positionSeconds);
+    assert.ok(deleted.db.history.includes(b.id) && deleted.db.history.includes(a.id));
+    assert.equal(deleted.native, null);
+    await rename(shelfB, pathB);
+    await manualScan(s => s.tracks.some(t => t.id === b.id && t.path === pathB), 'return-B');
+
+    await settings(); await click('css selector', '.settings-danger-action');
+    assert.ok(await script(() => document.querySelector('[role="dialog"]')?.textContent.includes('确认清空')));
+    await click('css selector', '[role="dialog"] button[type="submit"]');
+    await until(async () => (await snapshot()).tracks.length === 0 && sqlite().tracks.length === 0, 'Explicit clear persisted');
+    await closeNormally(); await launch();
+    const cleared = await capture('explicit-clear-restart');
+    assert.deepEqual(visibleIds(cleared), []); assert.deepEqual(cleared.db.tracks, []);
+    assert.deepEqual(cleared.db.queue, []); assert.deepEqual(cleared.db.history, []);
+    assert.deepEqual(cleared.db.items, []); assert.deepEqual(cleared.db.pins, []); assert.deepEqual(cleared.db.folders, []);
+    assert.equal(cleared.playback.activeTrackId, null); assert.equal(cleared.native, null);
+    for (const [i, path] of paths.entries()) assert.equal(hash(await readFile(path)), originalHashes[i]);
+    result.ok = true;
+  } catch (error) {
+    result.error = error.stack ?? String(error); throw error;
+  } finally {
+    if (existsSync(renamed) && !existsSync(pathA)) await rename(renamed, pathA);
+    if (existsSync(shelfB) && !existsSync(pathB)) await rename(shelfB, pathB);
+    await save();
+  }
+  return result;
+}

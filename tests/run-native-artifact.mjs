@@ -8,11 +8,16 @@ import { hash, validateArtifact, verifyShellIsolation, writeWave } from './nativ
 
 if (process.platform !== 'win32') throw Error('Native artifact smoke requires a Windows desktop and WebView2.');
 const root = resolve(import.meta.dirname, '..');
+const assetLifecycle = process.argv.includes('--asset-lifecycle');
+if (assetLifecycle && ['--resources', '--faults', '--handoff', '--journey', '--baselines', '--mosaic'].some(flag => process.argv.includes(flag))) {
+  throw Error('Asset lifecycle uses its own two-file fixture and destructive isolated clear case; run independently.');
+}
 const argument = (name, fallback) => { const i = process.argv.indexOf(`--${name}`); return i < 0 ? fallback : process.argv[i + 1]; };
 const suppliedManifest = argument('manifest', undefined);
 const manifestPath = suppliedManifest ?? JSON.parse(await readFile(join(root, '.tmp/ci-native/latest.json'), 'utf8')).manifest;
 const { manifest, executable } = await validateArtifact(resolve(manifestPath));
 const report = resolve(argument('report', join(dirname(dirname(executable)), 'smoke')));
+if (assetLifecycle && existsSync(report)) throw Error('Asset lifecycle requires a fresh report directory.');
 await mkdir(report, { recursive: true });
 const driverPath = resolve(argument('driver', join(root, '.tmp/ci-tools/msedgedriver.exe')));
 if (!existsSync(driverPath)) throw Error('Run scripts/ci/setup-webdriver.ps1 first.');
@@ -31,8 +36,10 @@ const shellBefore = captureShellIdentity();
 await writeFile(join(report, 'shell-before.json'), JSON.stringify(shellBefore, null, 2));
 const media = join(report, 'media');
 await mkdir(media);
-const paths = [join(media, 'CI Sample One.wav'), join(media, 'CI Sample Two.wav')];
-const originalHashes = await Promise.all(paths.map(path => writeWave(path)));
+const child = join(media, 'Child');
+if (assetLifecycle) await mkdir(child);
+const paths = [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
+const originalHashes = await Promise.all(paths.map((path, i) => writeWave(path, assetLifecycle ? { seconds: 30 + i } : {})));
 const server = createServer();
 await new Promise(yes => server.listen(0, '127.0.0.1', yes));
 const port = server.address().port;
@@ -46,7 +53,9 @@ driver.stdout.pipe(log, { end: false }); driver.stderr.pipe(log, { end: false })
 let driverError;
 driver.on('error', error => { driverError = error; });
 let session;
+let mayOwnAssetProcess = false;
 const steps = [];
+const assetDeadline = assetLifecycle ? Date.now() + 12 * 60_000 : Infinity;
 const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.executableSha256, identifier: manifest.identifier,
   startedAt: new Date().toISOString(), ok: false, steps,
   coverage: { core: false, sqliteLock: false, unavailableSource: false, shellIsolation: false },
@@ -55,6 +64,11 @@ const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.exec
 async function record(name, details = {}) { steps.push({ name, at: new Date().toISOString(), ...details }); console.log(name); }
 async function request(method, path, body, timeout = 90000) {
   if (driverError) throw driverError;
+  if (method !== 'DELETE' && assetLifecycle) {
+    const remaining = assetDeadline - Date.now();
+    if (remaining <= 0) throw Error('Asset lifecycle exceeded its 12-minute deadline.');
+    timeout = Math.min(timeout, remaining);
+  }
   const response = await fetch(address + path, { method, body: body === undefined ? undefined : JSON.stringify(body),
     headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(timeout) });
   const value = await response.json();
@@ -132,6 +146,7 @@ async function closeNormally() {
 try {
   assert.equal(ownedProcesses().length, 0, 'Refuse an already running artifact.');
   await until(() => request('GET', '/status', undefined, 3000), 'WebDriver ready', 15000);
+  mayOwnAssetProcess = assetLifecycle; // Only after we proved the executable was not running.
   await launch();
   await record('This build launched with an empty isolated library');
   assert.equal((await invoke('music_get_library_snapshot')).tracks.length, 0);
@@ -282,6 +297,13 @@ try {
     outcome.coverage.mosaicFrames = true;
     await record('WebGL 1 and 2 wall updates matched every pixel of the full redraw');
   }
+  if (assetLifecycle) {
+    const { checkMusicAssetLifecycle } = await import('./native/musicAssetLifecycle.mjs');
+    outcome.musicAssetLifecycle = await checkMusicAssetLifecycle({ report, dataDirectory, media, child, paths, originalHashes, restored,
+      command, script, asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot });
+    outcome.coverage.musicAssetLifecycle = true;
+    await record('Real asset lifecycle, source membership, durable user state and explicit clear passed');
+  }
   await closeNormally();
   for (let i = 0; i < paths.length; i++) assert.equal(hash(await readFile(paths[i])), originalHashes[i], 'Source audio must remain unchanged.');
   outcome.coverage.core = true;
@@ -315,6 +337,23 @@ try {
   process.exitCode = 1;
 } finally {
   if (session) await request('DELETE', `/session/${session}`, undefined, 10000).catch(() => {});
+  // Failed lifecycle cases must never leave a native test process running. Only
+  // the fresh, validated artifact's own PID may be terminated, after checking
+  // its executable path again; do not touch the installed Zone or other apps.
+  if (mayOwnAssetProcess) {
+    try {
+      for (const pid of ownedProcesses()) {
+        assert.ok(Number.isSafeInteger(pid) && pid > 0, "Invalid owned PID");
+        const stopped = spawnSync('powershell.exe', ['-NoProfile', '-Command', `
+          $p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue
+          if ($p) { if ($p.Path -ne $env:ZONE_CI_TEST_APP) { throw 'Unexpected executable path' }; Stop-Process -Id $p.Id -ErrorAction Stop }
+        `], { windowsHide: true, timeout: 15000, env: { ...process.env, ZONE_CI_TEST_APP: executable } });
+        assert.equal(stopped.status, 0, 'Could not stop isolated artifact: ' + String(stopped.stderr));
+      }
+    } catch (e) {
+      outcome.ok = false; outcome.error = [outcome.error, String(e)].filter(Boolean).join('\n'); process.exitCode = 1;
+    }
+  }
   driver.stdout.unpipe(log); driver.stderr.unpipe(log);
   driver.kill(); log.end();
   try {
