@@ -82,3 +82,8 @@
 - SQLite [randomblob](https://sqlite.org/lang_corefunc.html)、[ALTER TABLE general procedure](https://sqlite.org/lang_altertable.html)；使用现有引擎特性，不发明迁移框架。
 - MusicBrainz Picard [AcoustID](https://picard-docs.musicbrainz.org/en/latest/tutorials/acoustid.html)：声学指纹可在不同编码的相似录音间归组，是候选来源而非用户实例归属证明。beets [duplicates plugin](https://beets.readthedocs.io/en/latest/plugins/duplicates.html)：重复检测与明确去重/复制等动作分开，支持缓存计算的 checksum；可借鉴不默认合并、按需检查。
 - 本地已使用的 Symphonia 0.5.5 官方源码 `symphonia-core/src/formats.rs`、`codecs.rs`；Lofty 0.22.4 已由 `library.rs` 调用。正式实现仍需在 Zone 真实 Rust 入口验证，不以独立 FFmpeg 样本替代。
+## 2026-12-28 实际 Rust 编码证据补充（独立实验，不作为已启用功能）
+
+候选 `170818e585e0dbf4b32ca74462b6709037ca2f7c`（本地 `zone-audio-evidence` 分支，未合主；证据工作区 `D:/Projects/zone-audio-evidence`）。现有 Symphonia 0.5.5 / SHA-256，实际 `cargo test --locked --release --lib music::audio_evidence::tests -- --nocapture` 6/6 通过（3m26s 编译、0.03s 测试）。`tests/fixtures/identity-evidence/README.md`、固定 SHA 与合成音频生成脚本在该提交，实际日志 `.tmp/audio-evidence/cargo-test-01.log`。WAV、FLAC、带可靠帧数与间隙参数的 MP3、完整单流 Vorbis OGG 的实测无重编码改标签场景确认成功；同文件对象、版本完全相同的录音覆盖能被完整内容变更检测。五类截断、多音轨、OGG CRC/链式及无可靠时序的 MP3 未误确认。
+
+M4A 真实负例：AAC 完整编码包 hash 不变，但取消 edit list 后解码 PCM 变化。不能凭相同音频包宣称相同播放内容。现有公开参数门槛/时序证据不足，本实验明确返回不确认，不等于不支持播放。整个实验每次两遍全文件读取加解复用（OGG另行窄完整性检查），不能每次全曲库应用。正式候选只选择可说明、有限且必要的可信范围，并同时实现位置归属、用户关系、迁移与实际两路播放授权；不能将这段实验的格式能力或成本当作正式功能验收。
