@@ -1,3 +1,10 @@
+/* The music stage exposes this static wash only during the dissolve.
+   Sample the original ellipse instead of compiling a full-window gradient. */
+.shell-now-playing:has(.now-playing-stage) {
+  background-image: url("./stage-wash.png");
+  background-size: 100% 100%;
+}
+
 .now-playing-stage {
   --now-transport-height: 74px;
   --now-panel-gap: 18px;
@@ -563,6 +570,41 @@
   width: 96px;
   opacity: 0.76;
   pointer-events: auto;
+}
+
+/* At 2x both tracks have integral device edges. Keep the gradient for
+   other scales where separate rectangles round their boundaries differently. */
+@media (resolution: 2dppx) and (forced-colors: none) {
+  .now-transport :is(.zune-progress, .zune-volume) input {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .now-transport :is(.zune-progress, .zune-volume) input::-webkit-slider-runnable-track {
+    background: transparent;
+  }
+
+  .now-transport :is(.zune-progress, .zune-volume) input::before,
+  .now-transport :is(.zune-progress, .zune-volume) input::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    top: calc(50% - 1px);
+    height: 2px;
+    pointer-events: none;
+  }
+
+  .now-transport :is(.zune-progress, .zune-volume) input::before {
+    left: 0;
+    width: var(--range-progress, 0%);
+    background: rgba(var(--surface-bright), 0.92);
+  }
+
+  .now-transport :is(.zune-progress, .zune-volume) input::after {
+    left: var(--range-progress, 0%);
+    right: 0;
+    background: rgba(var(--surface-ink), 0.24);
+  }
 }
 
 .now-transport .zune-volume-icon {

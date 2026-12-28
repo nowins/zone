@@ -136,6 +136,8 @@ quickplay 和音乐播放舞台的标题栏、底栏及固定操作图标使用 
 
 ### 4.2 播放 chrome
 
+- 音乐舞台淡入时露出的深色背景沿用 `base.css` 的椭圆渐变。静态采样表 `src/styles/stage-wash.png` 为 128×128，按像素中心的归一化坐标计算，圆心为 (0.54, 0.44)，半轴为 (0.54, 0.56) × √2 × 0.53，RGB 为 (80, 48, 70)，透明度由中心 0.09 线性衰减到 0。底色仍由主题提供。
+- 正在播放的进度和音量滑轨在 2 倍像素比、非强制颜色时用相邻的两块色面呈现。其他比例保留连续坐标上的原渐变，避免边缘分别取整。拇指、悬停、焦点与输入继续使用原生 range。修改颜色或几何后用 `tests/native/stagePaint.mjs` 随页面交接测试比对背景和滑轨。
 - 正在播放场景最外层使用 `overflow: clip` 裁切背景与幽灵文字，不作为滚动容器，避免聚焦或 `scrollIntoView` 横向移走返回键、曲目卡及播放条；队列与歌词仍在各自内部滚动。
 - `PlayerBar` / `PodcastPlayerBar`：底部 74px 常驻；媒体源二选一，互斥。
 - `TransportControls`、`PlaybackProgress`：极简线性控制；图标切换用 `motion-icon-swap`，收藏确认用 `motion-confirm`。

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { checkStagePaint } from './stagePaint.mjs';
 import { execFile } from 'node:child_process';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -138,6 +139,7 @@ export async function checkSurfaceHandoff({ report, command, script, asynchronou
     assert.equal(glow.differences, 0, 'Glow damage must match full clearing at every pixel');
     for (const [width, height] of [[1180, 760], [920, 620]]) {
       await resize(width, height);
+      await checkStagePaint({ report, script, asynchronous, screenshot }, width);
       await checkIcons(['.titlebar .window-controls svg', '.player .zune-play svg']);
       const title = await script(() => {
         const ghost = document.querySelector('.quickplay-ghost');
