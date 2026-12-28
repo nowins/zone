@@ -62,7 +62,7 @@ export async function checkMusicAssetLifecycle(context) {
     // Position/playlist/pin writes are debounced by 250/400ms; allow a full idle interval.
     await delay(1250);
     const s = await snapshot();
-    const row = { label, at: new Date().toISOString(), revision: s.libraryRevision,
+    const row = { label, at: new Date().toISOString(), revision: s.libraryRevision, hasLibrary: s.hasLibrary,
       tracks: s.tracks.map(t => ({ id: t.id, path: t.path })), folders: s.folders,
       playback: s.playback, playlists: s.playlists, pins: s.homePins, db: sqlite(), native: await status(), ui: await ui() };
     cases.push(row); await save(); await screenshot(`asset-${label}`); return row;
@@ -180,9 +180,18 @@ export async function checkMusicAssetLifecycle(context) {
     assert.deepEqual(visibleIds(disabledParent), [b.id]); assert.deepEqual(visibleTitles(disabledParent), [b.title]);
     assert.deepEqual(enabled(disabledParent), [child]);
     assert.equal(rowFor(disabledParent, a.id).missing, 0, 'Disabled directory is not physical file loss');
+    // Prior versions misclassified this healthy library as brand-new and tried
+    // importing a residual legacy key. Corrupt test-only legacy must not block
+    // recovery or be consumed. Keep it until the explicit library clear.
+    const legacy = '{damaged residual legacy';
+    await script(value => localStorage.setItem('zone-player-state-v1', value), legacy);
     await changeSources([]); await songs(); await waitAbsent('All disabled: no native source');
     const disabledAll = await capture('all-disabled-restart'); unavailable(disabledAll, 1.25);
     assert.deepEqual(visibleIds(disabledAll), []); assert.deepEqual(visibleTitles(disabledAll), []); assert.deepEqual(enabled(disabledAll), []);
+    assert.equal(disabledAll.hasLibrary, true, 'All-disabled still owns durable library');
+    assert.equal(await script(() => localStorage.getItem('zone-player-state-v1')), legacy);
+    assert.equal(await script(() => localStorage.getItem('zone-player-state-v1-backup')), null);
+    disabledAll.residualLegacyPreserved = true; await save();
     assert.equal(rowFor(disabledAll, a.id).missing, 0); assert.equal(rowFor(disabledAll, b.id).missing, 0);
     await changeSources([parentSource]); await songs(); await waitPaused(1.25, 'Parent re-enabled: A paused');
     const reenabled = await capture('parent-enabled'); pausedA(reenabled, 1.25);
@@ -230,6 +239,8 @@ export async function checkMusicAssetLifecycle(context) {
     assert.deepEqual(cleared.db.queue, []); assert.deepEqual(cleared.db.history, []);
     assert.deepEqual(cleared.db.items, []); assert.deepEqual(cleared.db.pins, []); assert.deepEqual(cleared.db.folders, []);
     assert.equal(cleared.playback.activeTrackId, null); assert.equal(cleared.native, null);
+    assert.equal(cleared.hasLibrary, false, 'Explicit clear removes library existence');
+    assert.equal(await script(() => localStorage.getItem('zone-player-state-v1')), null);
     for (const [i, path] of paths.entries()) assert.equal(hash(await readFile(path)), originalHashes[i]);
     result.ok = true;
   } catch (error) {

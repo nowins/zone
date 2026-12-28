@@ -715,7 +715,9 @@ pub(crate) fn load_library_snapshot(state: &MusicState) -> Result<MusicLibrarySn
   let folders = list_folders(&connection)?;
   let tracks = list_tracks(&connection)?;
   Ok(MusicLibrarySnapshot {
-    has_library: !folders.is_empty() || !tracks.is_empty(),
+    // Availability is a view, not proof that this is a brand-new database.
+    // A library with disabled folders or missing tracks must never retry legacy import.
+    has_library: table_has_rows(&connection, "music_folders")? || table_has_rows(&connection, "music_tracks")?,
     folders,
     tracks,
     playlists: list_playlists(&connection)?,
@@ -1488,6 +1490,7 @@ mod tests {
   #[test]
   fn source_consistency_disable_reenable_retains_all_user_records() {
     let (state, root, parent, child, a, b) = source_consistency_fixture("disabled");
+    assert!(!load_library_snapshot(&state).unwrap().has_library, "a truly new library is still eligible for legacy import");
     let scan = |folders| scan_and_store_library_controlled(&state, folders, &|| false, &|_| {}).unwrap();
     scan(vec![parent.clone(), child.clone()]);
     save_track_activity(&state, serde_json::from_value(serde_json::json!({ a.clone(): {
@@ -1526,6 +1529,7 @@ mod tests {
     assert_eq!(hidden.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec![b.as_str()]);
     assert!(none.tracks.is_empty());
     assert!(none_restarted.tracks.is_empty());
+    assert!(none_restarted.has_library, "all-disabled is an existing library, not a legacy migration candidate");
     assert_eq!(count, 2);
     assert_eq!(missing, 0, "disabled is not missing");
     assert_eq!(plays, 8);

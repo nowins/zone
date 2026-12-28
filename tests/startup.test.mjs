@@ -206,6 +206,22 @@ test("cold startup with missing selected media never writes a destructive snapsh
   assert.deepEqual(env.calls.filter(c => ["music_save_home_pins", "music_save_playback_state"].includes(c.command)), []);
 });
 
+test("disabled but durable music library does not attempt legacy migration", async t => {
+  // Native snapshot contract: disabled sources hide all tracks but still own durable data.
+  const record = { ...snapshot([]), hasLibrary: true, playback: { ...snapshot().playback, playHistory: [track.id] },
+    homePins: [{ id: `track:${track.id}`, kind: "track", targetId: track.id, createdAt: 1 }],
+    trackActivity: { [track.id]: { addedAt: 1, playCount: 8, completedCount: 5, skipCount: 2 } } };
+  const env = environment(t, { music_get_library_snapshot: () => record });
+  const legacy = "{damaged residual legacy";
+  localStorage.setItem("zone-player-state-v1", legacy);
+  await env.mount(); await settleSaves();
+  assert.ok(document.querySelector(".quickplay"), "healthy all-disabled database must open without legacy recovery");
+  assert.equal(document.querySelector(".startup-view"), null);
+  assert.equal(localStorage.getItem("zone-player-state-v1"), legacy);
+  assert.ok(!env.commands.includes("music_import_legacy_player_state"));
+  assert.ok(!env.commands.includes("music_save_playback_state"));
+});
+
 test("a recovered empty library reveals the real empty state only after recovery", async t => {
   const music = deferred(); const env = environment(t, { music_get_library_snapshot: () => music.promise });
   await env.mount(); assert.equal(document.querySelector(".quickplay"), null);
