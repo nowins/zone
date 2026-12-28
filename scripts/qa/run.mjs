@@ -26,12 +26,23 @@ export function selectLayers(files) {
   const recommended = new Set(['fast']);
   if (native) recommended.add('artifact');
   if (persistence) { recommended.add('artifact'); recommended.add('faults'); }
-  const mosaic = paths.some(path => /^src\/utils\/(irisGpuRenderer|mosaicGpuWall|nowPlayingWall)\.ts$/.test(path)
-    || path === 'src/components/NowPlayingMosaicCanvas.tsx' || /^tests\/native\/mosaicFrame(s|Fixture)\.mjs$/.test(path));
-  if (mosaic || paths.some(path => /^src\/(views|components|styles|motion)\//.test(path) || path === 'src/styles.css')) recommended.add('visual');
+  const stage = paths.some(path => path === 'src/App.tsx' || path === 'src/app/coverAccess.ts'
+    || /^src\/(views\/(Quickplay|NowPlaying)View|components\/(AudioGlowCanvas|NowPlayingMosaicCanvas|NowPlayingArtistCanvas|PlaybackProgress))\.tsx$/.test(path)
+    || /^src\/(motion\/surface(Snapshot|Transition)|hooks\/use(Navigation|PlaybackPosition))\.ts$/.test(path)
+    || /^src\/utils\/(irisGpuRenderer|mosaic\w+|nowPlaying(Wall|Canvas)|visualizerBus|zuneSpectrumGlow)\.ts$/.test(path)
+    || /^src\/styles\/((base|motion|now-playing|quickplay|player)\.css|stage-wash\.png)$/.test(path)
+    || /^tests\/native\/(mosaicFrame(s|Fixture)|glowFrameFixture|surfaceHandoff|quickplayJourney|stagePaint)\.mjs$/.test(path));
+  const index = paths.some(path => /^src\/(lyrics\/(providers|amllResume)|utils\/(amllTtml|lyricsProviders))\.ts$/.test(path)
+    || /^src-tauri\/src\/lyrics_provider(\/amll)?\.rs$/.test(path));
+  if (stage || paths.some(path => /^src\/(views|components|styles|motion)\//.test(path) || path === 'src/styles.css')) recommended.add('visual');
   const background = paths.some(path => /^src-tauri\/src\/tray(\.rs|\/)|^src\/(hooks\/useTrayRelease|app\/(nativeEvents|viewRequests)|lyrics\/amllResume)\.ts$|^tests\/native\/(background|foreground)/.test(path)
     || path === 'scripts/qa/background.mjs');
-  if (mosaic || background || paths.some(path => /useCollection|collectionEntities|useNativeWindowVisibility|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
+  const checks = [];
+  if (stage) checks.push('播放交接与持续绘制见 --handoff、--journey 和 --mosaic');
+  if (index) checks.push('AMLL 检查索引复用、候选评分和有界重连');
+  if (background) checks.push('后台播放检查托盘释放与重连');
+  if (checks.length) reasons.performance = checks.join('。') + '。资源口径见 design/engineering/performance.md。';
+  if (checks.length || paths.some(path => /useCollection|collectionEntities|useNativeWindowVisibility|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
   if (background || paths.some(path => /useAudioEngine|usePlaybackControls|nativePlayback|audio_protocol|audio_transcode|system_media/.test(path)
     || /^src-tauri\/(playback\/|src\/playback(\.rs|\/))/.test(path)
     || path === 'scripts/qa/playback.mjs' || path === 'tests/native/musicResources.mjs')) recommended.add('hardware');

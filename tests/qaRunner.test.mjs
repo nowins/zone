@@ -33,6 +33,27 @@ test('risk selection retains specialized persistence, device and installer requi
   assert.ok(required(['src/styles/player.css']).includes('visual'));
 });
 
+test('performance planning includes the full stage handoff, artwork and index paths', () => {
+  const performance = path => selectLayers([path]).layers.find(row => row.id === 'performance');
+  for (const file of ['src/App.tsx', 'src/motion/surfaceSnapshot.ts', 'src/motion/surfaceTransition.ts',
+    'src/hooks/useNavigation.ts', 'src/hooks/usePlaybackPosition.ts', 'src/views/NowPlayingView.tsx',
+    'src/styles/now-playing.css', 'src/styles/stage-wash.png', 'src/styles/quickplay.css', 'src/styles/player.css',
+    'src/components/AudioGlowCanvas.tsx', 'src/components/PlaybackProgress.tsx', 'src/app/coverAccess.ts',
+    'src/utils/nowPlayingCanvas.ts', 'src/utils/mosaicProjection.ts', 'src/utils/zuneSpectrumGlow.ts',
+    'tests/native/stagePaint.mjs', 'tests/native/surfaceHandoff.mjs', 'tests/native/quickplayJourney.mjs']) {
+    const row = performance(file);
+    assert.ok(row.recommended && row.status === 'not-run', file);
+    assert.match(row.reason, /--handoff/);
+  }
+  for (const file of ['src/lyrics/providers.ts', 'src/utils/lyricsProviders.ts', 'src/utils/amllTtml.ts',
+    'src-tauri/src/lyrics_provider.rs', 'src-tauri\\src\\lyrics_provider\\amll.rs']) {
+    assert.ok(performance(file).recommended, file);
+    assert.match(performance(file).reason, /AMLL/);
+  }
+  assert.equal(performance('design/engineering/performance.md').recommended, false);
+  assert.equal(performance('src/styles/playlists.css').recommended, false);
+});
+
 test('QA runner cannot turn a failed command or a zero-test run into a passing matrix', async () => {
   const parent = resolve('.tmp/qa-runner-tests'); await mkdir(parent, { recursive: true });
   const project = await mkdtemp(join(parent, 'project-'));
