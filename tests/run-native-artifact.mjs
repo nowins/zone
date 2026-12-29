@@ -16,6 +16,13 @@ const listenEvidence = process.argv.includes('--listen-evidence');
 const smartDjContext = process.argv.includes('--smartdj-context');
 const identityTransport = process.argv.includes('--identity-transport');
 const identityConfirmation = process.argv.includes('--identity-confirmation');
+const searchJourney = process.argv.includes('--search-journey');
+if (searchJourney && (!process.argv.includes('--search-fixture') || !process.argv.includes('--manifest') ||
+  !process.argv.includes('--report') || ['--identity-confirmation','--identity-transport','--listen-evidence',
+  '--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio',
+  '--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag=>process.argv.includes(flag)))) {
+  throw Error('Search journey requires explicit immutable fixture, artifact, and report; run independently.');
+}
 if (identityConfirmation && ['--identity-transport','--listen-evidence','--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Identity confirmation uses a dedicated M4A fixture.');
 if (identityTransport && ['--identity-confirmation','--listen-evidence','--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Identity transport uses a dedicated audio fixture.');
 if (listenEvidence && ['--identity-confirmation','--identity-transport','--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Listen evidence uses its own isolated audio fixture.');
@@ -31,7 +38,7 @@ const suppliedManifest = argument('manifest', undefined);
 const manifestPath = suppliedManifest ?? JSON.parse(await readFile(join(root, '.tmp/ci-native/latest.json'), 'utf8')).manifest;
 const { manifest, executable } = await validateArtifact(resolve(manifestPath));
 const report = resolve(argument('report', join(dirname(dirname(executable)), 'smoke')));
-if ((assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation) && existsSync(report)) throw Error('This scenario requires a fresh report directory.');
+if ((assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || searchJourney) && existsSync(report)) throw Error('This scenario requires a fresh report directory.');
 await mkdir(report, { recursive: true });
 const driverPath = resolve(argument('driver', join(root, '.tmp/ci-tools/msedgedriver.exe')));
 if (!existsSync(driverPath)) throw Error('Run scripts/ci/setup-webdriver.ps1 first.');
@@ -52,11 +59,12 @@ const media = join(report, 'media');
 await mkdir(media);
 const child = join(media, 'Child');
 if (assetLifecycle) await mkdir(child);
-const paths = identityConfirmation ? ['Accept new.m4a','Confirm same.m4a'].map(name=>join(media,name)) : identityTransport ? ['Native','Compatible','Successor'].map(name => join(media, name + '.wav')) : listenEvidence ? ['Long','Short','Successor'].map(name => join(media, name + '.wav')) : (queueIntent || smartDjContext) ? [...'ABCDEFGH'].map(name => join(media, name + '.wav')) : [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
+const searchFixture=searchJourney?await (await import('./native/musicSearchFixture.mjs')).copySearchFixture(argument('search-fixture'),media):null;
+const paths = searchFixture ? searchFixture.paths : identityConfirmation ? ['Accept new.m4a','Confirm same.m4a'].map(name=>join(media,name)) : identityTransport ? ['Native','Compatible','Successor'].map(name => join(media, name + '.wav')) : listenEvidence ? ['Long','Short','Successor'].map(name => join(media, name + '.wav')) : (queueIntent || smartDjContext) ? [...'ABCDEFGH'].map(name => join(media, name + '.wav')) : [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
 const fixtureWriter = identityConfirmation ? async path=>{
   const bytes=await readFile(join(root,'tests/fixtures/track-identity/Encoded.m4a'));await writeFile(path,bytes);return hash(bytes);
 } : smartDjContext ? (await import('./native/musicSmartDjContext.mjs')).writeSmartDjWave : writeWave;
-const originalHashes = await Promise.all(paths.map((path, i) => fixtureWriter(path, identityTransport ? { seconds: [85, 85, 8][i], channels: i === 1 ? 4 : 1 } : listenEvidence ? { seconds: [85, 5, 8][i] } : (assetLifecycle || queueIntent || smartDjContext) ? { seconds: 30 + i } : {})));
+const originalHashes = searchFixture ? searchFixture.originalHashes : await Promise.all(paths.map((path, i) => fixtureWriter(path, identityTransport ? { seconds: [85, 85, 8][i], channels: i === 1 ? 4 : 1 } : listenEvidence ? { seconds: [85, 5, 8][i] } : (assetLifecycle || queueIntent || smartDjContext) ? { seconds: 30 + i } : {})));
 const server = createServer();
 await new Promise(yes => server.listen(0, '127.0.0.1', yes));
 const port = server.address().port;
@@ -72,7 +80,7 @@ driver.on('error', error => { driverError = error; });
 let session;
 let mayOwnAssetProcess = false;
 const steps = [];
-const assetDeadline = (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation) ? Date.now() + 12 * 60_000 : Infinity;
+const assetDeadline = (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || searchJourney) ? Date.now() + 12 * 60_000 : Infinity;
 const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.executableSha256, identifier: manifest.identifier,
   startedAt: new Date().toISOString(), ok: false, steps,
   coverage: { core: false, sqliteLock: false, unavailableSource: false, shellIsolation: false },
@@ -81,7 +89,7 @@ const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.exec
 async function record(name, details = {}) { steps.push({ name, at: new Date().toISOString(), ...details }); console.log(name); }
 async function request(method, path, body, timeout = 90000) {
   if (driverError) throw driverError;
-  if (method !== 'DELETE' && (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation)) {
+  if (method !== 'DELETE' && (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || searchJourney)) {
     const remaining = assetDeadline - Date.now();
     if (remaining <= 0) throw Error('Isolated native scenario exceeded its 12-minute deadline.');
     timeout = Math.min(timeout, remaining);
@@ -190,12 +198,21 @@ async function closeNormally() {
 try {
   assert.equal(ownedProcesses().length, 0, 'Refuse an already running artifact.');
   await until(() => request('GET', '/status', undefined, 3000), 'WebDriver ready', 15000);
-  mayOwnAssetProcess = assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation; // Only after we proved the executable was not running.
+  mayOwnAssetProcess = assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || searchJourney; // Only after we proved the executable was not running.
   await launch();
   await record('This build launched with an empty isolated library');
   assert.equal((await invoke('music_get_library_snapshot')).tracks.length, 0);
   await screenshot('01-empty');
-  if (identityConfirmation) {
+  if (searchJourney) {
+    const {checkMusicLibrarySearch}=await import('./native/musicLibrarySearch.mjs');
+    outcome.musicSearchJourney=await checkMusicLibrarySearch({report,dataDirectory,media,fixture:searchFixture,
+      invoke,asynchronous,command,script,click,clickText,until,screenshot});
+    await closeNormally();
+    for(let i=0;i<paths.length;i++)assert.equal(hash(await readFile(paths[i])),originalHashes[i],'Original tagged search fixtures unchanged');
+    outcome.coverage.musicSearchJourney=outcome.musicSearchJourney.ok;
+    assert.ok(outcome.musicSearchJourney.ok,'Real collection search journey failed; see music-library-search.json');
+    await record('Real search rank and returned navigation preserved');
+  } else if (identityConfirmation) {
     const { checkMusicIdentityConfirmation } = await import('./native/musicIdentityConfirmation.mjs');
     const resizeWindow=async(width,height)=>{
       const pids=ownedProcesses();assert.equal(pids.length,1);
