@@ -370,6 +370,7 @@ export default function App() {
   toggleFavorite,
   toggleFavoriteTrack,
   toggleHomePin,
+  removeHomePin,
   togglePodcastPin,
     openCreatePlaylistDialog,
     openCreateSmartPlaylist,
@@ -1263,15 +1264,11 @@ export default function App() {
             onShiftPin={(pinId, direction) => setHomePins((current) => shiftHomePin(current, pinId, direction))}
             onResizePin={(pinId, size) => setHomePins((current) => setHomePinSize(current, pinId, size))}
             onCustomizePin={(pinId, patch) => setHomePins((current) => customizeHomePin(current, pinId, patch))}
-            onTogglePin={toggleHomePin}
+            onRemovePin={removeHomePin}
             onContextMenu={showContextMenu}
             podcastActive={Boolean(activePodcastEpisode)}
             podcastFeeds={podcastPinFeeds}
             onOpenPodcastFeed={openPodcastFeedFromPin}
-            onTogglePodcastPin={(feedId) => {
-              const feed = podcastPinFeeds.find((candidate) => candidate.id === feedId);
-              if (feed) togglePodcastPin(feed);
-            }}
           />
         ) : null}
 

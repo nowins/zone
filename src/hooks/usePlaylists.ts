@@ -135,6 +135,15 @@ export function usePlaylists({
     }
   }
 
+  function removeHomePin(pinId: string, title: string) {
+    if (!homePins.some(pin => pin.id === pinId)) return;
+    // Editing removes an existing identity; it must never recreate a pin if
+    // the item becomes available or another update removes it meanwhile.
+    setHomePins(current => current.some(pin => pin.id === pinId)
+      ? current.filter(pin => pin.id !== pinId) : current);
+    showActionNotice(`已从 quickplay 取消固定“${title}”`);
+  }
+
   // 播客节目从节目页固定：与音乐固定项共用同一个数组和上限，只是身份
   // 直接来自 feed id，不经过音乐 ContextPayload。
   function togglePodcastPin(feed: Pick<PodcastFeed, "id" | "title">) {
@@ -322,6 +331,7 @@ export function usePlaylists({
     toggleFavorite,
     toggleFavoriteTrack,
     toggleHomePin,
+    removeHomePin,
     togglePodcastPin,
     openCreatePlaylistDialog,
     openCreateSmartPlaylist,

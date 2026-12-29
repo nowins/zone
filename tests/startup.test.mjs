@@ -195,7 +195,7 @@ test("cold startup with missing selected media never writes a destructive snapsh
   await env.mount();
   await settleSaves();
   assert.equal(document.querySelector("audio").getAttribute("src"), null, "the missing A is not replaced by B");
-  assert.equal(document.querySelector(`[data-pin-id="track:${track.id}"]`), null);
+  assert.ok(document.querySelector(`[data-pin-id="track:${track.id}"] .quick-pin-unavailable`), "durable pin remains editable while unavailable");
   assert.deepEqual(env.calls.filter(c => ["music_save_home_pins", "music_save_playback_state"].includes(c.command)), []);
   // Simulate a later open of the same SQLite snapshot after the file returns.
   available = true;
@@ -210,6 +210,7 @@ test("cold startup with missing selected media never writes a destructive snapsh
   assert.equal(audio.currentTime, 42);
   assert.equal(audio.paused, true);
   assert.ok(document.querySelector(`[data-pin-id="track:${track.id}"]`));
+  assert.equal(document.querySelector(`[data-pin-id="track:${track.id}"] .quick-pin-unavailable`), null);
   assert.deepEqual(env.calls.filter(c => ["music_save_home_pins", "music_save_playback_state"].includes(c.command)), []);
 });
 

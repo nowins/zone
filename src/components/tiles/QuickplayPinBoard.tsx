@@ -27,6 +27,7 @@ export type ResolvedPin = {
   size: HomePinSize;
   isSmart: boolean;
   liveLine: string;
+  unavailable?: true;
   podcastFeed?: PodcastFeed;
   podcastArtwork?: string | null;
   podcastRecency?: string;
@@ -303,7 +304,7 @@ export function QuickplayPinBoard({ items, animateEntrance = true, onOpenCollect
             className={`quick-pin ${item.size} ${editing && selectedId === item.pin.id ? "selected" : ""} ${draggedId === item.pin.id ? "dragging" : ""} ${item.pin.tone && item.pin.tone !== "cover" ? "toned" : ""}`}
             style={{ "--tile-stagger-delay": `${Math.min(index * TILE_MOTION.stagger, TILE_MOTION.staggerMax)}ms`,
               "--pin-tone": HOME_PIN_TONES[item.pin.tone ?? "cover"].color } as CSSProperties}
-            tabIndex={editing ? 0 : undefined} aria-label={editing ? `${item.title}，${SIZE_LABELS[item.size]}磁贴` : undefined}
+            tabIndex={editing ? 0 : undefined} aria-label={editing ? `${item.title}，${item.unavailable ? "暂不可用，" : ""}${SIZE_LABELS[item.size]}磁贴` : undefined}
             aria-describedby={editing ? "pin-edit-help" : undefined}
             onFocus={() => { if (editing) setSelectedId(item.pin.id); }}
             onKeyDown={event => pinKey(event, item)}
@@ -317,12 +318,18 @@ export function QuickplayPinBoard({ items, animateEntrance = true, onOpenCollect
             }}
             onContextMenu={event => {
               clearHold();
-              if (editing || item.podcastFeed) { event.preventDefault(); enterEdit(item.pin.id); }
+              if (editing || item.podcastFeed || item.unavailable) { event.preventDefault(); enterEdit(item.pin.id); }
               else onContextMenu(event, item);
             }}
             onDragStart={event => event.preventDefault()}>
             <div className="quick-pin-surface">
-            <FlipTile size={item.size} variant={item.podcastFeed || item.size === "wide" ? "peek" : "flip"}
+            {item.unavailable ? <button type="button" className="quick-pin-unavailable"
+              disabled={editing} title={`${KIND_LABELS[item.pin.kind]} · ${item.title} · 暂不可用，点击编辑`}
+              aria-label={`${KIND_LABELS[item.pin.kind]} ${item.title}，暂不可用，编辑磁贴`}
+              onClick={() => { if (!editing) enterEdit(item.pin.id); }}>
+              <span className="quick-pin-unavailable-number" aria-hidden="true">{index + 1}</span>
+              <span>不可用</span><strong>{item.title}</strong>
+            </button> : <FlipTile size={item.size} variant={item.podcastFeed || item.size === "wide" ? "peek" : "flip"}
               className="quick-pin-tile" paused={editing} disabled={editing} asButton={!editing}
               live={item.pin.live !== false && item.size !== "small"}
               title={item.podcastFeed ? `打开节目 ${item.title}${(item.podcastFeed.newEpisodeCount??0)>0?`，${item.podcastFeed.newEpisodeCount} 集更新`:""}` : `播放 ${item.title}`}
@@ -338,7 +345,7 @@ export function QuickplayPinBoard({ items, animateEntrance = true, onOpenCollect
                   <span className="tile-back-live">{[item.podcastRecency, item.liveLine].filter(Boolean).join(" · ")}</span>
                   {(item.pin.kind === "track" || item.pin.kind === "album") && <small>{item.subtitle}</small>}
                 </div>
-              </>} />
+              </>} />}
             {(item.podcastFeed?.newEpisodeCount??0)>0 && <span className="quick-pin-badge" aria-label={`${item.podcastFeed!.newEpisodeCount} 集更新`}>{item.podcastFeed!.newEpisodeCount!>99?"99+":item.podcastFeed!.newEpisodeCount}</span>}
             </div>
             {editing && selectedId === item.pin.id && <div className="quick-pin-edit-tools">

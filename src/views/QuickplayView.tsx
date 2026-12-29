@@ -32,6 +32,16 @@ import type {
   ViewMode,
 } from "../types";
 
+function unavailablePin(pin: HomePin): ResolvedPin {
+  // Older pins persist identity and appearance, not the old display name.
+  // Album keys contain a separator; show its two parts instead of inventing
+  // metadata for an entity that isn't in the current library.
+  return {
+    pin, title: pin.targetId.replace(/\u0000/g, " · "), subtitle: "暂不可用",
+    tracks: [], artPaths: [], payload: null, size: homePinSize(pin),
+    isSmart: false, liveLine: "", unavailable: true,
+  };
+}
 
 function ResumeProgress({ position, duration }: { position: number | PlaybackPosition; duration: number }) {
   const value = usePlaybackPosition(position);
@@ -69,12 +79,11 @@ export function QuickplayView({
   onShiftPin,
   onResizePin,
   onCustomizePin,
-  onTogglePin,
+  onRemovePin,
   onContextMenu,
   podcastActive = false,
   podcastFeeds = [],
   onOpenPodcastFeed,
-  onTogglePodcastPin,
 }: {
   animateEntrance?: boolean;
   showBackdrop: boolean;
@@ -98,12 +107,11 @@ export function QuickplayView({
   onShiftPin: (pinId: string, direction: -1 | 1) => void;
   onResizePin: (pinId: string, size: HomePinSize) => void;
   onCustomizePin: (pinId: string, patch: HomePinCustomization) => void;
-  onTogglePin: (payload: ContextPayload) => void;
+  onRemovePin: (pinId: string, title: string) => void;
   onContextMenu: (event: MouseEvent, payload: ContextPayload) => void;
   podcastActive?: boolean;
   podcastFeeds?: PodcastFeed[];
   onOpenPodcastFeed?: (feedId: string) => void;
-  onTogglePodcastPin?: (feedId: string) => void;
 }) {
   const reducedMotion = useReducedMotion();
   const continueCover = useRef<HTMLButtonElement>(null);
@@ -176,7 +184,7 @@ export function QuickplayView({
     return homePins.flatMap<ResolvedPin>((pin) => {
       if (pin.kind === "track") {
         const track = trackMap.get(pin.targetId);
-        if (!track) return [];
+        if (!track) return [unavailablePin(pin)];
         const payload: ContextPayload = {
           kind: "track",
           title: track.title,
@@ -199,7 +207,7 @@ export function QuickplayView({
 
       if (pin.kind === "album") {
         const album = albumMap.get(pin.targetId);
-        if (!album) return [];
+        if (!album) return [unavailablePin(pin)];
         const payload: ContextPayload = {
           kind: "album",
           title: album.album,
@@ -222,7 +230,7 @@ export function QuickplayView({
 
       if (pin.kind === "artist") {
         const artist = artistMap.get(pin.targetId);
-        if (!artist) return [];
+        if (!artist) return [unavailablePin(pin)];
         const payload: ContextPayload = {
           kind: "artist",
           title: artist.artist,
@@ -244,7 +252,7 @@ export function QuickplayView({
 
       if (pin.kind === "podcastFeed") {
         const feed = podcastFeedMap.get(pin.targetId);
-        if (!feed) return [];
+        if (!feed) return [unavailablePin(pin)];
         const updatedDays = feed.latestEpisodeAt
           ? Math.floor((Date.now() - feed.latestEpisodeAt) / 86_400_000)
           : null;
@@ -276,7 +284,7 @@ export function QuickplayView({
       }
 
       const playlist = playlistMap.get(pin.targetId);
-      if (!playlist) return [];
+      if (!playlist) return [unavailablePin(pin)];
       const result = resolvePlaylistTracks(playlist, tracks, { favoriteTrackIds, activity });
       const smart = isSmartPlaylist(playlist);
       const payload: ContextPayload = {
@@ -387,14 +395,12 @@ export function QuickplayView({
           onShiftPin={onShiftPin}
           onResizePin={onResizePin}
           onCustomizePin={onCustomizePin}
-          onUnpin={(item) => {
-            if (item.podcastFeed) onTogglePodcastPin?.(item.pin.targetId);
-            else if (item.payload) onTogglePin(item.payload);
-          }}
+          onUnpin={(item) => onRemovePin(item.pin.id, item.title)}
           onContextMenu={(event, item) => {
             if (item.payload) onContextMenu(event, item.payload);
           }}
           onActivate={(item) => {
+            if (item.unavailable) return;
             if (item.podcastFeed) onOpenPodcastFeed?.(item.pin.targetId);
             else if (item.pin.kind === "track") {
               const track = item.tracks[0];

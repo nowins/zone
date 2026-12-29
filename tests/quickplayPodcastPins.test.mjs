@@ -48,8 +48,8 @@ test("quickplay resolves pinned podcast feeds into proxied-artwork tiles", () =>
   );
   includes(
     quickplaySource,
-    /onTogglePodcastPin\?\.\(item\.pin\.targetId\)/,
-    "edit mode must unpin podcast feeds through the podcast toggle path",
+    /onRemovePin\(item\.pin\.id, item\.title\)/,
+    "edit mode removes the saved stable pin identity, even when its podcast feed cannot be loaded",
   );
 });
 
