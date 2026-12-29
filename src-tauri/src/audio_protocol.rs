@@ -3,6 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use tauri::http::{header, Method, Request, Response, StatusCode};
 use crate::library::is_supported_audio;
+use crate::music::{MusicState,open_music_db,media_source::MediaLeases};
 
 const AUDIO_RANGE_CHUNK_SIZE: u64 = 1024 * 1024;
 
@@ -45,10 +46,14 @@ pub(crate) fn serve_audio_protocol_with_cache(request: Request<Vec<u8>>, cache_d
     }
   } else { path };
 
-  let Ok(metadata) = fs::metadata(&path) else {
+  let Ok(mut file) = fs::File::open(&path) else {
     return text_response(StatusCode::NOT_FOUND, "audio file not found");
   };
+  serve_open_file(&request,&mut file,&path)
+}
 
+fn serve_open_file(request:&Request<Vec<u8>>,file:&mut fs::File,path:&Path)->Response<Vec<u8>> {
+  let Ok(metadata)=file.metadata() else{return text_response(StatusCode::NOT_FOUND,"audio file not found");};
   let file_len = metadata.len();
   let content_type = audio_content_type(&path);
   let requested_range = match request.headers().get(header::RANGE) {
@@ -78,9 +83,7 @@ pub(crate) fn serve_audio_protocol_with_cache(request: Request<Vec<u8>>, cache_d
   };
 
   let length = end.saturating_sub(start).saturating_add(1);
-  let Ok(mut file) = fs::File::open(&path) else {
-    return text_response(StatusCode::NOT_FOUND, "audio file not found");
-  };
+
 
   if file.seek(SeekFrom::Start(start)).is_err() {
     return text_response(StatusCode::RANGE_NOT_SATISFIABLE, "invalid range");
@@ -109,6 +112,54 @@ pub(crate) fn serve_audio_protocol_with_cache(request: Request<Vec<u8>>, cache_d
   }
 
   builder.body(body).unwrap()
+}
+
+/// Production protocol. Music accepts only a host-minted current-source token;
+/// the existing raw local route is limited to an actual managed podcast download.
+pub(crate) fn serve_registered_audio_protocol(
+  request:Request<Vec<u8>>,cache:Option<&Path>,music:Option<&MusicState>,
+  podcasts:Option<&crate::podcast::PodcastState>,leases:&MediaLeases
+)->Response<Vec<u8>>{
+  if request.method()==Method::OPTIONS {
+    return response_builder(StatusCode::NO_CONTENT,"text/plain",0).body(Vec::new()).unwrap();
+  }
+  if request.method()!=Method::GET && request.method()!=Method::HEAD{
+    return text_response(StatusCode::METHOD_NOT_ALLOWED,"audio method not allowed");
+  }
+  let decoded=percent_decode(request.uri().path().trim_start_matches('/'));
+  if let Some(token)=decoded.as_deref().and_then(|path|path.strip_prefix("music-")){
+    let Some(state)=music else{return text_response(StatusCode::SERVICE_UNAVAILABLE,"music state unavailable");};
+    let Ok(db)=open_music_db(state) else{return text_response(StatusCode::SERVICE_UNAVAILABLE,"music state unavailable");};
+    return leases.with_file(&db,token,|file,path|serve_open_file(&request,file,path))
+      .unwrap_or_else(|_|text_response(StatusCode::NOT_FOUND,"music source unavailable"));
+  }
+  let Some(path)=protocol_path_to_file_path(request.uri().path()) else{return text_response(StatusCode::BAD_REQUEST,"invalid audio source");};
+  if !podcasts.is_some_and(|state|state.registered_local_audio(&path)){
+    return text_response(StatusCode::NOT_FOUND,"audio source unavailable");
+  }
+  serve_audio_protocol_with_cache(request,cache)
+}
+
+#[tauri::command]
+pub(crate) async fn music_media_open(
+  app:tauri::AppHandle,state:tauri::State<'_,MusicState>,
+  leases:tauri::State<'_,MediaLeases>,track_id:String
+)->Result<String,String>{
+  use tauri::Manager;
+  let state=state.inner().clone();let leases=leases.inner().clone();
+  let cache=app.path().app_cache_dir().ok().map(|path|path.join("audio-transcodes"));
+  tauri::async_runtime::spawn_blocking(move||leases.acquire(&open_music_db(&state)?,&track_id,cache.as_deref()))
+    .await.map_err(|_|"Music source preparation failed".to_string())?
+}
+
+#[tauri::command]
+pub(crate) fn music_media_touch(state:tauri::State<'_,MusicState>,leases:tauri::State<'_,MediaLeases>,token:String)->bool{
+  open_music_db(state.inner()).is_ok_and(|db|leases.with_file(&db,&token,|_,_|()).is_ok())
+}
+
+#[tauri::command]
+pub(crate) fn music_media_close(leases:tauri::State<'_,MediaLeases>,token:String){
+  leases.release(&token);
 }
 
 fn capped_range_end(start: u64, requested_end: u64) -> u64 {
@@ -262,6 +313,31 @@ mod audio_protocol_tests {
     assert_eq!(response.body(), &audio[4..=8]);
 
     fs::remove_dir_all(directory).expect("cleanup test directory");
+  }
+
+  #[test]
+  fn production_protocol_keeps_registered_podcast_downloads_and_rejects_arbitrary_raw_paths(){
+    let root=crate::podcast::test_support::test_directory("registered-local-protocol");
+    let state=crate::podcast::PodcastState::initialize_at(&root).unwrap();
+    let db_path=crate::db::initialize_zone_database(&root).unwrap();
+    let db=crate::db::open_zone_database(&db_path).unwrap();
+    db.execute_batch("INSERT INTO podcast_feeds(id,feed_url,title,last_fetched_at,subscribed_at,last_checked_at) VALUES('feed','https://example.invalid/feed','Feed',1,1,1);
+      INSERT INTO podcast_episodes(id,feed_id,identity_key,title,enclosure_url) VALUES('ep','feed','ep','Episode','https://example.invalid/audio');").unwrap();
+    let directory=crate::podcast::podcast_downloads_dir_for_db(&db_path);
+    let audio=directory.join("ep.mp3");fs::write(&audio,b"ID3synthetic-podcast").unwrap();
+    let outside=root.join("not_registered.mp3");fs::write(&outside,b"ID3synthetic-music").unwrap();
+    db.execute("INSERT INTO podcast_downloads(episode_id,local_path,state,downloaded_bytes,updated_at) VALUES('ep',?1,'downloaded',20,1)",[audio.to_string_lossy().as_ref()]).unwrap();
+    let leases=MediaLeases::default();
+    let serve=|path:&Path|{
+      let uri=format!("zone-audio://localhost/{}",path.to_string_lossy().replace('\\',"/"));
+      let request=Request::builder().uri(uri).header(header::RANGE,"bytes=0-2").body(Vec::new()).unwrap();
+      serve_registered_audio_protocol(request,None,None,Some(&state),&leases)
+    };
+    let response=serve(&audio);assert_eq!(response.status(),StatusCode::PARTIAL_CONTENT);assert_eq!(response.body(),b"ID3");
+    assert_eq!(serve(&outside).status(),StatusCode::NOT_FOUND);
+    db.execute("UPDATE podcast_downloads SET state='failed' WHERE episode_id='ep'",[]).unwrap();
+    assert_eq!(serve(&audio).status(),StatusCode::NOT_FOUND);
+    drop(db);let _=fs::remove_dir_all(root);
   }
 
   #[test]

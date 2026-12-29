@@ -3,7 +3,7 @@
 //! task. The output thread must never wait for a control, query or listener.
 //! Hosts supply registration checks, persistence, and display subscribers.
 use crate::{
-    session::{Advance, Listen, Outcome, Queue, Refill, Repeat, Session, Step},
+    session::{Advance, Listen, Outcome, Queue, QueueEntry, Refill, Repeat, Session, Step},
     Command, Event, Player, Snapshot, Track,
 };
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,12 @@ use tokio::sync::oneshot;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checkpoint {
     pub id: String,
+    pub active_queue_entry_id: Option<String>,
     pub position: f64,
+    /// Present only for a structural write. In that case a null shuffled
+    /// vector means the ordinary base order (shuffle is disabled).
+    pub queue_entries: Option<Vec<QueueEntry>>,
+    pub shuffled: Option<Vec<String>>,
     /// A position-only checkpoint never rewrites the queue or history.
     pub history: Option<Vec<String>>,
     pub volume: f32,
@@ -45,6 +50,8 @@ pub struct Update {
     pub sequence: u64,
     pub key: String,
     pub id: String,
+    #[serde(rename = "activeQueueEntryId")]
+    pub active_queue_entry_id: Option<String>,
     pub revision: u64,
     pub playing: bool,
     pub position: f64,
@@ -83,6 +90,7 @@ pub fn update(state: Snapshot, event: Event) -> Update {
         sequence: 0,
         key,
         id,
+        active_queue_entry_id: None,
         revision,
         playing,
         position,
@@ -137,8 +145,11 @@ pub use connection::{Attachment, Background};
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Program {
-    pub queue: Vec<String>,
+    pub queue_entries: Vec<QueueEntry>,
     pub shuffled: Option<Vec<String>>,
+    pub shuffle_enabled: bool,
+    pub available_track_ids: Vec<String>,
+    pub active_queue_entry_id: Option<String>,
     pub repeat: String,
     pub adaptive_previous: bool,
     pub history: Vec<String>,
@@ -146,22 +157,30 @@ pub struct Program {
 }
 
 impl Program {
-    fn parse(self) -> Result<(Queue, Vec<String>, Option<String>), String> {
+    fn parse(self) -> Result<(Queue, Vec<String>, Option<String>, Option<String>), String> {
         let repeat = match self.repeat.as_str() {
             "off" => Repeat::Off,
             "one" => Repeat::One,
             "all" => Repeat::All,
             _ => return Err("无效的循环模式".into()),
         };
-        let queue = Queue::new(self.queue, self.shuffled, repeat, self.adaptive_previous)
-            .ok_or("播放顺序与队列不符")?;
-        Ok((queue, self.history, self.radio))
+        let queue = Queue::new(
+            self.queue_entries,
+            self.shuffled,
+            self.shuffle_enabled,
+            self.available_track_ids,
+            repeat,
+            self.adaptive_previous,
+        )
+        .ok_or("播放顺序与队列不符")?;
+        Ok((queue, self.history, self.radio, self.active_queue_entry_id))
     }
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Change {
+    pub shuffle_enabled: bool,
     pub history: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shuffled: Option<Vec<String>>,
@@ -234,6 +253,8 @@ pub struct Controller<S: Storage> {
     writer: S,
     session: Session,
     state: Snapshot,
+    current_entry: Option<String>,
+    structure_dirty: bool,
     lease: String,
     listener: Option<Listener>,
     background: Option<connection::Publisher>,
@@ -254,12 +275,20 @@ impl<S: Storage> Controller<S> {
         program: Program,
         listener: Listener,
     ) -> Result<Self, String> {
-        let (queue, history, radio) = program.parse()?;
+        let (queue, history, radio, current_entry) = program.parse()?;
+        if current_entry
+            .as_deref()
+            .is_some_and(|id| !queue.matches_track(id, &state.id))
+        {
+            return Err("Queue cursor does not match the loaded recording".into());
+        }
         Ok(Self {
             player,
             writer,
             lease: state.key.clone(),
             state,
+            current_entry,
+            structure_dirty: true,
             session: Session::new(queue, history),
             radio,
             listener: Some(listener),
@@ -272,9 +301,10 @@ impl<S: Storage> Controller<S> {
         })
     }
 
-    fn status(&self, event: &'static str) -> Update {
+    pub fn status(&self, event: &'static str) -> Update {
         Update {
             managed: true,
+            active_queue_entry_id: self.current_entry.clone(),
             event,
             ..update(self.state.clone(), Event::Position)
         }
@@ -282,6 +312,7 @@ impl<S: Storage> Controller<S> {
 
     fn change(&self, reshuffle: bool, refill: Option<Recommendation>) -> Change {
         Change {
+            shuffle_enabled: self.session.queue.shuffle_enabled,
             refill,
             history: self.session.history().to_vec(),
             shuffled: if reshuffle {
@@ -333,18 +364,35 @@ impl<S: Storage> Controller<S> {
         }
     }
 
-    async fn save(&mut self, change: bool) {
+    /// First authorized control commits the program with its actual bookmark.
+    /// The host may call this after the initial restore seek, if one is needed.
+    pub async fn initialize(&mut self) {
+        if self.structure_dirty {
+            self.save(true, false).await;
+        }
+    }
+
+    async fn save(&mut self, change: bool, structure: bool) {
         let queue = &self.session.queue;
+        let structure = structure || self.structure_dirty;
         self.writer
             .checkpoint(Checkpoint {
                 id: self.state.id.clone(),
+                active_queue_entry_id: self.current_entry.clone(),
                 position: self.state.position,
-                history: change.then(|| self.session.history().to_vec()),
+                queue_entries: structure.then(|| queue.entries().to_vec()),
+                shuffled: if structure {
+                    queue.shuffled().map(<[_]>::to_vec)
+                } else {
+                    None
+                },
+                history: (change || structure).then(|| self.session.history().to_vec()),
                 volume: self.state.volume,
-                shuffle: queue.shuffled().is_some(),
+                shuffle: queue.shuffle_enabled,
                 repeat: queue.repeat,
             })
             .await;
+        self.structure_dirty = false;
         self.checkpoint = Instant::now();
     }
 
@@ -356,11 +404,13 @@ impl<S: Storage> Controller<S> {
         }
         if let Some(s) = self.current() {
             self.session.observe(&s, false);
+            self.state = s.clone();
             execute(&self.player, s.key, Command::Close).await?;
         }
         self.closed = true;
         self.listener = None;
         if !self.fallback {
+            self.save(false, false).await;
             self.finish(Outcome::Replaced).await;
         }
         Ok(())
@@ -376,9 +426,47 @@ impl<S: Storage> Controller<S> {
             return Err("播放请求已过期".into());
         }
         if let Action::Configure(program) = action {
-            let (queue, _, radio) = program.parse()?;
+            let (queue, _, radio, _) = program.parse()?;
+            if !queue.preserves_entry_tracks(&self.session.queue) {
+                return Err("A queue occurrence cannot change recording identity".into());
+            }
+            if queue.shuffle_enabled
+                && queue.shuffled().is_none()
+                && self.session.queue.shuffle_enabled
+                && self.session.queue.shuffled().is_some()
+            {
+                return Err(
+                    "A known shuffled order cannot be discarded while shuffle stays enabled".into(),
+                );
+            }
+            if let Some(now) = self.current() {
+                self.session.observe(&now, false);
+                self.state = now;
+            }
+            // A configure request describes structure, not a selection. Its
+            // captured cursor may already be stale after a native advance.
+            let cursor_removed = self
+                .current_entry
+                .as_deref()
+                .is_some_and(|id| !queue.matches_track(id, &self.state.id));
+            if cursor_removed {
+                self.current_entry = None;
+            }
+            let structure_changed = queue.entries() != self.session.queue.entries()
+                || queue.shuffled() != self.session.queue.shuffled()
+                || queue.shuffle_enabled != self.session.queue.shuffle_enabled;
+            let policy_changed = queue.repeat != self.session.queue.repeat;
             self.session.queue = queue;
             self.radio = radio;
+            if structure_changed || policy_changed || cursor_removed || self.structure_dirty {
+                self.save(true, structure_changed).await;
+            }
+            if cursor_removed {
+                self.send(Update {
+                    change: Some(self.change(false, None)),
+                    ..self.status("transport")
+                });
+            }
             return Ok(None);
         }
         self.control(action).await?;
@@ -390,6 +478,14 @@ impl<S: Storage> Controller<S> {
             self.session.observe(&now, false);
             self.state = now;
         }
+        let materialized = matches!(
+            action,
+            Action::Play | Action::Next | Action::Previous | Action::Restart
+        ) && self
+            .session
+            .queue
+            .materialize_shuffle(self.current_entry.as_deref());
+        self.structure_dirty |= materialized;
         match action {
             Action::Next | Action::Previous => {
                 let reason = if matches!(action, Action::Next) {
@@ -397,13 +493,17 @@ impl<S: Storage> Controller<S> {
                 } else {
                     Advance::Previous
                 };
-                self.advance(reason).await;
+                self.advance(reason, materialized).await;
             }
-            Action::Restart => self.switch(Step::Restart, false, Outcome::Replaced, None).await,
+            Action::Restart => {
+                self.switch(Step::Restart, materialized, Outcome::Replaced, None)
+                    .await
+            }
             action => {
                 let seek = matches!(action, Action::Seek(_));
                 let play = matches!(action, Action::Play);
                 let pause = matches!(action, Action::Pause);
+                let volume = matches!(action, Action::Volume(_));
                 let result = self.command(action.command()?).await;
                 let state = match result {
                     Ok(s) => s,
@@ -418,8 +518,14 @@ impl<S: Storage> Controller<S> {
                 if play {
                     self.started(false).await;
                 }
-                if self.listener.is_none() && (seek || pause || play) {
-                    self.save(false).await;
+                if seek || pause || play || volume {
+                    self.save(play || volume, false).await;
+                }
+                if materialized {
+                    self.send(Update {
+                        change: Some(self.change(true, None)),
+                        ..self.status("transport")
+                    });
                 }
             }
         }
@@ -442,12 +548,12 @@ impl<S: Storage> Controller<S> {
         match event {
             Event::Ended => {
                 self.finish(Outcome::Completed).await;
-                self.advance(Advance::Ended).await;
+                self.advance(Advance::Ended, false).await;
             }
             Event::Error(_) => self.failed(None).await,
             Event::DeviceChanged | Event::Position => {
                 if self.checkpoint.elapsed() >= Duration::from_secs(5) {
-                    self.save(false).await;
+                    self.save(false, false).await;
                 }
                 self.send(self.status(if event == Event::DeviceChanged {
                     "device"
@@ -459,14 +565,10 @@ impl<S: Storage> Controller<S> {
         }
     }
 
-    async fn advance(&mut self, reason: Advance) {
+    async fn advance(&mut self, reason: Advance, materialized: bool) {
         let queue = &mut self.session.queue;
-        let reshuffle = queue.repeat == Repeat::All
-            && reason != Advance::Previous
-            && queue
-                .shuffled()
-                .is_some_and(|order| order.len() > 1 && order.last() == Some(&self.state.id));
-        let step = queue.advance(&self.state.id, self.state.position, reason);
+        let reshuffle = materialized || queue.will_reshuffle(self.current_entry.as_deref(), reason);
+        let step = queue.advance(self.current_entry.as_deref(), self.state.position, reason);
         let refill = self.radio.as_ref().and_then(|session| {
             let event = step.refill(&self.state.id, reason)?;
             Some(Recommendation {
@@ -480,16 +582,17 @@ impl<S: Storage> Controller<S> {
         });
         if matches!(step, Step::Empty | Step::Boundary) {
             if reason == Advance::Ended {
-                if self.listener.is_none() {
-                    self.save(false).await;
-                }
+                self.save(false, reshuffle).await;
                 self.send(Update {
-                    change: Some(self.change(false, refill)),
+                    change: Some(self.change(reshuffle, refill)),
                     ..self.status("stopped")
                 });
-            } else if refill.is_some() {
+            } else if refill.is_some() || materialized {
+                if materialized {
+                    self.save(true, true).await;
+                }
                 self.send(Update {
-                    change: Some(self.change(false, refill)),
+                    change: Some(self.change(materialized, refill)),
                     ..self.status("transport")
                 });
             }
@@ -528,19 +631,27 @@ impl<S: Storage> Controller<S> {
             Ok(playing) => {
                 self.state = playing;
                 self.started(restart).await;
-                if self.listener.is_none() {
-                    self.save(true).await;
-                }
+                self.save(true, reshuffle).await;
                 self.send(Update {
                     change: Some(self.change(reshuffle, refill)),
                     ..self.status("track")
                 });
             }
-            Err(_) => self.failed(refill).await,
+            Err(_) => {
+                self.structure_dirty |= reshuffle;
+                self.failed(refill).await;
+            }
         }
     }
 
-    async fn load_next(&mut self, id: String) -> Result<Snapshot, String> {
+    async fn load_next(&mut self, entry_id: String) -> Result<Snapshot, String> {
+        let id = self
+            .session
+            .queue
+            .entry(&entry_id)
+            .ok_or("Next queue occurrence no longer exists")?
+            .track_id
+            .clone();
         let catalog = self.writer.clone();
         let next = id.clone();
         let track = tokio::task::spawn_blocking(move || catalog.resolve(next))
@@ -551,6 +662,7 @@ impl<S: Storage> Controller<S> {
         }
         self.state.key = next_id();
         self.state.id = id;
+        self.current_entry = Some(entry_id);
         self.state.revision = 0;
         self.state.position = 0.;
         self.state.duration = 0.;
@@ -574,6 +686,7 @@ impl<S: Storage> Controller<S> {
         }
         self.fallback = true;
         self.state.playing = false;
+        self.save(true, false).await;
         self.send(Update {
             change: Some(self.change(true, refill)),
             ..self.status("fallback")

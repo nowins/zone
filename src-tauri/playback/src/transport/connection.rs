@@ -7,7 +7,8 @@ use tokio::sync::watch;
 pub struct Attachment {
     pub lease: String,
     pub state: Update,
-    pub queue: Vec<String>,
+    pub queue_entries: Vec<QueueEntry>,
+    pub shuffle_enabled: bool,
     pub repeat: &'static str,
     pub adaptive_previous: bool,
 }
@@ -15,6 +16,7 @@ pub struct Attachment {
 #[derive(Clone)]
 pub struct Background {
     pub state: Snapshot,
+    pub active_queue_entry_id: Option<String>,
     pub available: (bool, bool),
     pub fallback: bool,
     pub upcoming: Option<String>,
@@ -45,7 +47,7 @@ impl<S: Storage> Controller<S> {
         let valid = |s: &Snapshot| s.playing && s.revision == revision;
         self.state = self.current().filter(valid).ok_or("播放状态已变更")?;
         self.session.observe(&self.state, false);
-        self.save(false).await;
+        self.save(false, false).await;
         if !self.writer.flush().await {
             return Err("音乐保存未完成".into());
         }
@@ -72,33 +74,17 @@ impl<S: Storage> Controller<S> {
         };
         if immediate {
             let queue = &self.session.queue;
-            publisher.available = queue.available(&self.state.id);
-            let order = queue.order();
-            publisher.upcoming = if queue.repeat == Repeat::One {
-                None
-            } else {
-                let at = order
-                    .iter()
-                    .position(|id| id == &self.state.id)
-                    .map_or(0, |n| n + 1);
-                order
-                    .get(at)
-                    .or_else(|| {
-                        if queue.repeat == Repeat::All && queue.shuffled().is_none() {
-                            order.first()
-                        } else {
-                            None
-                        }
-                    })
-                    .filter(|s| *s != &self.state.id)
-                    .cloned()
-            };
+            publisher.available = queue.available(self.current_entry.as_deref());
+            publisher.upcoming = queue
+                .upcoming(self.current_entry.as_deref())
+                .map(str::to_owned);
         } else if publisher.published.elapsed() < Duration::from_secs(1) {
             return;
         }
         publisher.published = Instant::now();
         publisher.send.send_replace(Some(Background {
             state: self.state.clone(),
+            active_queue_entry_id: self.current_entry.clone(),
             available: publisher.available,
             fallback: self.fallback,
             upcoming: publisher.upcoming.clone(),
@@ -129,7 +115,8 @@ impl<S: Storage> Controller<S> {
                 change: Some(self.change(true, None)),
                 ..self.status(if self.fallback { "fallback" } else { "track" })
             },
-            queue: queue.ids().to_vec(),
+            queue_entries: queue.entries().to_vec(),
+            shuffle_enabled: queue.shuffle_enabled,
             repeat: match queue.repeat {
                 Repeat::One => "one",
                 Repeat::All => "all",
@@ -170,10 +157,9 @@ impl<S: Storage> Controller<S> {
                 self.session.observe(&state, false);
                 self.state = state;
                 let _ = execute(&self.player, self.state.key.clone(), Command::Close).await;
-                if self.session.listen().is_some() {
-                    // A natural transition may have beaten the view's last write.
-                    self.save(true).await;
-                }
+                // A natural transition may have beaten the view's last write.
+                // Save even when the selected entry was opened paused and has no listen yet.
+                self.save(true, false).await;
             }
             self.finish(Outcome::Stopped).await;
         }

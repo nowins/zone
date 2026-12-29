@@ -1,4 +1,4 @@
-import type { RepeatMode } from "../types";
+import type { QueueEntry, RepeatMode } from "../types";
 
 export type QueueInsertMode = "play_next" | "append_end";
 
@@ -192,4 +192,97 @@ function uniqueQueueIds(ids: string[]) {
     result.push(id);
   }
   return result;
+}
+
+// Queue occurrence identity is intentionally independent of the recording ID.
+// Existing entries survive re-materialization of an equivalent user source.
+export function createQueueEntry(trackId: string): QueueEntry {
+  return { entryId: globalThis.crypto.randomUUID(), trackId };
+}
+
+export function reconcileQueueEntries(previous: QueueEntry[], trackIds: string[], allocate = createQueueEntry): QueueEntry[] {
+  const byTrack = new Map<string, QueueEntry[]>();
+  for (const entry of previous) {
+    const list = byTrack.get(entry.trackId) ?? [];
+    list.push(entry);
+    byTrack.set(entry.trackId, list);
+  }
+  const next = trackIds.filter(Boolean).map(trackId => byTrack.get(trackId)?.shift() ?? allocate(trackId));
+  return previous.length === next.length && previous.every((entry, i) => entry === next[i]) ? previous : next;
+}
+
+export function unambiguousEntry(entries: QueueEntry[], trackId: string | null): string | null {
+  if (!trackId) return null;
+  let match: string | null = null;
+  for (const entry of entries) if (entry.trackId === trackId) {
+    if (match !== null) return null;
+    match = entry.entryId;
+  }
+  return match;
+}
+
+export function rebaseEntryOrder(order: string[], entries: QueueEntry[]) {
+  return rebasePlaybackOrder(order, entries.map(entry => entry.entryId));
+}
+
+export function playableQueueEntries(entries: QueueEntry[], order: string[] | null, trackIds: string[]) {
+  const available = new Set(trackIds);
+  const byId = new Map(entries.map(entry => [entry.entryId, entry]));
+  const resolved = order ? rebaseEntryOrder(order, entries).flatMap(id => byId.get(id) ?? []) : entries;
+  return resolved.filter(entry => available.has(entry.trackId));
+}
+
+export type QueueEntryMoveResult =
+  | { kind: "move" | "restart"; entry: QueueEntry }
+  | { kind: "boundary" | "empty" };
+
+export function resolveQueueEntryMove(queue: QueueEntry[], activeEntryId: string | null, delta: 1 | -1, repeat: RepeatMode): QueueEntryMoveResult {
+  const step = resolveQueueMove(queue.map(entry => entry.entryId), activeEntryId, delta, repeat);
+  return step.kind === "boundary" || step.kind === "empty" ? step
+    : { kind: step.kind, entry: queue.find(entry => entry.entryId === step.trackId)! };
+}
+
+/** Track-level insertion policy over explicit occurrences. The identical
+ * chosen entry is moved in both base and actual order. Unavailable entries
+ * remain in the full durable permutation and are filtered only at playback. */
+export function planQueueEntryInsertion({
+  entries, order, availableTrackIds, activeEntryId, shuffle, trackIds, mode, allocate = createQueueEntry,
+}: {
+  entries: QueueEntry[]; order: string[] | null; availableTrackIds: string[]; activeEntryId: string | null;
+  shuffle: boolean; trackIds: string[]; mode: QueueInsertMode; allocate?: (trackId: string) => QueueEntry;
+}) {
+  const available = new Set(availableTrackIds);
+  const incoming = uniqueQueueIds(trackIds).filter(id => available.has(id));
+  const current = entries.find(entry => entry.entryId === activeEntryId);
+  const anchor = current && available.has(current.trackId) ? current.entryId : null;
+  const byId = new Map(entries.map(entry => [entry.entryId, entry]));
+  const actual = order ? rebaseEntryOrder(order, entries) : entries.map(entry => entry.entryId);
+  const selected: QueueEntry[] = [];
+  for (const trackId of incoming) {
+    if (mode === "append_end") {
+      if (!entries.some(entry => entry.trackId === trackId)) selected.push(allocate(trackId));
+      continue;
+    }
+    if (current?.trackId === trackId) continue;
+    // Prefer the nearest occurrence already ahead; otherwise retain/move
+    // the first matching occurrence in the durable base.
+    const at = anchor ? actual.indexOf(anchor) : -1;
+    const existing = actual.slice(at + 1).map(id => byId.get(id)).find(entry => entry?.trackId === trackId)
+      ?? entries.find(entry => entry.trackId === trackId);
+    selected.push(existing ?? allocate(trackId));
+  }
+  if (!selected.length) return { entries, order, changed: false, added: 0 };
+  const chosen = new Set(selected.map(entry => entry.entryId));
+  const move = <T,>(values: T[], selectedValues: T[], id: (item: T) => string) => {
+    const next = values.filter(item => !chosen.has(id(item)));
+    const at = anchor ? next.findIndex(item => id(item) === anchor) : -1;
+    next.splice(mode === "append_end" ? next.length : at + 1, 0, ...selectedValues);
+    return next;
+  };
+  const nextEntries = move(entries, selected, entry => entry.entryId);
+  const nextOrder = shuffle ? move(actual, selected.map(entry => entry.entryId), id => id) : null;
+  const changed = !sameQueueOrder(entries.map(e => e.entryId), nextEntries.map(e => e.entryId))
+    || (shuffle && !sameQueueOrder(actual, nextOrder!));
+  return { entries: changed ? nextEntries : entries, order: changed ? nextOrder : order, changed,
+    added: mode === "append_end" ? selected.length : 0 };
 }

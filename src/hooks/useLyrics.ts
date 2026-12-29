@@ -159,8 +159,15 @@ export function useLyrics(track: Track | null, duration: number) {
   const timingOffsetMs = timingKey ? timingStore[timingKey]?.offsetMs ?? 0 : 0;
   activeTrackIdRef.current = track?.id;
 
+  // A library refresh may replace the whole catalogue with new objects;
+  // unrelated rows must not trigger a full-file lyric read. Only the
+  // verified logical source/location/revision changes invalidate an in-flight read.
+  const sameLocalSource = (previous: Track, next: Track | null) => next !== null
+    && previous.id === next.id && previous.path === next.path
+    && (previous.sourceRevision ?? null) === (next.sourceRevision ?? null);
+
   useEffect(() => {
-    if (pendingLocalRef.current?.track !== track) pendingLocalRef.current = null;
+    if (pendingLocalRef.current && !sameLocalSource(pendingLocalRef.current.track, track)) pendingLocalRef.current = null;
     if (!track || !query) {
       setState({ status: "idle", document: null, isManual: false, isDemo: false });
       setOnlineSearch({ status: "idle", candidates: [], errors: [], providers: [], attempt: 0 });
@@ -265,9 +272,9 @@ export function useLyrics(track: Track | null, duration: number) {
         // The audio duration may settle while Rust is still reading the same
         // file. Share that read, never the parsed document or a completed read.
         let pending = pendingLocalRef.current;
-        if (!pending || pending.track !== track || pending.manualPath !== manualPath || pending.reloadToken !== reloadToken) {
+        if (!pending || !sameLocalSource(pending.track, track) || pending.manualPath !== manualPath || pending.reloadToken !== reloadToken) {
           const request = invoke<LocalLyricsSource | null>("load_local_lyrics", {
-            trackPath: track.path,
+            trackId: track.id,
             manualPath: manualPath ?? null,
           });
           pending = { track, manualPath, reloadToken, request };
@@ -362,6 +369,7 @@ export function useLyrics(track: Track | null, duration: number) {
     resolvedDuration,
     track?.id,
     track?.path,
+    track?.sourceRevision ?? null,
   ]);
 
   useEffect(() => {

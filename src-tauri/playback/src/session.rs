@@ -1,6 +1,6 @@
 //! Local music policy shared by attached and headless players.
 //! No platform, IPC, filesystem or database types cross this boundary.
-use std::collections::{hash_map::RandomState, HashMap};
+use std::collections::{hash_map::RandomState, HashMap, HashSet};
 use std::hash::BuildHasher;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,72 +47,204 @@ impl Step {
     }
 }
 
+/// A queue entry identifies one occurrence of a recording, not the recording
+/// itself. Track IDs remain the catalog/decoder/listen identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "transport",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "camelCase")
+)]
+pub struct QueueEntry {
+    pub entry_id: String,
+    pub track_id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Queue {
-    ids: Vec<String>,
+    entries: Vec<QueueEntry>,
+    index: HashMap<String, usize>,
+    available_tracks: HashSet<String>,
     shuffled: Option<Vec<String>>,
+    pub shuffle_enabled: bool,
     pub repeat: Repeat,
     pub adaptive_previous: bool,
 }
 
 impl Queue {
-    /// The actual shuffled permutation is part of a live session. Never roll
-    /// it again on attach, including when the current song isn't the first.
+    /// The actual shuffled permutation contains every durable entry including
+    /// temporarily unavailable recordings. Availability is a transport view.
     pub fn new(
-        ids: Vec<String>,
+        entries: Vec<QueueEntry>,
         shuffled: Option<Vec<String>>,
+        shuffle_enabled: bool,
+        available_track_ids: Vec<String>,
         repeat: Repeat,
         adaptive_previous: bool,
     ) -> Option<Self> {
-        if ids.iter().any(String::is_empty) {
-            return None;
-        }
-        if let Some(order) = &shuffled {
-            if ids.len() != order.len() {
+        let mut index = HashMap::with_capacity(entries.len());
+        for (position, entry) in entries.iter().enumerate() {
+            if entry.entry_id.is_empty()
+                || entry.track_id.is_empty()
+                || index.insert(entry.entry_id.clone(), position).is_some()
+            {
                 return None;
             }
-            let mut counts = HashMap::<&str, usize>::with_capacity(ids.len());
-            for id in &ids {
-                *counts.entry(id).or_default() += 1;
+        }
+        if let Some(order) = &shuffled {
+            if !shuffle_enabled || order.len() != entries.len() {
+                return None;
             }
-            for id in order {
-                let count = counts.get_mut(id.as_str())?;
-                *count = count.checked_sub(1)?;
+            let mut seen = HashSet::with_capacity(order.len());
+            if !order
+                .iter()
+                .all(|id| index.contains_key(id) && seen.insert(id))
+            {
+                return None;
             }
         }
         Some(Self {
-            ids,
+            entries,
+            index,
+            available_tracks: available_track_ids.into_iter().collect(),
             shuffled,
+            shuffle_enabled,
             repeat,
             adaptive_previous,
         })
     }
 
-    pub fn ids(&self) -> &[String] {
-        &self.ids
+    pub fn entries(&self) -> &[QueueEntry] {
+        &self.entries
+    }
+
+    pub fn entry(&self, entry_id: &str) -> Option<&QueueEntry> {
+        self.index.get(entry_id).map(|&i| &self.entries[i])
     }
 
     pub fn shuffled(&self) -> Option<&[String]> {
         self.shuffled.as_deref()
     }
 
-    pub fn order(&self) -> &[String] {
-        self.shuffled().unwrap_or(&self.ids)
+    pub fn order(&self) -> Vec<&str> {
+        if let Some(order) = &self.shuffled {
+            order.iter().map(String::as_str).collect()
+        } else {
+            self.entries.iter().map(|e| e.entry_id.as_str()).collect()
+        }
     }
 
-    pub fn available(&self, current: &str) -> (bool, bool) {
-        let order = self.order();
+    pub fn playable_order(&self) -> Vec<&str> {
+        self.order()
+            .into_iter()
+            .filter(|id| {
+                self.entry(id)
+                    .is_some_and(|entry| self.available_tracks.contains(&entry.track_id))
+            })
+            .collect()
+    }
+
+    pub fn matches_track(&self, entry_id: &str, track_id: &str) -> bool {
+        self.entry(entry_id).is_some_and(|e| e.track_id == track_id)
+    }
+
+    /// Structure changes may move/remove an entry, but never reassign an
+    /// existing occurrence to a different recording.
+    pub fn preserves_entry_tracks(&self, previous: &Self) -> bool {
+        self.entries.iter().all(|entry| {
+            previous
+                .entry(&entry.entry_id)
+                .map_or(true, |old| old.track_id == entry.track_id)
+        })
+    }
+
+    pub fn available(&self, current: Option<&str>) -> (bool, bool) {
+        let order = self.playable_order();
+        if order.is_empty() {
+            return (false, false);
+        }
+        let Some(index) = order.iter().position(|id| Some(*id) == current) else {
+            // An old/removed/unavailable cursor is unbound to the playable
+            // projection. An explicit Previous or Next may enter either edge.
+            return (true, true);
+        };
         if self.repeat == Repeat::All {
             return (order.len() > 1, order.len() > 1);
         }
-        order
-            .iter()
-            .position(|id| id == current)
-            .map(|i| (i > 0, i + 1 < order.len()))
-            .unwrap_or_default()
+        (index > 0, index + 1 < order.len())
     }
 
-    pub fn advance(&mut self, current: &str, position: f64, reason: Advance) -> Step {
+    /// Return the next predictable playable recording for background preflight,
+    /// not an entry ID. A shuffle wrap isn't known until advance runs.
+    pub fn upcoming(&self, current: Option<&str>) -> Option<&str> {
+        if self.repeat == Repeat::One {
+            return None;
+        }
+        let order = self.playable_order();
+        let at = order
+            .iter()
+            .position(|id| Some(*id) == current)
+            .map_or(0, |n| n + 1);
+        let entry = order.get(at).or_else(|| {
+            if self.repeat == Repeat::All && self.shuffled.is_none() {
+                order.first()
+            } else {
+                None
+            }
+        })?;
+        if Some(*entry) == current {
+            return None;
+        }
+        self.entry(entry).map(|e| e.track_id.as_str())
+    }
+
+    /// An old database can retain shuffle intent without a recorded order.
+    /// Only an explicit user playback/navigation action creates the order.
+    pub fn materialize_shuffle(&mut self, current: Option<&str>) -> bool {
+        let mut random = None;
+        self.materialize_shuffle_with(current, |i| {
+            let hash = random.get_or_insert_with(RandomState::new).hash_one(i);
+            (hash >> 11) as f64 / (1u64 << 53) as f64
+        })
+    }
+
+    pub fn materialize_shuffle_with(
+        &mut self,
+        current: Option<&str>,
+        mut sample: impl FnMut(usize) -> f64,
+    ) -> bool {
+        if !self.shuffle_enabled || self.shuffled.is_some() {
+            return false;
+        }
+        self.shuffle_all(current, &mut sample);
+        true
+    }
+
+    fn shuffle_all(&mut self, current: Option<&str>, sample: &mut impl FnMut(usize) -> f64) {
+        let mut order: Vec<String> = self.entries.iter().map(|e| e.entry_id.clone()).collect();
+        let from = if let Some(at) = order.iter().position(|id| Some(id.as_str()) == current) {
+            order[..=at].rotate_right(1);
+            1
+        } else {
+            0
+        };
+        for i in ((from + 1)..order.len()).rev() {
+            let count = i + 1 - from;
+            let offset = (sample(i).clamp(0., 0.999999) * count as f64) as usize;
+            order.swap(i, from + offset);
+        }
+        self.shuffled = Some(order);
+    }
+
+    pub fn will_reshuffle(&self, current: Option<&str>, reason: Advance) -> bool {
+        if self.repeat != Repeat::All || reason == Advance::Previous || self.shuffled.is_none() {
+            return false;
+        }
+        let playable = self.playable_order();
+        playable.len() > 1 && playable.last().copied() == current
+    }
+
+    pub fn advance(&mut self, current: Option<&str>, position: f64, reason: Advance) -> Step {
         let mut random = None;
         self.advance_with(current, position, reason, |i| {
             let hash = random.get_or_insert_with(RandomState::new).hash_one(i);
@@ -122,7 +254,7 @@ impl Queue {
 
     pub fn advance_with(
         &mut self,
-        current: &str,
+        current: Option<&str>,
         position: f64,
         reason: Advance,
         mut sample: impl FnMut(usize) -> f64,
@@ -130,15 +262,16 @@ impl Queue {
         if reason == Advance::Ended && self.repeat == Repeat::One {
             return Step::Restart;
         }
-        let n = self.ids.len();
+        let order = self.playable_order();
+        let n = order.len();
         if n == 0 {
             return Step::Empty;
         }
         let previous = reason == Advance::Previous;
-        if previous && self.adaptive_previous && position > 3.0 {
+        let index = order.iter().position(|id| Some(*id) == current);
+        if previous && self.adaptive_previous && position > 3.0 && index.is_some() {
             return Step::Restart;
         }
-        let index = self.order().iter().position(|id| id == current);
         let target = match (index, previous) {
             (None, true) => n - 1,
             (None, false) => 0,
@@ -147,25 +280,19 @@ impl Queue {
             _ if self.repeat != Repeat::All => return Step::Boundary,
             (_, true) => n - 1,
             (_, false) if n > 1 && self.shuffled.is_some() => {
-                let mut order = self.ids.clone();
-                // Fisher-Yates over the other songs, with the current one
-                // pinned to the head so wrapping cannot repeat it immediately.
-                let at = order.iter().position(|id| id == current).unwrap();
-                order[..=at].rotate_right(1);
-                for i in (2..n).rev() {
-                    let offset = (sample(i).clamp(0., 0.999999) * i as f64) as usize;
-                    order.swap(i, 1 + offset);
-                }
-                self.shuffled = Some(order);
-                1
+                // Fisher-Yates over all durable occurrences, including
+                // unavailable ones. Pin the departing occurrence to the
+                // head, then enter the next playable occurrence.
+                self.shuffle_all(current, &mut sample);
+                return Step::Move(self.playable_order()[1].to_owned());
             }
             _ => 0,
         };
-        let id = &self.order()[target];
-        if id == current {
+        let id = order[target];
+        if Some(id) == current {
             Step::Restart
         } else {
-            Step::Move(id.clone())
+            Step::Move(id.to_owned())
         }
     }
 }

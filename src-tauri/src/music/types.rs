@@ -81,8 +81,11 @@ pub(crate) struct MusicLibrarySnapshot {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MusicPlaybackSnapshot {
   pub active_track_id: Option<String>,
+  pub active_queue_entry_id: Option<String>,
   pub position_seconds: f64,
   pub queue: Vec<String>,
+  pub queue_entries: Vec<QueueEntry>,
+  pub shuffle_order: Option<Vec<String>>,
   pub play_history: Vec<String>,
   pub volume: f64,
   pub shuffle: bool,
@@ -162,6 +165,15 @@ pub(crate) struct LegacyPlayerStateV1 {
   pub home_pins: Vec<HomePinRecord>,
 }
 
+pub(crate) use zone_playback::session::QueueEntry;
+
+// A JSON null explicitly clears a durable cursor/order; omitting the field
+// preserves it. Normal Option deserialization erases this distinction.
+fn supplied_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where D: serde::Deserializer<'de>, T: Deserialize<'de> {
+  Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MusicPlaybackStateInput {
@@ -174,6 +186,12 @@ pub(crate) struct MusicPlaybackStateInput {
   #[serde(default)]
   pub queue: Option<Vec<String>>,
   #[serde(default)]
+  pub queue_entries: Option<Vec<QueueEntry>>,
+  #[serde(default, deserialize_with = "supplied_nullable")]
+  pub active_queue_entry_id: Option<Option<String>>,
+  #[serde(default, deserialize_with = "supplied_nullable")]
+  pub shuffle_order: Option<Option<Vec<String>>>,
+  #[serde(default)]
   pub play_history: Option<Vec<String>>,
   #[serde(default)]
   pub volume: Option<f64>,
@@ -181,8 +199,8 @@ pub(crate) struct MusicPlaybackStateInput {
   pub shuffle: Option<bool>,
   #[serde(default)]
   pub repeat: Option<String>,
-  #[serde(default)]
-  pub selected_playlist_id: Option<String>,
+  #[serde(default, deserialize_with = "supplied_nullable")]
+  pub selected_playlist_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -194,6 +212,18 @@ pub(crate) struct MusicScanWriteResult {
   pub unavailable: usize,
   pub parsed: usize,
   pub library_revision: i64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MusicIdentityConflict {
+  pub track_id:String,
+  pub token:String,
+  pub path:String,
+  pub old_title:String,
+  pub old_artist:String,
+  pub candidate_title:String,
+  pub candidate_artist:String,
 }
 
 

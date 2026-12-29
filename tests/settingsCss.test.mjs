@@ -42,6 +42,13 @@ test("settings use a spacious Zune-like library hierarchy", () => {
   assert.ok(sidebarRule.includes("border-left: 1px solid"));
 });
 
+test("iconless identity conflict rows use the entire column and wrap independent actions", () => {
+  const row = cssRule(settingsCss, ".identity-conflict-row");
+  const actions = cssRule(settingsCss, ".identity-conflict-actions");
+  assert.ok(row.includes("grid-template-columns: minmax(0, 1fr)"), "do not inherit the folder icon column");
+  assert.ok(actions.includes("display: flex") && actions.includes("flex-wrap: wrap"));
+  assert.ok(actions.includes("min-width: 0") && !actions.includes("overflow: hidden"));
+});
 test("settings separate primary, secondary, and destructive actions", () => {
   const pageRule = cssRule(controlsCss, ".button-page");
   const ghostRule = cssRule(controlsCss, ".button-ghost");

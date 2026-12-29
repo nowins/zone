@@ -59,7 +59,7 @@ export async function checkConcurrentLoads(asynchronous, ids, report) {
 // Called only after the artifact runner verified a fresh, isolated CI identity.
 export async function checkMusicResources({
   root, report, dataDirectory, script, asynchronous, invoke, click, clickText,
-  launch, closeNormally, until, screenshot, restoreWindow,
+  launch, closeNormally, assertOfflineFixture, until, screenshot, restoreWindow,
 }) {
   const folder = join(report, "music-workload");
   const album = join(folder, "album");
@@ -100,17 +100,48 @@ export async function checkMusicResources({
   assert.equal(result.parsed, 429);
   const knownRevision = result.libraryRevision;
   const unchanged = await scan({ knownRevision, changedPaths: [] });
-  assert.deepEqual(unchanged, { libraryRevision: knownRevision, parsed: 0 });
+  assert.deepEqual(unchanged, { libraryRevision: knownRevision, parsed: 0, ...("unavailable" in unchanged ? { unavailable: 0 } : {}) });
   const edited = join(folder, "track-23.wav");
+  const oldTrack = result.tracks.find(track => track.path === edited);
+  const identitySchema=withDb(db=>db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='music_identity_pending'").get());
+  const identityRow=id=>withDb(db=>db.prepare('SELECT id,path,duration_seconds,file_size,missing,unavailable,location_claimed FROM music_tracks WHERE id=?').get(id));
+  const oldIdentity=identitySchema?identityRow(oldTrack.id):null;
   await writeWave(edited, { seconds: 1.25 });
   const changed = await scan({ knownRevision, changedPaths: [edited] });
   assert.equal(changed.parsed, 1);
   assert.equal(changed.libraryRevision, knownRevision + 1);
-  assert.equal(changed.tracks.find(track => track.path === edited).duration_seconds, 1);
+  let expectedTracks=changed.tracks, expectedRevision=changed.libraryRevision;
+  if(identitySchema){
+    // Changing the PCM frame count is intentionally ambiguous under the
+    // current identity policy. Require pending before explicit new adoption.
+    assert.equal(changed.unavailable,1);
+    assert.ok(!changed.tracks.some(track=>track.path===edited));
+    assert.equal(changed.tracks.length,428);
+    const held=identityRow(oldTrack.id);
+    assert.deepEqual({...held},{...oldIdentity,unavailable:1,missing:0,location_claimed:1});
+    const pending=withDb(db=>db.prepare('SELECT track_id,path,token,whole_sha256 FROM music_identity_pending WHERE track_id=?').get(oldTrack.id));
+    assert.equal(pending.path,edited);assert.equal(pending.whole_sha256,hash(await readFile(edited)));
+    // This workload exercises the real decision IPC. Separate identity UI
+    // gate tests both user confirmation buttons at both window sizes.
+    const accepted=await invoke('music_resolve_identity_conflict',{trackId:oldTrack.id,token:pending.token,sameRecording:false});
+    assert.notEqual(accepted,oldTrack.id);
+    const acceptedSnapshot=await invoke('music_get_library_snapshot');
+    expectedTracks=acceptedSnapshot.tracks;expectedRevision=acceptedSnapshot.libraryRevision;
+    assert.equal(expectedTracks.find(track=>track.path===edited).id,accepted);
+    assert.equal(expectedTracks.find(track=>track.path===edited).duration_seconds,1);
+    assert.equal(expectedTracks.length,429);assert.equal(expectedRevision,changed.libraryRevision+1);
+    const oldAfter=identityRow(oldTrack.id), fresh=identityRow(accepted);
+    assert.deepEqual({...oldAfter},{...oldIdentity,missing:1,unavailable:0,location_claimed:0});
+    assert.equal(fresh.duration_seconds,1);assert.equal(fresh.missing,0);assert.equal(fresh.unavailable,0);assert.equal(fresh.location_claimed,1);
+    assert.equal(withDb(db=>db.prepare('SELECT COUNT(*) AS n FROM music_identity_pending WHERE track_id=?').get(oldTrack.id).n),0);
+    await writeFile(join(report,'incremental-identity-resolution.json'),JSON.stringify({oldIdentity,held,pending,oldAfter,fresh,expectedRevision},null,2));
+  }else{
+    assert.equal(changed.tracks.find(track => track.path === edited).duration_seconds, 1);
+  }
   const reconciled = await scan();
   assert.equal(reconciled.parsed, 429);
-  assert.equal(reconciled.libraryRevision, changed.libraryRevision);
-  assert.deepEqual(changed.tracks, reconciled.tracks, "incremental and full results must agree");
+  assert.equal(reconciled.libraryRevision, expectedRevision);
+  assert.deepEqual(expectedTracks, reconciled.tracks, "incremental/explicit decision and full results must agree");
   const first = result.tracks.find(track => track.path === song);
   const second = result.tracks.find(track => track.path === next);
   assert.equal(first.cover_path, cover);
@@ -127,13 +158,38 @@ export async function checkMusicResources({
   assert.ok(await readable(), "the registered cover loads from the real asset protocol");
   const fallback = result.tracks.find(track => track.path === surround);
   const lead = [first.id, second.id, fallback.id];
-  const queue = [...lead, ...result.tracks.map(t => t.id).filter(id => !lead.includes(id))];
-  await invoke("music_save_playback_state", { playback: {
-    activeTrackId: first.id, positionSeconds: 5, queue, playHistory: [first.id],
-    volume: 0.04, shuffle: false, repeat: "off", selectedPlaylistId: "favorites",
-  }});
-  await closeNormally();
+  const queue = [...lead, ...reconciled.tracks.map(t => t.id).filter(id => !lead.includes(id))];
+  await closeNormally();await assertOfflineFixture();
+  withDb(db=>{
+    db.exec("PRAGMA foreign_keys=ON; BEGIN IMMEDIATE");
+    try{
+      const live=identitySchema?db.prepare("SELECT id FROM music_tracks WHERE folder_path=? AND missing=0 AND unavailable=0").all(folder).map(row=>row.id):db.prepare("SELECT id FROM music_tracks WHERE folder_path=? AND missing=0").all(folder).map(row=>row.id);
+      assert.deepEqual([...live].sort(),[...queue].sort(),"only available generated fixture tracks form the benchmark queue");
+      const now=Date.now();
+      db.exec("DELETE FROM music_queue_items; DELETE FROM music_play_history;");
+      const insert=db.prepare("INSERT INTO music_queue_items(position,track_id,added_at) VALUES(?,?,?)");
+      queue.forEach((id,i)=>insert.run(i,id,now));
+      db.prepare("INSERT INTO music_play_history(position,track_id,played_at) VALUES(0,?,?)").run(first.id,now);
+      db.prepare(`INSERT INTO music_playback_state(id,active_track_id,position_ms,shuffle,repeat_mode,volume,updated_at)
+        VALUES(1,?,5000,0,'off',?,?) ON CONFLICT(id) DO UPDATE SET active_track_id=excluded.active_track_id,position_ms=5000,
+        shuffle=0,repeat_mode='off',volume=excluded.volume,updated_at=excluded.updated_at`).run(first.id,Math.fround(0.04),now);
+      if(db.prepare("PRAGMA table_info(music_playback_state)").all().some(row=>row.name==="active_queue_entry_id")){
+        const entry=db.prepare("SELECT entry_id FROM music_queue_items WHERE track_id=?").get(first.id).entry_id;
+        db.prepare("UPDATE music_playback_state SET active_queue_entry_id=? WHERE id=1").run(entry);
+      }
+      db.prepare(`INSERT INTO app_settings(key,value_json,updated_at) VALUES('music.selected_playlist_id',?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`).run(JSON.stringify("favorites"),now);
+      assert.deepEqual(db.prepare("SELECT track_id FROM music_queue_items ORDER BY position").all().map(row=>row.track_id),queue);
+      assert.equal(db.prepare("SELECT position_ms FROM music_playback_state WHERE id=1").get().position_ms,5000);
+      assert.deepEqual(db.prepare("PRAGMA foreign_key_check").all(),[]);
+      db.exec("COMMIT");
+    }catch(error){try{db.exec("ROLLBACK");}catch{}throw error;}
+  });
 
+  const restoreSeed=()=>withDb(db=>({state:db.prepare("SELECT * FROM music_playback_state WHERE id=1").get(),history:db.prepare("SELECT * FROM music_play_history ORDER BY position").all()}));
+  const beforeRestore=restoreSeed();
+  assert.equal(beforeRestore.state.volume,Math.fround(0.04),"fixture matches Rust f32 serialization");
+  await writeFile(join(report,"restore-before.json"),JSON.stringify(beforeRestore,null,2));
   await addOfflineEpisode(dataDirectory, withDb, song);
   const tables = ["queue_items", "play_history", "playback_state", "track_stats", "tracks", "playlists", "home_pins", "play_sessions"];
   withDb(db => {
@@ -178,6 +234,7 @@ export async function checkMusicResources({
   await assertExclusive();
   await delay(900);
   metrics.restore = writes();
+  await writeFile(join(report,"restore-after.json"),JSON.stringify(restoreSeed(),null,2));
   await save();
   assert.deepEqual(metrics.restore, {});
   // Sample the real submitted music signal. For a hidden/reduced-motion probe
@@ -387,16 +444,47 @@ export async function checkMusicResources({
   await seek(89.5);
   await until(() => script(() => {
     const audio = document.querySelector("audio");
-    return !audio.paused && audio.currentSrc.includes("zone-audio") && audio.currentSrc.includes("surround.wav") && audio.currentTime > 0.5;
+    return !audio.paused && audio.currentSrc.includes("zone-audio") && audio.currentSrc.includes("music-") && audio.currentTime > 0.5;
   }), "Native end hands off to the four-channel WAV");
   assert.equal(await status(), null);
+  await until(async () => (await invoke("music_get_library_snapshot")).playback.activeTrackId===fallback.id, "Compatibility selected the four-channel Track ID");
   metrics.compatibility = await measureElement();
   assertTone(metrics.compatibility);
+  // The bounded compatibility lease must not break normal pause/resume.
+  const elementPlayback = () => script(() => {
+    const audio = document.querySelector("audio");
+    return { paused: audio.paused, seconds: audio.currentTime, src: audio.currentSrc };
+  });
+  await css(".zune-play");
+  await until(async () => (await elementPlayback()).paused, "Pause compatible music");
+  const paused = await elementPlayback();
+  const originalToken = paused.src.match(/music-([0-9a-f]{32})/i)?.[1];
+  assert.ok(originalToken);
+  assert.equal(await invoke("music_media_touch", { token: originalToken }), true);
+  await css(".zune-play");
+  await until(async () => { const v=await elementPlayback();return !v.paused && v.seconds>paused.seconds+.1 && v.src===paused.src; }, "Resume same compatible token");
+  await css(".zune-play");
+  await until(async () => (await elementPlayback()).paused, "Pause before leased source expiry");
+  const expiredAt = await elementPlayback();
+  // Explicit revocation exercises the same actual server rejection as idle
+  // expiry without spending five minutes in the resource gate.
+  await invoke("music_media_close", { token: originalToken });
+  assert.equal(await invoke("music_media_touch", { token: originalToken }), false);
+  await css(".zune-play");
+  await until(async () => {
+    const v=await elementPlayback();
+    return !v.paused && v.src!==expiredAt.src && v.src.includes("music-") &&
+      v.seconds>=expiredAt.seconds-.2 && v.seconds<expiredAt.seconds+4;
+  }, "Expired compatibility lease reacquired at preserved position");
+  metrics.compatibilityRenewal = { before: expiredAt, after: await elementPlayback() };
+  const renewedToken=metrics.compatibilityRenewal.after.src.match(/music-([0-9a-f]{32})/i)?.[1];
+  assert.ok(renewedToken && renewedToken!==originalToken);
   await css('.zune-controls button[title="上一首"]');
   await until(async () => {
     const s = await status();
     return s?.id === second.id && s.playing && s.position > 0.4;
   }, "Music returns to native playback");
+  await until(async () => !(await invoke("music_media_touch", { token: renewedToken })), "Switch to native closed compatible media lease");
   metrics.released = await elementState();
   metrics.legacyGraph = await script(() => window.zoneTestAudioContext?.state);
   await save();

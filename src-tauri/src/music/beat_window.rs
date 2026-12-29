@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
+#[cfg(test)]
 use crate::file_version::file_version;
 use symphonia::core::{audio::SampleBuffer, codecs::DecoderOptions, errors::Error,
   formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint};
@@ -28,18 +29,27 @@ pub(crate) async fn music_decode_beat_window(
     let cancelled = || GENERATION.load(Ordering::SeqCst) != generation;
     if cancelled() { return Err("音频分析已取消".to_string()); }
     let connection = open_music_db(&state)?;
-    let path: String = connection.query_row(
-      "SELECT path FROM music_available_tracks WHERE id = ?1", [&track_id], |row| row.get(0),
-    ).map_err(|_| "找不到待分析的音乐".to_string())?;
-    drop(connection);
-    decode_window(&path, known_version, cancelled).map(tauri::ipc::Response::new)
-  }).await.map_err(|_| "音频分析任务异常结束".to_string())?
+    let source=super::media_source::open_registered_source(&connection,&track_id,&cancelled)?;
+    let mut version=[0u8;16];
+    for (i,byte) in version.iter_mut().enumerate() {
+      *byte=u8::from_str_radix(&source.raw_digest[i*2..i*2+2],16).map_err(|_|"Invalid source digest")?;
+    }
+    let file=source.file.try_clone().map_err(|e|e.to_string())?;
+    let result=decode_window_from_file(file,&source.path.to_string_lossy(),Some(version),known_version,&cancelled)?;
+    if !source.still_current(&connection){return Err("Music source changed during analysis".into());}
+    Ok(tauri::ipc::Response::new(result))
+  }).await.map_err(|_| "音频分析异常终止".to_string())?
 }
 
+#[cfg(test)]
 fn decode_window(path: &str, known_version: Option<[u8; 16]>, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, String> {
-  let file = std::fs::File::open(path).map_err(|_| "无法读取待分析的音乐".to_string())?;
+  let file=std::fs::File::open(path).map_err(|e|e.to_string())?;
+  let version=file_version(&file);
+  decode_window_from_file(file,path,version,known_version,&cancelled)
+}
+
+fn decode_window_from_file(file:std::fs::File,path:&str,version:Option<[u8;16]>,known_version:Option<[u8;16]>,cancelled:&dyn Fn()->bool)->Result<Vec<u8>,String>{
   if cancelled() { return Err("音频分析已取消".into()); }
-  let version = file_version(&file);
   // Version 2: format, sample rate (zero on hit), opaque source revision.
   // No PCM is reused when a reliable file revision is unavailable.
   let mut bytes = Vec::with_capacity(24);

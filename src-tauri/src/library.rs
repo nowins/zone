@@ -43,6 +43,9 @@ pub(crate) struct Track {
   pub added_at: Option<u64>,
   pub extension: String,
   pub cover_path: Option<String>,
+  /// Opaque persisted local source observation; never a content or user ID.
+  #[serde(default, rename = "sourceRevision", skip_serializing_if = "Option::is_none")]
+  pub source_revision: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -385,7 +388,7 @@ pub(crate) fn track_from_path(path: &Path, file: &fs::File) -> Result<Track, Str
   let added_at = metadata.created().or_else(|_| metadata.modified()).ok()
     .and_then(|timestamp| timestamp.duration_since(UNIX_EPOCH).ok())
     .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-  let cover_path = embedded_cover_path(path, primary_tag).or_else(|| folder_cover_path(path));
+  let cover_path = embedded_cover_path(primary_tag).or_else(|| folder_cover_path(path));
 
   Ok(Track {
     id: stable_track_id(path),
@@ -403,6 +406,7 @@ pub(crate) fn track_from_path(path: &Path, file: &fs::File) -> Result<Track, Str
     added_at,
     extension,
     cover_path,
+    source_revision: None,
   })
 }
 
@@ -446,23 +450,40 @@ pub(crate) fn folder_cover_path(path: &Path) -> Option<String> {
   None
 }
 
-fn embedded_cover_path(path: &Path, tag: Option<&lofty::tag::Tag>) -> Option<String> {
-  let picture = tag?.pictures().first()?;
-  let data = picture.data();
-  if data.is_empty() {
-    return None;
+fn embedded_cover_path(tag: Option<&lofty::tag::Tag>) -> Option<String> {
+  let data=tag?.pictures().first()?.data();
+  let cache=cover_cache_dir()?;
+  write_embedded_cover(&cache,data).map(|path|path.to_string_lossy().to_string())
+}
+
+fn write_embedded_cover(cache:&Path,data:&[u8])->Option<PathBuf>{
+  use sha2::{Digest,Sha256};
+  use std::io::Write;
+  let extension=image_extension(data)?;
+  if data.is_empty()||data.len()>8*1024*1024{return None;}
+  fs::create_dir_all(cache).ok()?;
+  let digest=format!("{:x}",Sha256::digest(data));
+  let destination=cache.join(format!("{digest}.{extension}"));
+  let exact=|path:&Path|fs::symlink_metadata(path).is_ok_and(|m|m.is_file()&&!m.file_type().is_symlink()&&m.len()==data.len() as u64)&&fs::read(path).is_ok_and(|bytes|bytes==data);
+  if destination.exists(){return exact(&destination).then_some(destination);}
+  let mut owned=None;
+  for attempt in 0..16 {
+    let temp=cache.join(format!(".cover-{}-{}-{attempt}.tmp",std::process::id(),crate::db::unix_millis()));
+    match fs::OpenOptions::new().create_new(true).write(true).open(&temp){
+      Ok(file)=>{owned=Some((temp,file));break;},
+      Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,
+      Err(_)=>return None,
+    }
   }
-
-  let extension = image_extension(data)?;
-  let cache_dir = cover_cache_dir()?;
-  fs::create_dir_all(&cache_dir).ok()?;
-  let cover_path = cache_dir.join(format!("{}.{}", stable_track_id(path), extension));
-
-  if !cover_path.exists() {
-    fs::write(&cover_path, data).ok()?;
-  }
-
-  Some(cover_path.to_string_lossy().to_string())
+  let (temp,mut file)=owned?;
+  let result=(||{
+    file.write_all(data).and_then(|_|file.sync_all()).ok()?;
+    drop(file);
+    if fs::hard_link(&temp,&destination).is_err() && !destination.exists(){return None;}
+    exact(&destination).then_some(destination)
+  })();
+  let _=fs::remove_file(temp);
+  result
 }
 
 fn image_extension(data: &[u8]) -> Option<&'static str> {
@@ -602,6 +623,18 @@ pub(crate) fn path_hash(path: &Path) -> u64 {
 #[cfg(test)]
 mod library_tests {
   use super::*;
+
+  #[test]
+  fn embedded_cover_cache_preserves_distinct_picture_bytes_and_reuses_identical_images(){
+    let cache=std::env::temp_dir().join(format!("zone-cover-content-{}-{}",std::process::id(),crate::db::unix_millis()));
+    let a=include_bytes!("../../tests/fixtures/track-identity/CoverA.png");
+    let b=include_bytes!("../../tests/fixtures/track-identity/CoverB.png");
+    let first=write_embedded_cover(&cache,a).unwrap();let second=write_embedded_cover(&cache,b).unwrap();
+    assert_ne!(first,second);assert_eq!(fs::read(&first).unwrap().as_slice(),a);assert_eq!(fs::read(&second).unwrap().as_slice(),b);
+    assert_eq!(write_embedded_cover(&cache,a).unwrap(),first);
+    fs::write(&first,b).unwrap();assert!(write_embedded_cover(&cache,a).is_none());assert_eq!(fs::read(&first).unwrap().as_slice(),b);
+    fs::remove_dir_all(cache).unwrap();
+  }
 
   #[test]
   fn dormant_view_replays_only_unacknowledged_changes_with_a_bounded_backlog() {

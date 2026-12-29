@@ -31,7 +31,7 @@ function Harness() {
   replaceTracks = setLibrary;
   const index = React.useMemo(() => buildCollectionIndex(library), [library]);
   return h(CollectionView, {
-    navigation, index, view: navigation.location.view, queueIds: ["a"], activeTrackId: "a",
+    navigation, index, view: navigation.location.view, queueEntries: ["a"].map((trackId,index)=>({entryId:trackId+"-"+index,trackId})), activeTrackId: "a", activeQueueEntryId:"a-0",
     onOpen: navigation.open, onTravel: navigation.travel, searchInputRef: React.useRef(null),
     onQuery: navigation.setQuery, onClearSearch: () => navigation.setQuery(""), onAddFolder: noop, isScanning: false, scanNote: "",
     onPlay: (track, source) => played.push([track.id, source.map(item => item.id)]),

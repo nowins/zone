@@ -22,7 +22,7 @@ import { Presence, useLastNonNull } from "../motion/presence";
 import { MOTION_DURATIONS, NOW_PLAYING_MOTION } from "../motion/tokens";
 import { useReducedMotion } from "../motion/useReducedMotion";
 import type { CollectionIndex } from "../utils/collectionEntities";
-import type { RepeatMode, Track } from "../types";
+import type { QueueEntry, RepeatMode, Track } from "../types";
 
 const IDLE_CHROME_DELAY = 5_000;
 export function NowPlayingView({
@@ -30,7 +30,8 @@ export function NowPlayingView({
   collectionIndex,
   track,
   tracks,
-  queueIds,
+  queueEntries,
+  activeQueueEntryId,
   isPlaying,
   playbackClock,
   progress: position,
@@ -58,7 +59,8 @@ export function NowPlayingView({
   track: Track | null;
   tracks: Track[];
   collectionIndex: CollectionIndex;
-  queueIds: string[];
+  queueEntries: QueueEntry[];
+  activeQueueEntryId: string | null;
   isPlaying: boolean;
   playbackClock: () => number;
   progress: number | PlaybackPosition;
@@ -69,7 +71,7 @@ export function NowPlayingView({
   volume: number;
   onBack: () => void;
   backLabel?: string;
-  onPlay: (track: Track) => void;
+  onPlay: (entry: QueueEntry) => void;
   onPlayPause: () => void;
   onToggleFavorite: () => void;
   onPrevious: () => void;
@@ -99,13 +101,11 @@ export function NowPlayingView({
   const pointerHeld = useRef(false);
   const previousTrackIdRef = useRef(track?.id ?? null);
   const { trackById } = collectionIndex;
-  const queue = useMemo(() => queueIds.every(id => trackById.has(id))
-    ? queueIds : queueIds.filter(id => trackById.has(id)), [queueIds, trackById]);
-  const displayedQueue = useMemo(() => queue.length ? queue : track ? [track.id] : [], [queue, track?.id]);
-  const wallQueue = useMemo(() => queue.slice(0, NOW_PLAYING_WALL_TILE_COUNT).map(id => trackById.get(id)!),
+  const queue = useMemo(() => queueEntries.filter(entry => trackById.has(entry.trackId)), [queueEntries, trackById]);
+  const wallQueue = useMemo(() => queue.slice(0, NOW_PLAYING_WALL_TILE_COUNT).map(entry => trackById.get(entry.trackId)!),
     [queue, trackById]);
-  const playQueueItem = useEvent((item: Track) => item.id === track?.id
-    ? onPlayPause() : onPlay(item));
+  const playQueueItem = useEvent((entry: QueueEntry) => entry.entryId === activeQueueEntryId
+    ? onPlayPause() : onPlay(entry));
   const lyricsOpen = surfaceMode === "lyrics" && Boolean(track);
   const queueOpen = !lyricsOpen && queueVisible;
   const lyrics = useLyrics(track, duration);
@@ -378,7 +378,7 @@ export function NowPlayingView({
           aria-label="正在播放列表"
           aria-hidden={!queueOpen || chromeMode === "immersive"}
         >
-          <NowPlayingQueue ids={displayedQueue} tracks={trackById} track={track} open={queueOpen} onPlay={playQueueItem} />
+          <NowPlayingQueue entries={queue} activeEntryId={activeQueueEntryId} tracks={trackById} open={queueOpen} onPlay={playQueueItem} />
 
           <button className="save-queue" onClick={openSaveDialog} disabled={queue.length === 0}>
             另存为播放列表

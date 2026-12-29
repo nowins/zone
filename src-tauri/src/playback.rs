@@ -1,6 +1,5 @@
 //! The host authorizes tracks and translates IPC. No paths or raw PCM are sent to the UI.
 use crate::{
-  library::is_supported_audio,
   music::{open_music_db, MusicState},
 };
 use std::sync::{Arc, Mutex, Weak};
@@ -159,14 +158,28 @@ impl Host {
     let Some(engine) = self.engine() else {
       return Ok(());
     };
-    if let Some(session) = self.session() {
-      session.lock().await.close(&key, lease).await?;
+    let flushed = if let Some(session) = self.session() {
+      let mut service = session.lock().await;
+      service.close(&key, lease).await?;
+      // The retired native session may have queued a complete checkpoint
+      // even on fallback. Do not acknowledge release to the compatibility
+      // player until all old writes are durable, or its newer cursor could
+      // be overwritten by the old native writer.
+      let writer = self.0.lock().ok().and_then(|slot| slot.writer.clone());
+      match writer {
+        Some(writer) => writer.flush().await,
+        None => false,
+      }
     } else {
       execute(&engine.player, key, Command::Close).await?;
-    }
+      true
+    };
     let mut slot = self.0.lock().map_err(|_| "播放器暂不可用")?;
     if slot.engine.as_ref().is_some_and(|p| Arc::ptr_eq(p, &engine)) {
       slot.unsubscribe();
+    }
+    if !flushed {
+      return Err("原生播放状态未能保存".into());
     }
     Ok(())
   }
@@ -191,25 +204,29 @@ impl Host {
 }
 
 fn registered_track(db: &rusqlite::Connection, id: String) -> Result<Track, String> {
-  let path: String = db
-    .query_row(
-      "SELECT path FROM music_available_tracks WHERE id = ?1",
-      [&id],
-      |row| row.get(0),
-    )
-    .map_err(|_| "找不到要播放的音乐")?;
-  let path = std::path::PathBuf::from(path);
-  if !is_supported_audio(&path) || !path.is_absolute() {
-    return Err("不支持的音乐文件".into());
-  }
-  Ok(Track { id, path })
+  let source=crate::music::media_source::open_registered_source(db,&id,&||false)?;
+  Ok(Track::from_file(id,source.path,source.file))
+}
+
+fn registered_session_track(music:&MusicState,id:String)->Result<Track,String>{
+  let track=registered_track(&open_music_db(music)?,id.clone())?;
+  let catalog=music.clone();
+  // A long-paused decoder can drop its read handle without dropping the
+  // session or listen. Resume asks the existing catalog authorization
+  // again for the same logical ID, never reopening the old pathname.
+  Ok(track.with_reopen(move || {
+    let db=open_music_db(&catalog).map_err(|_|zone_playback::Failure::Io)?;
+    let source=crate::music::media_source::open_registered_source(&db,&id,&||false)
+      .map_err(|_|zone_playback::Failure::Stale)?;
+    Ok((source.path,source.file))
+  }))
 }
 
 pub(crate) fn supported(music: &MusicState, id: String) -> bool {
   open_music_db(music)
     .and_then(|db| registered_track(&db, id))
     .ok()
-    .and_then(|track| zone_playback::Stream::open(&track.path).ok())
+    .and_then(|track| zone_playback::Stream::open_file(track.source,&track.path).ok())
     .and_then(|stream| stream.duration())
     .is_some()
 }
@@ -241,7 +258,7 @@ pub(crate) async fn music_transport_load(
   let music = music.inner().clone();
   let catalog = music.clone();
   let track =
-    tauri::async_runtime::spawn_blocking(move || registered_track(&open_music_db(&music)?, track_id))
+    tauri::async_runtime::spawn_blocking(move || registered_session_track(&music,track_id))
       .await
       .map_err(|_| "无法读取曲目信息")??;
   let existing = {
@@ -261,6 +278,7 @@ pub(crate) async fn music_transport_load(
   let mut receive = engine.updates.clone();
   receive.borrow_and_update();
   let managed = program.is_some();
+  let mut initial = update(loaded.clone(), Event::Position);
   let session = if let Some(program) = program {
     let writer = slot.writer.get_or_insert_with(|| {
       use tauri::Emitter;
@@ -277,7 +295,7 @@ pub(crate) async fn music_transport_load(
       )
     });
     let listener = events.clone();
-    Some(Arc::new(tokio::sync::Mutex::new(Controller::new(
+    let controller=Controller::new(
       engine.player.clone(),
       writer.clone(),
       loaded.clone(),
@@ -285,7 +303,9 @@ pub(crate) async fn music_transport_load(
       Box::new(move |value| {
         let _ = listener.send(value);
       }),
-    )?)))
+    )?;
+    initial=controller.status("position");
+    Some(Arc::new(tokio::sync::Mutex::new(controller)))
   } else {
     None
   };
@@ -308,10 +328,7 @@ pub(crate) async fn music_transport_load(
       }
     }
   }));
-  Ok(Update {
-    managed,
-    ..update(loaded, Event::Position)
-  })
+  Ok(initial)
 }
 
 #[tauri::command]
@@ -378,12 +395,11 @@ pub(crate) async fn music_transport(
 }
 
 #[tauri::command]
-pub(crate) fn music_transport_status(host: State<'_, Host>) -> Option<Update> {
-  let state = host.snapshot()?;
-  Some(Update {
-    managed: host.session().is_some(),
-    ..update(state, Event::Position)
-  })
+pub(crate) async fn music_transport_status(host: State<'_, Host>) -> Result<Option<Update>,String> {
+  if let Some(session)=host.session(){
+    return Ok(Some(session.lock().await.status("position")));
+  }
+  Ok(host.snapshot().map(|state|update(state,Event::Position)))
 }
 
 async fn display_mapping(webview: tauri::Webview, token: String, stereo_only: bool) -> Option<spectrum::Publisher> {
@@ -445,8 +461,10 @@ mod tests {
     assert!(rows.len() > 1000);
     for row in rows {
       let mut queue = Queue::new(
-        serde_json::from_value(row["queue"].clone()).unwrap(),
+        serde_json::from_value(row["entries"].clone()).unwrap(),
         serde_json::from_value(row["shuffled"].clone()).unwrap(),
+        row["shuffleEnabled"].as_bool().unwrap(),
+        serde_json::from_value(row["availableTrackIds"].clone()).unwrap(),
         match row["repeat"].as_str().unwrap() {
           "one" => Repeat::One,
           "all" => Repeat::All,
@@ -463,7 +481,7 @@ mod tests {
         _ => unreachable!(),
       };
       let step = queue.advance_with(
-        row["current"].as_str().unwrap(),
+        row["current"].as_str(),
         row["position"].as_f64().unwrap(),
         reason,
         |_| 0.75,
@@ -499,7 +517,9 @@ mod tests {
   fn loads_only_registered_local_music_by_id() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     crate::db::ensure_schema(&db).unwrap();
-    let path = std::env::temp_dir().join("music.flac");
+    let root=std::env::temp_dir().join(format!("zone-registered-native-{}-{}",std::process::id(),crate::db::unix_millis()));
+    std::fs::create_dir(&root).unwrap();let path=root.join("music.flac");
+    std::fs::write(&path,b"synthetic media authorization").unwrap();
     for (id, file, gone) in [
       ("ok", path.clone(), 0),
       ("missing", path.with_file_name("missing-music.flac"), 1),
@@ -517,6 +537,7 @@ mod tests {
     for id in ["missing", "other", "relative", "unknown", path.to_str().unwrap()] {
       assert!(registered_track(&db, id.into()).is_err());
     }
+    std::fs::remove_dir_all(root).unwrap();
   }
 
   #[test]

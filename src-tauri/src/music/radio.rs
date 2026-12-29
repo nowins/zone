@@ -369,6 +369,7 @@ mod tests {
       added_at: Some(1_700_000_000_000),
       extension: "mp3".to_string(),
       cover_path: None,
+      source_revision: None,
     }
   }
 

@@ -4,6 +4,7 @@ import type {
   HomePin,
   MusicFolder,
   Playlist,
+  QueueEntry,
   RepeatMode,
   Track,
   TrackActivityMap,
@@ -12,7 +13,12 @@ import type {
 export type MusicPlaybackSnapshot = {
   activeTrackId: string | null;
   positionSeconds: number;
-  queue: string[];
+  queue: string[]; // Derived Track-ID projection for older clients.
+  queueEntries: QueueEntry[];
+  activeQueueEntryId: string | null;
+  shuffleOrder: string[] | null;
+  // Renderer-only ownership marker, never serialized to the music store.
+  nativeManaged?: boolean;
   playHistory: string[];
   volume: number;
   shuffle: boolean;
@@ -60,6 +66,9 @@ export type MusicPlaybackStateInput = {
   activeTrackId?: string | null;
   positionSeconds?: number;
   queue?: string[];
+  queueEntries?: QueueEntry[];
+  activeQueueEntryId?: string | null;
+  shuffleOrder?: string[] | null;
   playHistory?: string[];
   volume?: number;
   shuffle?: boolean;

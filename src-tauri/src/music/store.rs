@@ -8,6 +8,7 @@ use crate::db::{open_zone_database, unix_millis};
 use crate::library::{self, MusicFolder, Track};
 
 use super::types::*;
+use super::track_identity::{self,Decision};
 
 pub(crate) fn ensure_default_playlist(db_path: &Path) -> Result<(), String> {
   let connection = open_zone_database(db_path)?;
@@ -346,28 +347,104 @@ fn upsert_track_activity(
   Ok(())
 }
 
-fn replace_queue_and_history(
-  connection: &Connection,
-  queue: Option<&[String]>,
-  history: Option<&[String]>,
-) -> Result<(), String> {
-  let now = unix_millis();
-  // Omission preserves the committed sequence. An explicit empty list clears it.
-  for (ids, clear, insert) in [
-    (queue, "DELETE FROM music_queue_items",
-      "INSERT INTO music_queue_items (position, track_id, added_at)
-       SELECT ?1, id, ?3 FROM music_tracks WHERE id = ?2"),
-    (history, "DELETE FROM music_play_history",
-      "INSERT INTO music_play_history (position, track_id, played_at)
-       SELECT ?1, id, ?3 FROM music_tracks WHERE id = ?2"),
-  ] {
-    let Some(ids) = ids else { continue };
-    connection.execute(clear, []).map_err(|error| format!("无法清理播放序列：{error}"))?;
-    let mut statement = connection.prepare(insert).map_err(|error| format!("无法准备播放序列：{error}"))?;
-    for (position, track_id) in ids.iter().enumerate() {
-      statement.execute(params![position as i64, track_id, now])
-        .map_err(|error| format!("无法保存播放序列：{error}"))?;
+#[derive(Clone, Debug)]
+struct QueueRow {
+  entry: QueueEntry,
+  added_at: i64,
+  shuffle_position: Option<i64>,
+}
+
+fn list_queue_rows(connection: &Connection) -> Result<Vec<QueueRow>, String> {
+  let mut statement = connection.prepare("SELECT entry_id,track_id,added_at,shuffle_position FROM music_queue_items ORDER BY position")
+    .map_err(|e| e.to_string())?;
+  let rows = statement.query_map([], |row| Ok(QueueRow {
+    entry: QueueEntry { entry_id: row.get(0)?, track_id: row.get(1)? },
+    added_at: row.get(2)?, shuffle_position: row.get(3)?,
+  })).map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+  Ok(rows)
+}
+
+fn queue_shuffle(rows: &[QueueRow]) -> Option<Vec<String>> {
+  if rows.is_empty() || rows.iter().any(|row| row.shuffle_position.is_none()) { return None; }
+  let mut ranked: Vec<_> = rows.iter().collect();
+  ranked.sort_by_key(|row| row.shuffle_position);
+  Some(ranked.into_iter().map(|row| row.entry.entry_id.clone()).collect())
+}
+
+// A track-only caller cannot identify occurrences when it edits the queue.
+// Keep surviving occurrences in their prior per-track order, assign new IDs
+// only for new rows, and never infer an ambiguous repeated current position.
+fn legacy_queue_entries(connection: &Connection, ids: &[String], previous: &[QueueRow]) -> Result<Vec<QueueEntry>, String> {
+  let mut pool = HashMap::<&str, std::collections::VecDeque<&QueueEntry>>::new();
+  for row in previous { pool.entry(&row.entry.track_id).or_default().push_back(&row.entry); }
+  let mut entries = Vec::new();
+  for track_id in ids.iter().filter(|id| track_exists(connection,id)) {
+    let entry = if let Some(entry) = pool.get_mut(track_id.as_str()).and_then(|rows| rows.pop_front()) {
+      entry.clone()
+    } else {
+      let entry_id = connection.query_row("SELECT 'q-'||lower(hex(randomblob(16)))", [], |row|row.get(0)).map_err(|e|e.to_string())?;
+      QueueEntry { entry_id, track_id: track_id.clone() }
+    };
+    entries.push(entry);
+  }
+  Ok(entries)
+}
+
+fn unique_cursor(entries: &[QueueEntry], active: Option<&str>) -> Option<String> {
+  let mut matches = entries.iter().filter(|entry| Some(entry.track_id.as_str()) == active);
+  let one = matches.next()?;
+  if matches.next().is_some() { None } else { Some(one.entry_id.clone()) }
+}
+
+fn replace_queue_entries(connection: &Connection, previous: &[QueueRow], entries: &[QueueEntry], shuffle_order: Option<&[String]>) -> Result<(), String> {
+  let mut known = HashSet::new();
+  let previous_by_id: HashMap<_,_> = previous.iter().map(|row| (row.entry.entry_id.as_str(),row)).collect();
+  for entry in entries {
+    if entry.entry_id.is_empty() || entry.entry_id.len()>128 || !known.insert(entry.entry_id.as_str())
+       || previous_by_id.get(entry.entry_id.as_str()).is_some_and(|old|old.entry.track_id!=entry.track_id) {
+      return Err("Invalid or reused queue occurrence".into());
     }
+  }
+  if let Some(order) = shuffle_order {
+    if order.len()!=entries.len() || order.iter().map(String::as_str).collect::<HashSet<_>>() != known {
+      return Err("Invalid or incomplete queue shuffle permutation".into());
+    }
+  }
+  let ranks: HashMap<&str,i64> = shuffle_order.into_iter().flatten().enumerate().map(|(rank,id)|(id.as_str(),rank as i64)).collect();
+  let unchanged = previous.len()==entries.len() && previous.iter().zip(entries).all(|(old,new)|
+    old.entry.entry_id == new.entry_id && old.entry.track_id == new.track_id
+     && old.shuffle_position == ranks.get(new.entry_id.as_str()).copied());
+  if unchanged { return Ok(()); }
+  // Only new entry IDs need a catalog existence check; retained IDs already
+  // hold a track FK and cannot be rebound to a different recording.
+  if entries.iter().any(|entry|!previous_by_id.contains_key(entry.entry_id.as_str()) && !track_exists(connection,&entry.track_id)) {
+    return Err("Unknown music track for queue occurrence".into());
+  }
+  // The active FK clears during replacement. The same enclosing transaction
+  // restores a verified cursor below; preserve identity and insertion time.
+  connection.execute("DELETE FROM music_queue_items", []).map_err(|e|e.to_string())?;
+  let mut insert = connection.prepare("INSERT INTO music_queue_items(position,track_id,added_at,entry_id,shuffle_position) VALUES(?1,?2,?3,?4,?5)")
+    .map_err(|e|e.to_string())?;
+  let now = unix_millis();
+  for (position, entry) in entries.iter().enumerate() {
+    let added = previous_by_id.get(entry.entry_id.as_str()).map_or(now, |row|row.added_at);
+    insert.execute(params![position as i64,entry.track_id,added,entry.entry_id,ranks.get(entry.entry_id.as_str()).copied()]).map_err(|e|e.to_string())?;
+  }
+  Ok(())
+}
+
+fn replace_play_history(connection: &Connection, history: Option<&[String]>) -> Result<(), String> {
+  let Some(ids) = history else { return Ok(()); };
+  // A restored/configured native program can carry the already durable MRU.
+  // Treat identical history as no change; played_at is historical evidence,
+  // not the time this playback controller was attached or reopened.
+  let saved = list_id_column(connection,"SELECT track_id FROM music_play_history ORDER BY position ASC")?;
+  if saved == ids { return Ok(()); }
+  connection.execute("DELETE FROM music_play_history", []).map_err(|e|e.to_string())?;
+  let mut statement = connection.prepare("INSERT INTO music_play_history(position,track_id,played_at) SELECT ?1,id,?3 FROM music_tracks WHERE id=?2").map_err(|e|e.to_string())?;
+  let now = unix_millis();
+  for (position, track_id) in ids.iter().enumerate() {
+    statement.execute(params![position as i64,track_id,now]).map_err(|e|e.to_string())?;
   }
   Ok(())
 }
@@ -379,6 +456,7 @@ fn position_ms(seconds: f64) -> i64 {
 fn upsert_playback_state(
   connection: &Connection,
   active_track_id: Option<&str>,
+  active_entry_id: Option<&str>,
   volume: f64,
   shuffle: bool,
   repeat: &str,
@@ -394,16 +472,26 @@ fn upsert_playback_state(
     .execute(
       "
       INSERT INTO music_playback_state (
-        id, active_track_id, position_ms, shuffle, repeat_mode, volume, updated_at
-      ) VALUES (1, ?1, COALESCE(?6, 0), ?2, ?3, ?4, ?5)
+        id, active_track_id, position_ms, shuffle, repeat_mode, volume, updated_at, active_queue_entry_id
+      ) VALUES (1, ?1, COALESCE(?6, 0), ?2, ?3, ?4, ?5, ?7)
       ON CONFLICT(id) DO UPDATE SET
         active_track_id = excluded.active_track_id,
         position_ms = CASE WHEN music_playback_state.active_track_id IS excluded.active_track_id
+          AND (music_playback_state.active_queue_entry_id IS excluded.active_queue_entry_id OR excluded.active_queue_entry_id IS NULL)
           THEN COALESCE(?6, music_playback_state.position_ms) ELSE COALESCE(?6, 0) END,
+        active_queue_entry_id = excluded.active_queue_entry_id,
         shuffle = excluded.shuffle,
         repeat_mode = excluded.repeat_mode,
         volume = excluded.volume,
         updated_at = excluded.updated_at
+      WHERE music_playback_state.active_track_id IS NOT excluded.active_track_id
+        OR music_playback_state.active_queue_entry_id IS NOT excluded.active_queue_entry_id
+        OR music_playback_state.shuffle IS NOT excluded.shuffle
+        OR music_playback_state.repeat_mode IS NOT excluded.repeat_mode
+        OR music_playback_state.volume IS NOT excluded.volume
+        OR music_playback_state.position_ms IS NOT (CASE WHEN music_playback_state.active_track_id IS excluded.active_track_id
+          AND (music_playback_state.active_queue_entry_id IS excluded.active_queue_entry_id OR excluded.active_queue_entry_id IS NULL)
+          THEN COALESCE(?6, music_playback_state.position_ms) ELSE COALESCE(?6, 0) END)
       ",
       params![
         active,
@@ -411,7 +499,8 @@ fn upsert_playback_state(
         repeat_mode,
         volume.clamp(0.0, 1.0),
         now,
-        position_seconds.filter(|value| value.is_finite()).map(position_ms)
+        position_seconds.filter(|value| value.is_finite()).map(position_ms),
+        active_entry_id
       ],
     )
     .map_err(|error| format!("无法保存播放状态：{error}"))?;
@@ -450,7 +539,7 @@ fn list_tracks(connection: &Connection) -> Result<Vec<Track>, String> {
       SELECT
         id, path, file_name, title, artist, album, album_artist,
         track_number, disc_number, year, duration_seconds, genres_json,
-        added_at, extension, cover_path
+        added_at, extension, cover_path, file_revision
       FROM music_available_tracks
       ORDER BY lower(artist), lower(album),
         COALESCE(disc_number, 2147483647),
@@ -479,6 +568,7 @@ fn list_tracks(connection: &Connection) -> Result<Vec<Track>, String> {
         added_at: row.get::<_, Option<i64>>(12)?.and_then(|value| u64::try_from(value).ok()),
         extension: row.get(13)?,
         cover_path: row.get(14)?,
+        source_revision: row.get(15)?,
       })
     })
     .map_err(|error| format!("无法读取曲目：{error}"))?;
@@ -662,7 +752,7 @@ fn list_id_column(connection: &Connection, sql: &str) -> Result<Vec<String>, Str
 fn read_playback_snapshot(connection: &Connection) -> Result<MusicPlaybackSnapshot, String> {
   let row = connection
     .query_row(
-      "SELECT active_track_id, shuffle, repeat_mode, volume, position_ms FROM music_playback_state WHERE id = 1",
+      "SELECT active_track_id, shuffle, repeat_mode, volume, position_ms, active_queue_entry_id FROM music_playback_state WHERE id = 1",
       [],
       |row| {
         Ok((
@@ -671,20 +761,22 @@ fn read_playback_snapshot(connection: &Connection) -> Result<MusicPlaybackSnapsh
           row.get::<_, String>(2)?,
           row.get::<_, f64>(3)?,
           row.get::<_, i64>(4)?,
+          row.get::<_, Option<String>>(5)?,
         ))
       },
     )
     .optional()
     .map_err(|error| format!("无法读取播放状态：{error}"))?;
-  let (active_track_id, shuffle, repeat, volume, position_ms) =
-    row.unwrap_or((None, 0, "off".to_string(), 0.8, 0));
+  let (active_track_id, shuffle, repeat, volume, position_ms, active_queue_entry_id) =
+    row.unwrap_or((None, 0, "off".to_string(), 0.8, 0, None));
+  let rows = list_queue_rows(connection)?;
   Ok(MusicPlaybackSnapshot {
     active_track_id,
+    active_queue_entry_id,
     position_seconds: position_ms.max(0) as f64 / 1000.0,
-    queue: list_id_column(
-      connection,
-      "SELECT track_id FROM music_queue_items ORDER BY position ASC",
-    )?,
+    queue: rows.iter().map(|row|row.entry.track_id.clone()).collect(),
+    queue_entries: rows.iter().map(|row|row.entry.clone()).collect(),
+    shuffle_order: queue_shuffle(&rows),
     play_history: list_id_column(
       connection,
       "SELECT track_id FROM music_play_history ORDER BY position ASC",
@@ -786,10 +878,15 @@ pub(crate) fn import_legacy_player_state(
   for (track_id, activity) in &legacy.track_activity {
     upsert_track_activity(&transaction, track_id, activity)?;
   }
-  replace_queue_and_history(&transaction, Some(&legacy.queue), Some(&legacy.play_history))?;
+  let prior = list_queue_rows(&transaction)?;
+  let entries = legacy_queue_entries(&transaction,&legacy.queue,&prior)?;
+  replace_queue_entries(&transaction,&prior,&entries,None)?;
+  replace_play_history(&transaction,Some(&legacy.play_history))?;
+  let cursor = unique_cursor(&entries,legacy.active_track_id.as_deref());
   upsert_playback_state(
     &transaction,
     legacy.active_track_id.as_deref(),
+    cursor.as_deref(),
     legacy.volume.unwrap_or(0.8),
     legacy.shuffle.unwrap_or(false),
     legacy.repeat.as_deref().unwrap_or("off"),
@@ -866,6 +963,7 @@ pub(crate) fn scan_with_changes(
 ) -> Result<MusicScanWriteResult, String> {
   let mut versions = state.scan_versions.lock().map_err(|_| "曲库扫描暂不可用".to_string())?;
   let mut connection = open_music_db(state)?;
+  let identity_before=track_identity::load(&connection)?;
   let mut previous = HashMap::new();
   if changed_paths.is_some() && !versions.is_empty() {
     for track in list_tracks(&connection)? {
@@ -876,6 +974,7 @@ pub(crate) fn scan_with_changes(
     .map(|path| library::path_hash(Path::new(path))).collect::<HashSet<_>>();
   let mut next = HashMap::new();
   let mut observed = HashMap::new();
+  let mut identity_observed=HashMap::new();
   let mut reused = HashSet::new();
   let mut replaced = HashSet::new();
   let mut artwork_only = HashSet::new();
@@ -883,11 +982,12 @@ pub(crate) fn scan_with_changes(
   let folder_paths = folders.iter().map(|folder| folder.path.clone()).collect::<Vec<_>>();
   // Hints can force a reread, never suppress one. Always walk and open every file:
   // a dropped notification, disconnect or cancellation must not lose library state.
-  let scan = library::scan_library_controlled(folder_paths, cancelled, progress, &mut |path, file| {
+  let mut scan = library::scan_library_controlled(folder_paths, cancelled, progress, &mut |path, file| {
     let key = library::path_hash(path);
     let observation = observed_file(file).ok_or("音乐文件尚未写入完整")?;
     let version = observation.0;
     observed.insert(key, observation);
+    if let Some(identity)=track_identity::observe(path,file){identity_observed.insert(path.to_string_lossy().into_owned(),identity);}
     if let Some(version) = version {
       next.insert(key, version);
       match versions.get(&key) {
@@ -907,9 +1007,19 @@ pub(crate) fn scan_with_changes(
   for path in &scan.unavailable_paths { next.remove(&library::path_hash(path)); }
   let mut rejected_paths = scan.unavailable_paths.iter().map(|p| p.to_string_lossy().into_owned())
     .collect::<HashSet<_>>();
+  // Deduplicate alternate names that canonicalize to the same actual path;
+  // this is not deduplication by file object (hardlinks remain independent).
+  let mut location_keys=HashSet::new();
+  scan.tracks.retain(|track|location_keys.insert(identity_observed.get(&track.path).and_then(|o|o.key.clone()).unwrap_or_else(||track.path.clone())));
+  let mut dirty_paths=changed_paths.unwrap_or_default().iter().cloned().collect::<HashSet<_>>();
+  let dirty_keys=changed_paths.unwrap_or_default().iter().filter_map(|path|track_identity::canonical_key(Path::new(path))).collect::<HashSet<_>>();
+  for track in &scan.tracks {if identity_observed.get(&track.path).and_then(|o|o.key.as_ref()).is_some_and(|key|dirty_keys.contains(key)){dirty_paths.insert(track.path.clone());}}
+  let mut decisions=track_identity::decide(&identity_before,&scan.tracks,&identity_observed,&rejected_paths,&dirty_paths,
+    &|path|folder_for_path(&folders,path).is_some(),cancelled)?;
   let transaction = connection
     .transaction_with_behavior(TransactionBehavior::Immediate)
     .map_err(|error| format!("无法开始保存扫描结果：{error}"))?;
+  if track_identity::load(&transaction)?!=identity_before{return Err("Music identity changed during scan; no changes applied".into());}
   let now = unix_millis();
   let selected = folders
     .iter()
@@ -936,55 +1046,115 @@ pub(crate) fn scan_with_changes(
     "SELECT EXISTS(SELECT 1 FROM music_track_features) OR EXISTS(SELECT 1 FROM music_feature_jobs)",
     [], |row| row.get(0),
   ).map_err(|error| format!("无法检查歌曲分析状态：{error}"))?;
-  let scanned_ids = scan
-    .tracks
-    .iter()
-    .map(|track| track.id.as_str())
-    .collect::<HashSet<_>>();
+  let mut scanned_ids = HashSet::new();
+  let mut confirmed_paths=HashSet::new();
+  let mut pending_ids=HashSet::new();
   let mut save_track = prepare_track_upsert(&transaction)?;
-  for track in &scan.tracks {
+  for track in &mut scan.tracks {
     if cancelled() { return Err("曲库扫描已取消".into()); }
     let key = library::path_hash(Path::new(&track.path));
-    // Revalidate even cached entries after enumeration, immediately before
-    // applying each observed file in the transaction. Keep the original
-    // metadata from the opened file rather than re-statting a different version.
-    let current = fs::File::open(&track.path).ok().as_ref().and_then(observed_file);
-    let matches = observed.get(&key).zip(current.as_ref())
-      .is_some_and(|(before,after)| observation_matches(before,after));
+    // Verify the same opened object and actual path key immediately before
+    // publishing the resolution in this transaction.
+    let current_file=fs::File::open(&track.path).ok();
+    let current=current_file.as_ref().and_then(observed_file);
+    let current_identity=current_file.as_ref().and_then(|file|track_identity::observe(Path::new(&track.path),file));
+    let matches=observed.get(&key).zip(current.as_ref()).is_some_and(|(before,after)|observation_matches(before,after))
+      && identity_observed.get(&track.path).is_some_and(|before|Some(before)==current_identity.as_ref());
+    let decision=decisions.remove(&track.path).ok_or("Music identity decision missing")?;
     if !matches {
-      rejected_paths.insert(track.path.clone());
-      next.remove(&key);
-      continue;
+      rejected_paths.insert(track.path.clone()); next.remove(&key); continue;
     }
-    if !folders_changed && reused.contains(&key) { continue; }
-    let folder_path = folder_for_path(&folders, &track.path);
-    let metadata = &observed.get(&key).ok_or("音乐文件观察结果丢失")?.1;
-    let written = write_track(&mut save_track, track, folder_path.as_deref(), now, Some(metadata))? > 0;
-    if has_features && (replaced.contains(&key) || (written && !artwork_only.contains(&key) && !reused.contains(&key))) {
-      // A replacement can keep both its path and its old duration/mtime.
-      for sql in ["DELETE FROM music_track_features WHERE track_id = ?1", "DELETE FROM music_feature_jobs WHERE track_id = ?1"] {
-        transaction.execute(sql, [&track.id])
-          .map_err(|error| format!("无法更新歌曲分析状态：{error}"))?;
+    let observation=identity_observed.get(&track.path).ok_or("Music source observation missing")?;
+    let mut committed_observation=observation.clone();
+    let (id, evidence, origin, can_reuse)=match decision {
+      Decision::Keep{old,evidence}=>{
+        let can_reuse=old.id==track.id&&!old.unavailable;
+        if old.revision.is_some()&&old.revision==observation.revision {
+          if committed_observation.key.is_none(){committed_observation.key=old.key.clone();}
+          if committed_observation.object.is_none(){committed_observation.object=old.object.clone();}
+        }
+        (old.id,evidence,old.origin,can_reuse)
+      }
+      Decision::Move{old,evidence}=>{
+        // Revalidation of the old name matters too: a move is not justified
+        // if another entry has reappeared there during the scan.
+        let absent_or_alias=match fs::metadata(&old.path){
+          Ok(_)=>track_identity::canonical_key(Path::new(&old.path))==observation.key,
+          Err(error)=>error.kind()==std::io::ErrorKind::NotFound,
+        };
+        if !absent_or_alias{return Err("Original music location changed during move verification".into());}
+        (old.id,evidence,old.origin,false)
+      },
+      Decision::New{detach,evidence}=>{
+        if let Some(old_id)=detach {
+          changed|=transaction.execute("UPDATE music_tracks SET location_claimed=0,location_key=NULL,missing=1,unavailable=0 WHERE id=?1 AND location_claimed=1",[old_id])
+              .map_err(|e|e.to_string())?>0;
+        }
+        (track_identity::allocate_id(&transaction)?,evidence,"observed".into(),false)
+      }
+      Decision::Pending{ids,candidate}=>{
+        // Unknown tag/reencoding/legacy conflict is not a new recording. Keep
+        // incumbent claims and user data, make them unavailable until verified.
+        if let ([id],Some(evidence),Some(revision),Some(_))=(ids.as_slice(),candidate.as_ref(),observation.revision.as_ref(),observation.key.as_ref()) {
+          if let Some(whole)=&evidence.whole {
+            // A recognizable, currently readable candidate is distinct
+            // from missing, unreadable or multiply-owned files. Final
+            // confirmation reopens and verifies the exact whole digest.
+            if candidate_can_decode(Path::new(&track.path),observation,cancelled) {
+              pending_ids.insert(id.clone());
+              changed|=transaction.execute("INSERT INTO music_identity_pending(track_id,path,title,artist,revision,whole_sha256,token)
+                VALUES(?1,?2,?3,?4,?5,?6,lower(hex(randomblob(16)))) ON CONFLICT(track_id) DO UPDATE SET
+                path=excluded.path,title=excluded.title,artist=excluded.artist,revision=excluded.revision,whole_sha256=excluded.whole_sha256,token=excluded.token
+                WHERE (path,title,artist,revision,whole_sha256) IS NOT (excluded.path,excluded.title,excluded.artist,excluded.revision,excluded.whole_sha256)",
+                params![id,track.path,track.title,track.artist,revision,whole]).map_err(|e|e.to_string())?>0;
+            }
+          }
+        }
+        for id in ids {
+          changed|=transaction.execute("UPDATE music_tracks SET missing=0,unavailable=1 WHERE id=?1 AND location_claimed=1 AND (missing!=0 OR unavailable!=1)",[&id]).map_err(|e|e.to_string())?>0;
+          scanned_ids.insert(id);
+        }
+        rejected_paths.insert(track.path.clone());next.remove(&key);continue;
+      }
+    };
+    track.id=id.clone();
+    let folder_path=folder_for_path(&folders,&track.path);
+    let metadata=&observed.get(&key).ok_or("音乐文件观察结果丢失")?.1;
+    let written=if !folders_changed&&reused.contains(&key)&&can_reuse {false}
+      else {write_track(&mut save_track,track,folder_path.as_deref(),now,Some(metadata))?>0};
+    let identity_changed=track_identity::save(&transaction,&id,&committed_observation,&evidence,&origin)?;
+    if has_features&&(replaced.contains(&key)||(written&&!artwork_only.contains(&key)&&!reused.contains(&key))) {
+      for sql in ["DELETE FROM music_track_features WHERE track_id=?1","DELETE FROM music_feature_jobs WHERE track_id=?1"] {
+        transaction.execute(sql,[&id]).map_err(|error|format!("无法更新歌曲分析状态：{error}"))?;
       }
     }
-    changed |= written || replaced.contains(&key);
+    changed|=written||identity_changed||replaced.contains(&key);
+    scanned_ids.insert(id);
+    confirmed_paths.insert(observation.key.clone().unwrap_or_else(||track.path.clone()));
   }
-
   drop(save_track);
+  let pending_before=list_id_column(&transaction,"SELECT track_id FROM music_identity_pending")?;
+  for id in pending_before {if !pending_ids.contains(&id) {
+    changed|=transaction.execute("DELETE FROM music_identity_pending WHERE track_id=?1",[&id]).map_err(|e|e.to_string())?>0;
+  }}
   // A rejected new path has no trustworthy record to insert. For an existing
   // path, only the current availability and source association change. All
   // last-known metadata, user relations and acoustic features remain intact.
   for path in &rejected_paths {
     if cancelled() { return Err("曲库扫描已取消".into()); }
+    let canonical=track_identity::canonical_key(Path::new(path));
+    if confirmed_paths.contains(canonical.as_deref().unwrap_or(path)){continue;}
     let folder = folder_for_path(&folders, path);
     changed |= transaction.execute(
       "UPDATE music_tracks SET missing=0, unavailable=1, folder_path=?2
-       WHERE path=?1 AND (missing!=0 OR unavailable!=1 OR folder_path IS NOT ?2)",
-      params![path, folder],
+       WHERE location_claimed=1 AND (path=?1 OR location_key=?3) AND (missing!=0 OR unavailable!=1 OR folder_path IS NOT ?2)",
+      params![path, folder, canonical],
     ).map_err(|error| format!("无法标记暂不可用曲目：{error}"))? > 0;
+    let mut owner=transaction.prepare("SELECT id FROM music_tracks WHERE location_claimed=1 AND (path=?1 OR location_key=?2)").map_err(|e|e.to_string())?;
+    for row in owner.query_map(params![path,canonical],|r|r.get::<_,String>(0)).map_err(|e|e.to_string())?{scanned_ids.insert(row.map_err(|e|e.to_string())?);}
   }
   let mut existing_statement = transaction
-    .prepare("SELECT id, path FROM music_tracks WHERE missing = 0")
+    .prepare("SELECT id, path FROM music_tracks WHERE location_claimed=1 AND missing = 0")
     .map_err(|error| format!("无法读取已有曲目：{error}"))?;
   let existing_rows = existing_statement
     .query_map([], |row| {
@@ -997,7 +1167,7 @@ pub(crate) fn scan_with_changes(
   let mut to_mark_missing = Vec::new();
   for row in existing_rows {
     let (id, path) = row.map_err(|error| format!("无法读取已有曲目：{error}"))?;
-    if scanned_ids.contains(id.as_str()) || rejected_paths.contains(&path) {
+    if scanned_ids.contains(&id) || rejected_paths.contains(&path) {
       continue;
     }
     // Only the roots successfully scanned this time can prove absence.
@@ -1040,6 +1210,122 @@ pub(crate) fn scan_with_changes(
     parsed,
     library_revision,
   })
+}
+
+fn candidate_can_decode(path:&Path,expected:&track_identity::Observation,cancelled:&dyn Fn()->bool)->bool{
+  let Ok(file)=super::media_source::open_read_guard(path) else{return false;};
+  if track_identity::observe(path,&file).as_ref()!=Some(expected){return false;}
+  validate_candidate_audio(&file,path,false,cancelled).is_ok()
+}
+
+fn validate_candidate_audio(file:&fs::File,path:&Path,complete:bool,cancelled:&dyn Fn()->bool)->Result<(),String>{
+  let invalid=||"Music candidate cannot be decoded".to_string();
+  match zone_playback::Stream::open_file(file.try_clone().map_err(|e|e.to_string())?,path){
+    Ok(mut stream)=>{
+      let mut decoded=0u64;let mut buffer=[[0f32;2];8192];
+      loop {if cancelled(){return Err("Music identity resolution cancelled".into());}let n=stream.read(&mut buffer).map_err(|_|invalid())?;if n==0{break;}decoded+=n as u64;if !complete{return Ok(());}}
+      if decoded==0{Err(invalid())}else{Ok(())}
+    }
+    Err(zone_playback::Failure::Unsupported) if path.extension().is_some_and(|e|e.eq_ignore_ascii_case("wav"))=>{
+      // Zone's existing compatibility WebAudio route handles multichannel
+      // PCM WAV, whereas the native stereo engine explicitly refuses >2
+      // channels. Use the same installed Symphonia WAV demux/decoder directly
+      // to verify that known compatibility case; never assume that a browser
+      // can play an otherwise unverified file or add another container parser.
+      use std::io::{Seek,SeekFrom,ErrorKind};
+      use symphonia::core::{audio::SampleBuffer,formats::FormatOptions,io::MediaSourceStream,probe::Hint,codecs::DecoderOptions,errors::Error};
+      let mut source=file.try_clone().map_err(|e|e.to_string())?;
+      source.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+      let mut hint=Hint::new();hint.with_extension("wav");
+      let mut format=symphonia::default::get_probe().format(&hint,MediaSourceStream::new(Box::new(source),Default::default()),&FormatOptions::default(),&Default::default()).map_err(|_|invalid())?.format;
+      let track=format.default_track().ok_or_else(invalid)?;let id=track.id;
+      let channels=track.codec_params.channels.map(|c|c.count()).filter(|n|(3..=8).contains(n)).ok_or_else(invalid)?;
+      let expected=track.codec_params.n_frames.filter(|n|*n>0).ok_or_else(invalid)?;
+      let mut decoder=symphonia::default::get_codecs().make(&track.codec_params,&DecoderOptions::default()).map_err(|_|invalid())?;
+      let mut count=0u64;
+      loop {
+        if cancelled(){return Err("Music identity resolution cancelled".into());}
+        let packet=match format.next_packet(){Ok(packet)=>packet,Err(Error::IoError(e)) if e.kind()==ErrorKind::UnexpectedEof=>break,Err(_)=>return Err(invalid())};
+        if packet.track_id()!=id{continue;}
+        let audio=decoder.decode(&packet).map_err(|_|invalid())?;
+        if audio.frames()==0{continue;}
+        let spec=*audio.spec();if spec.channels.count()!=channels||spec.rate==0||audio.capacity()>1_048_576{return Err(invalid());}
+        count=count.checked_add(audio.frames() as u64).filter(|n|*n<=expected).ok_or_else(invalid)?;
+        let mut samples=SampleBuffer::<f32>::new(audio.capacity() as u64,spec);samples.copy_interleaved_ref(audio);
+        if !samples.samples().iter().all(|v|v.is_finite()){return Err(invalid());}
+        if !complete{return Ok(());}
+      }
+      if count==expected{Ok(())}else{Err(invalid())}
+    }
+    Err(_)=>Err(invalid()),
+  }
+}
+
+pub(crate) fn list_identity_conflicts(state:&MusicState)->Result<Vec<MusicIdentityConflict>,String>{
+  let db=open_music_db(state)?;
+  let mut query=db.prepare("SELECT p.track_id,p.token,p.path,t.title,t.artist,p.title,p.artist
+    FROM music_identity_pending p JOIN music_tracks t ON t.id=p.track_id JOIN music_folders f ON f.path=t.folder_path
+    WHERE t.location_claimed=1 AND t.unavailable=1 AND t.missing=0 AND f.enabled=1 ORDER BY p.path,p.track_id").map_err(|e|e.to_string())?;
+  let rows=query.query_map([],|r|Ok(MusicIdentityConflict{track_id:r.get(0)?,token:r.get(1)?,path:r.get(2)?,old_title:r.get(3)?,old_artist:r.get(4)?,candidate_title:r.get(5)?,candidate_artist:r.get(6)?})).map_err(|e|e.to_string())?;
+  rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+}
+
+type PendingIdentitySource=(String,String,String,String);
+fn pending_identity_source(db:&Connection,id:&str)->Result<Option<PendingIdentitySource>,String>{
+  db.query_row("SELECT p.path,p.revision,p.whole_sha256,p.token FROM music_identity_pending p
+    JOIN music_tracks t ON t.id=p.track_id JOIN music_folders f ON f.path=t.folder_path
+    WHERE p.track_id=?1 AND t.location_claimed=1 AND t.unavailable=1 AND t.missing=0 AND f.enabled=1",[id],
+    |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional().map_err(|e|e.to_string())
+}
+
+/// A user chooses a known current candidate, not an arbitrary path or a
+/// stale scan warning. Validate the exact content again before committing any
+/// durable ID, then atomically preserve the old relations or detach them.
+pub(crate) fn resolve_identity_conflict(state:&MusicState,id:&str,token:&str,same_recording:bool,cancelled:&dyn Fn()->bool)->Result<String,String>{
+  let stale=||"Music source has changed; refresh its pending decision".to_string();
+  let mut versions=state.scan_versions.lock().map_err(|_|"Music scan state unavailable")?;
+  let mut db=open_music_db(state)?;
+  let candidate=pending_identity_source(&db,id)?.filter(|p|p.3==token).ok_or_else(stale)?;
+  let old=track_identity::load_one(&db,id)?.ok_or_else(stale)?;
+  let path=Path::new(&candidate.0);
+  let folder=folder_for_path(&list_folders(&db)?,&candidate.0).ok_or_else(stale)?;
+  let file=super::media_source::open_read_guard(path)?;
+  let observation=track_identity::observe(path,&file).filter(|o|o.revision.as_deref()==Some(candidate.1.as_str())&&o.key.is_some()).ok_or_else(stale)?;
+  let mut track=library::track_from_path(path,&file)?;
+  let evidence=track_identity::read_open_evidence(file.try_clone().map_err(|e|e.to_string())?,&track.extension,&observation,cancelled)?;
+  if evidence.whole.as_deref()!=Some(candidate.2.as_str()){return Err(stale());}
+  // Metadata alone can accept some damaged formats; a final explicit
+  // adoption requires the same native decoder to read the actual recording.
+  validate_candidate_audio(&file,path,true,cancelled)?;
+  let tx=db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|e|e.to_string())?;
+  if pending_identity_source(&tx,id)?.as_ref()!=Some(&candidate)||track_identity::load_one(&tx,id)?.as_ref()!=Some(&old)
+    || folder_for_path(&list_folders(&tx)?,&candidate.0).as_deref()!=Some(folder.as_str())
+    || track_identity::observe(path,&file).as_ref()!=Some(&observation)
+    || super::media_source::open_read_guard(path).ok().and_then(|f|track_identity::observe(path,&f)).as_ref()!=Some(&observation)
+    || cancelled(){return Err(stale());}
+  let now=unix_millis();
+  let resolved=if same_recording {id.to_owned()}else{
+    if tx.execute("UPDATE music_tracks SET location_claimed=0,location_key=NULL,missing=1,unavailable=0 WHERE id=?1 AND location_claimed=1 AND unavailable=1",[id]).map_err(|e|e.to_string())?!=1{return Err(stale());}
+    track_identity::allocate_id(&tx)?
+  };
+  track.id=resolved.clone();
+  write_track(&mut prepare_track_upsert(&tx)?,&track,Some(&folder),now,file.metadata().ok().as_ref())?;
+  // User judgment establishes a *new* baseline; it is deliberately not
+  // recorded as algorithmic proof of continuity with the historical ID.
+  track_identity::save(&tx,&resolved,&observation,&evidence,if same_recording{"legacy"}else{"observed"})?;
+  if same_recording {
+    tx.execute("INSERT INTO music_identity_confirmations(track_id,confirmed_at,whole_sha256) VALUES(?1,?2,?3)
+      ON CONFLICT(track_id) DO UPDATE SET confirmed_at=excluded.confirmed_at,whole_sha256=excluded.whole_sha256",params![id,now,candidate.2]).map_err(|e|e.to_string())?;
+  }
+  for sql in ["DELETE FROM music_track_features WHERE track_id=?1","DELETE FROM music_feature_jobs WHERE track_id=?1"]{
+    tx.execute(sql,[&resolved]).map_err(|e|e.to_string())?;
+  }
+  tx.execute("DELETE FROM music_identity_pending WHERE track_id=?1 AND token=?2",params![id,token]).map_err(|e|e.to_string())?;
+  let _=bump_library_revision(&tx)?;
+  tx.commit().map_err(|e|e.to_string())?;
+  versions.remove(&library::path_hash(path));
+  super::request_feature_analysis();
+  Ok(resolved)
 }
 
 pub(crate) fn save_playlists(
@@ -1104,39 +1390,94 @@ pub(crate) fn save_playback_state(
 ) -> Result<(), String> {
   let mut connection = open_music_db(state)?;
   if playback.position_only {
-    let track_id = playback.active_track_id.ok_or("缺少播放曲目")?;
-    let seconds = playback.position_seconds.filter(|s| s.is_finite()).ok_or("播放位置无效")?;
-    let saved = connection.execute(
+    let track_id = playback.active_track_id.ok_or("Missing active music track")?;
+    let seconds = playback.position_seconds.filter(|s| s.is_finite()).ok_or("Invalid playback position")?;
+    let cursor = playback.active_queue_entry_id.flatten();
+    let position = position_ms(seconds);
+    // An identical checkpoint is a valid no-op, but a checkpoint from a
+    // different occurrence is still stale. Distinguish under one write lock.
+    let transaction=connection.transaction_with_behavior(TransactionBehavior::Immediate)
+      .map_err(|error|error.to_string())?;
+    let saved = transaction.execute(
       "UPDATE music_playback_state SET position_ms = ?1, updated_at = ?2
-       WHERE id = 1 AND active_track_id = ?3",
-      params![position_ms(seconds), unix_millis(), track_id],
-    ).map_err(|error| format!("无法保存播放位置：{error}"))?;
-    if saved != 1 { return Err("播放曲目已变更".into()); }
+       WHERE id = 1 AND active_track_id = ?3 AND active_queue_entry_id IS ?4 AND position_ms IS NOT ?1",
+      params![position, unix_millis(), track_id, cursor],
+    ).map_err(|error| error.to_string())?;
+    if saved == 0 {
+      let identical:bool=transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM music_playback_state WHERE id=1 AND active_track_id=?1 AND active_queue_entry_id IS ?2 AND position_ms IS ?3)",
+        params![track_id,cursor,position], |row|row.get(0)
+      ).map_err(|error|error.to_string())?;
+      if !identical{return Err("Stale music playback occurrence".into());}
+    }
+    transaction.commit().map_err(|error|error.to_string())?;
     return Ok(());
   }
-  let transaction = connection
-    .transaction_with_behavior(TransactionBehavior::Immediate)
-    .map_err(|error| format!("无法开始保存播放状态：{error}"))?;
-  replace_queue_and_history(&transaction, playback.queue.as_deref(), playback.play_history.as_deref())?;
-  upsert_playback_state(
-    &transaction,
-    playback.active_track_id.as_deref(),
-    playback.volume.unwrap_or(0.8),
-    playback.shuffle.unwrap_or(false),
-    playback.repeat.as_deref().unwrap_or("off"),
-    playback.position_seconds,
-  )?;
-  if let Some(selected) = playback.selected_playlist_id {
-    set_setting(
-      &transaction,
-      "music.selected_playlist_id",
-      &Value::String(selected),
-    )?;
+  let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)
+    .map_err(|error| error.to_string())?;
+  // Playlist UI selection is independent of native playback authority.
+  let selected_only = playback.selected_playlist_id.is_some()
+    && playback.active_track_id.is_none() && playback.active_queue_entry_id.is_none()
+    && playback.queue.is_none() && playback.queue_entries.is_none() && playback.shuffle_order.is_none()
+    && playback.position_seconds.is_none() && playback.volume.is_none() && playback.shuffle.is_none()
+    && playback.repeat.is_none() && playback.play_history.is_none();
+  if !selected_only {
+    let prior = list_queue_rows(&transaction)?;
+    let prior_state = read_playback_snapshot(&transaction)?;
+    if playback.queue_entries.is_some() && playback.queue.is_some() {
+      return Err("Two playback queue representations supplied".into());
+    }
+    let legacy = playback.queue.is_some();
+    let entries = if let Some(entries) = playback.queue_entries {
+      entries
+    } else if let Some(ids) = playback.queue.as_deref() {
+      legacy_queue_entries(&transaction,ids,&prior)?
+    } else {
+      prior.iter().map(|row|row.entry.clone()).collect()
+    };
+    let structure_changed = entries.len()!=prior.len() || entries.iter().zip(&prior)
+      .any(|(entry,row)|entry.entry_id!=row.entry.entry_id || entry.track_id!=row.entry.track_id);
+    let active = playback.active_track_id.as_deref().filter(|id|track_exists(&transaction,id));
+    let cursor = match playback.active_queue_entry_id {
+      Some(cursor) => cursor,
+      None => {
+        // Legacy write without a cursor can preserve a previously known
+        // matching occurrence only if structure was not ambiguously edited.
+        let retained = prior_state.active_queue_entry_id.clone().filter(|id|
+          !(legacy && structure_changed)
+          && entries.iter().any(|entry| &entry.entry_id==id && Some(entry.track_id.as_str())==active));
+        retained.or_else(|| unique_cursor(&entries,active))
+      }
+    };
+    if cursor.as_ref().is_some_and(|id| !entries.iter().any(|entry| &entry.entry_id==id && Some(entry.track_id.as_str())==active)) {
+      return Err("Queue occurrence does not match the active track".into());
+    }
+    let shuffle = playback.shuffle.unwrap_or(prior_state.shuffle);
+    let order = match playback.shuffle_order {
+      Some(order) => order,
+      None if !shuffle => None,
+      None if !structure_changed => prior_state.shuffle_order,
+      None if legacy => None, // The old caller cannot supply an exact new permutation.
+      None => return Err("Queue structure changed without an actual shuffle permutation".into()),
+    };
+    if !shuffle && order.is_some() { return Err("Shuffle order supplied while shuffle is disabled".into()); }
+    replace_queue_entries(&transaction,&prior,&entries,order.as_deref())?;
+    replace_play_history(&transaction,playback.play_history.as_deref())?;
+    // Capture the old position before replacement clears its FK. If the same
+    // cursor remains (or the current row is explicitly removed/unbound), keep
+    // the bookmark unless the caller supplied a position.
+    let effective_position = playback.position_seconds.or_else(||{
+      (active == prior_state.active_track_id.as_deref()
+        && (cursor.is_none() || cursor == prior_state.active_queue_entry_id)).then_some(prior_state.position_seconds)
+    });
+    upsert_playback_state(&transaction,active,cursor.as_deref(),playback.volume.unwrap_or(prior_state.volume),
+      shuffle,playback.repeat.as_deref().unwrap_or(&prior_state.repeat),effective_position)?;
+    crate::db::music_queue_schema::validate_queue_occurrences(&transaction)?;
   }
-  transaction
-    .commit()
-    .map_err(|error| format!("无法提交播放状态：{error}"))?;
-  Ok(())
+  if let Some(selected) = playback.selected_playlist_id {
+    set_setting(&transaction,"music.selected_playlist_id",&selected.map(Value::String).unwrap_or(Value::Null))?;
+  }
+  transaction.commit().map_err(|error|error.to_string())
 }
 
 pub(crate) fn clear_library(state: &MusicState) -> Result<(), String> {
@@ -1480,7 +1821,7 @@ mod tests {
     fs::write(path, bytes).unwrap();
   }
 
-  fn source_consistency_fixture(label: &str) -> (MusicState, std::path::PathBuf, MusicFolder, MusicFolder, String, String) {
+  fn source_consistency_fixture(label: &str) -> (MusicState, std::path::PathBuf, MusicFolder, MusicFolder) {
     let root = test_root(label);
     let parent = root.join("Parent");
     let child = parent.join("Child");
@@ -1492,18 +1833,22 @@ mod tests {
     let parent = MusicFolder { path: parent.to_string_lossy().into(), name: "Parent".into() };
     let child = MusicFolder { path: child.to_string_lossy().into(), name: "Child".into() };
     let state = MusicState::initialize_at(&root).unwrap();
-    (state, root, parent, child, library::stable_track_id(&a), library::stable_track_id(&b))
+    (state, root, parent, child)
   }
 
+  fn fixture_ids(tracks:&[Track])->(String,String){
+    (tracks.iter().find(|t|t.file_name=="A.wav").unwrap().id.clone(),tracks.iter().find(|t|t.file_name=="B.wav").unwrap().id.clone())
+  }
   #[test]
   fn source_consistency_overlapping_roots_read_once_and_restart_same_tracks() {
-    let (state, root, parent, child, a, b) = source_consistency_fixture("overlap");
+    let (state, root, parent, child) = source_consistency_fixture("overlap");
     let scan = scan_and_store_library_controlled(&state, vec![parent.clone(), child.clone()], &|| false, &|_| {}).unwrap();
     let restart = load_library_snapshot(&MusicState::initialize_at(&root).unwrap()).unwrap();
     let ids = scan.tracks.iter().map(|t| t.id.clone()).collect::<HashSet<_>>();
     let restarted_ids = restart.tracks.iter().map(|t| t.id.clone()).collect::<HashSet<_>>();
     println!("overlap enumeration={} parsed={} unique={} restart={}", scan.tracks.len(), scan.parsed, ids.len(), restart.tracks.len());
-    assert_eq!(ids, HashSet::from([a,b]));
+    assert_eq!(ids.len(),2);
+    assert!(ids.iter().all(|id|id.starts_with("t-")));
     assert_eq!(ids, restarted_ids);
     assert_eq!(scan.tracks.len(), 2);
     assert_eq!(scan.parsed, 2);
@@ -1513,10 +1858,10 @@ mod tests {
 
   #[test]
   fn source_consistency_disable_reenable_retains_all_user_records() {
-    let (state, root, parent, child, a, b) = source_consistency_fixture("disabled");
+    let (state, root, parent, child) = source_consistency_fixture("disabled");
     assert!(!load_library_snapshot(&state).unwrap().has_library, "a truly new library is still eligible for legacy import");
     let scan = |folders| scan_and_store_library_controlled(&state, folders, &|| false, &|_| {}).unwrap();
-    scan(vec![parent.clone(), child.clone()]);
+    let (a,b)=fixture_ids(&scan(vec![parent.clone(),child.clone()]).tracks);
     save_track_activity(&state, serde_json::from_value(serde_json::json!({ a.clone(): {
       "addedAt": 1, "playCount": 8, "completedCount": 4, "skipCount": 0
     } })).unwrap()).unwrap();
@@ -1571,9 +1916,9 @@ mod tests {
 
   #[test]
   fn source_consistency_missing_inside_selected_overlap_is_not_hidden_by_old_owner() {
-    let (state, root, parent, child, _, b) = source_consistency_fixture("overlap-missing");
+    let (state, root, parent, child) = source_consistency_fixture("overlap-missing");
     let scan = |folders| scan_and_store_library_controlled(&state, folders, &|| false, &|_| {}).unwrap();
-    scan(vec![parent.clone(), child.clone()]);
+    let (_,b)=fixture_ids(&scan(vec![parent.clone(),child.clone()]).tracks);
     fs::remove_file(Path::new(&child.path).join("B.wav")).unwrap();
     let scanned = scan(vec![parent]);
     let restarted = load_library_snapshot(&MusicState::initialize_at(&root).unwrap()).unwrap();
@@ -1588,13 +1933,13 @@ mod tests {
   #[test]
   fn source_consistency_disabled_source_not_recommended_or_analyzed_or_granted_cover() {
     use base64::Engine as _;
-    let (state, root, parent, child, a, b) = source_consistency_fixture("projection");
+    let (state, root, parent, child) = source_consistency_fixture("projection");
     let cover = Path::new(&parent.path).join("cover.png");
     fs::write(&cover, base64::engine::general_purpose::STANDARD.decode(
       "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/ZfkAAAAASUVORK5CYII="
     ).unwrap()).unwrap();
     let scan = |folders| scan_and_store_library_controlled(&state, folders, &|| false, &|_| {}).unwrap();
-    scan(vec![parent.clone(), child.clone()]);
+    let (a,b)=fixture_ids(&scan(vec![parent.clone(),child.clone()]).tracks);
     let db = open_music_db(&state).unwrap();
     for id in [&a, &b] { super::super::analyze_and_store_track(&db, id).unwrap(); }
     assert_eq!(super::super::load_feature_map(&db, None).unwrap().len(), 2);
@@ -1622,11 +1967,12 @@ mod tests {
 
   #[test]
   fn incomplete_audio_mixed_scan_preserves_trusted_records_and_reconciles_other_files() {
-    let (state, root, parent, _child, a, b) = source_consistency_fixture("incomplete-mixed");
+    let (state, root, parent, _child) = source_consistency_fixture("incomplete-mixed");
     let path = Path::new(&parent.path).join("A.wav");
     let full = fs::read(&path).unwrap();
     let scan = || scan_with_changes(&state, vec![parent.clone()], Some(&[]), &|| false, &|_| {}).unwrap();
     let first = scan();
+    let (a,b)=fixture_ids(&first.tracks);
     assert_eq!(first.tracks.len(), 2);
     save_track_activity(&state, serde_json::from_value(serde_json::json!({ a.clone(): {
       "addedAt":1, "playCount":8,"completedCount":4,"skipCount":0
@@ -1674,8 +2020,8 @@ mod tests {
     let row_count:i64=db.query_row("SELECT COUNT(*) FROM music_tracks",[],|r|r.get(0)).unwrap();
     println!("incomplete mixed scan={} reopen={} rows={} old={:?} removed={:?} vector={}", mixed.tracks.len(),after.tracks.len(),row_count,a_state,b_state,vector);
     assert_eq!(mixed.tracks.len(),2,"valid additions must not be blocked or corrupt entries admitted");
-    assert_eq!(after.tracks.iter().map(|t| t.id.clone()).collect::<HashSet<_>>(),
-      HashSet::from([library::stable_track_id(&good),library::stable_track_id(&short_path)]));
+    assert_eq!(after.tracks.iter().map(|t| t.path.as_str()).collect::<HashSet<_>>(),
+      HashSet::from([good.to_str().unwrap(),short_path.to_str().unwrap()]));
     assert_eq!(row_count,4);
     assert_eq!(a_state,(0,Some(2.0),Some(full.len() as i64)));
     assert_eq!(b_state.0,1);
@@ -1693,10 +2039,11 @@ mod tests {
 
   #[test]
   fn incomplete_audio_change_after_cached_enumeration_is_not_published() {
-    let (state, root, parent, _child, a, b) = source_consistency_fixture("incomplete-cache-race");
+    let (state, root, parent, _child) = source_consistency_fixture("incomplete-cache-race");
     let path=Path::new(&parent.path).join("A.wav");
     let full=fs::read(&path).unwrap();
     let first=scan_with_changes(&state,vec![parent.clone()],Some(&[]),&||false,&|_|{}).unwrap();
+    let (a,b)=fixture_ids(&first.tracks);
     let did_mutate=std::cell::Cell::new(false);
     let raced=scan_with_changes(&state,vec![parent.clone()],Some(&[]),&||false,&|count|{
       if count == 2 && !did_mutate.replace(true) { fs::write(&path,&full[..1024]).unwrap(); }
@@ -1851,7 +2198,7 @@ mod tests {
     let hint = file.to_string_lossy().to_string();
     assert_eq!(scan(&[hint.clone(), hint]).parsed, 1, "an explicit hint forces one parse");
     let db = open_music_db(&state).unwrap();
-    let id = library::stable_track_id(&file);
+    let id=first.tracks.iter().find(|t|Path::new(&t.path)==file).unwrap().id.clone();
     crate::music::analyze_and_store_track(&db, &id).unwrap();
     let has_vector = || db.query_row("SELECT EXISTS(SELECT 1 FROM music_track_features WHERE track_id = ?1)",
       [&id], |row| row.get::<_, bool>(0)).unwrap();
@@ -1877,7 +2224,11 @@ mod tests {
     let replaced = scan(&[]);
     assert_eq!(replaced.parsed, 1, "same length and mtime, but new file identity");
     assert_eq!(replaced.library_revision, no_art.library_revision + 1);
-    assert!(!has_vector(), "replacement invalidates old analysis");
+    assert!(has_vector(), "historical recording retains its own analysis");
+    let new_id=replaced.tracks.iter().find(|t|Path::new(&t.path)==file).unwrap().id.clone();
+    assert_ne!(new_id,id);
+    let fresh_vector:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM music_track_features WHERE track_id=?1)",[&new_id],|r|r.get(0)).unwrap();
+    assert!(!fresh_vector,"new recording never inherits analysis");
     assert_eq!(scan(&[]).parsed, 0);
     let full = scan_and_store_library_controlled(&state, vec![folder.clone()], &|| false, &|_| {}).unwrap();
     assert_eq!(full.parsed, 12);
@@ -1886,6 +2237,8 @@ mod tests {
     let renamed = scan(&[]);
     assert_eq!(renamed.parsed, 1);
     assert!(renamed.tracks.iter().all(|track| track.id != id));
+    #[cfg(windows)]
+    assert!(renamed.tracks.iter().any(|track|track.file_name=="renamed.wav"&&track.id==new_id));
     assert_eq!(renamed.tracks.len(), 12);
   }
 
@@ -1911,13 +2264,13 @@ mod tests {
     let changed = dir.join("12.wav");
     source_consistency_wave(&changed, 720.0);
     let update = scan();
-    assert_eq!(changes(), 1);
+    assert_eq!(changes(), 2,"old claim released and new identity observed");
     assert_eq!(update.library_revision, first.library_revision + 1);
     fs::remove_file(&changed).unwrap();
     let deleted = scan();
     assert_eq!(deleted.tracks.len(), 29);
     assert_eq!(scan().library_revision, deleted.library_revision);
-    assert_eq!(changes(), 2, "a missing row is marked only once");
+    assert_eq!(changes(), 3, "the new missing row is marked only once");
   }
 
   #[test]
@@ -1998,6 +2351,7 @@ mod tests {
       added_at: Some(1_700_000_000_000),
       extension: "mp3".to_string(),
       cover_path: None,
+      source_revision: None,
     }
   }
 
@@ -2074,19 +2428,82 @@ mod tests {
   }
 
   #[test]
+  fn distinct_occurrences_restore_shuffle_cursor_and_reject_late_checkpoint_or_invalid_structure() {
+    let root = test_root("occurrence-state");
+    let state = MusicState::initialize_at(&root).unwrap();
+    let db = open_music_db(&state).unwrap();
+    for id in ["A","B","C","D"] { upsert_track(&db,&sample_track(id,&format!("{id}.wav")),None,1).unwrap(); }
+    let save = |value| save_playback_state(&state,serde_json::from_value(value).unwrap());
+    let queue = serde_json::json!([
+      {"entryId":"A1","trackId":"A"},{"entryId":"B1","trackId":"B"},
+      {"entryId":"A2","trackId":"A"},{"entryId":"C1","trackId":"C"}]);
+    save(serde_json::json!({"activeTrackId":"A","activeQueueEntryId":"A1","queueEntries":queue,
+      "shuffle":true,"shuffleOrder":["C1","A2","A1","B1"],"positionSeconds":4.0})).unwrap();
+    db.execute("UPDATE music_queue_items SET added_at=10*position+5",[]).unwrap();
+    save(serde_json::json!({"activeTrackId":"A","activeQueueEntryId":"A2","positionSeconds":1.25})).unwrap();
+    assert!(save(serde_json::json!({"activeTrackId":"A","activeQueueEntryId":"A1","positionOnly":true,"positionSeconds":73})).is_err());
+    assert!(save(serde_json::json!({"activeTrackId":"A","positionOnly":true,"positionSeconds":73})).is_err());
+    let saved = read_playback_snapshot(&db).unwrap();
+    assert_eq!(saved.active_queue_entry_id.as_deref(),Some("A2"));
+    assert_eq!(saved.position_seconds,1.25);
+    assert_eq!(saved.queue,["A","B","A","C"]);
+    assert_eq!(saved.shuffle_order.unwrap(),["C1","A2","A1","B1"]);
+    let before = serde_json::to_value(read_playback_snapshot(&db).unwrap()).unwrap();
+    for invalid in [
+      serde_json::json!({"activeTrackId":"A","activeQueueEntryId":"B1"}),
+      serde_json::json!({"activeTrackId":"A","activeQueueEntryId":"missing"}),
+      serde_json::json!({"activeTrackId":"A","activeQueueEntryId":"A2","shuffleOrder":["A1","A1","B1","C1"]}),
+      serde_json::json!({"activeTrackId":"A","activeQueueEntryId":"A2","shuffleOrder":["A1","A2","B1"]}),
+      serde_json::json!({"activeTrackId":"A","activeQueueEntryId":null,"shuffleOrder":["A1","A2","B1","unknown"]}),
+      serde_json::json!({"activeTrackId":"A","activeQueueEntryId":"A2","queueEntries":[{"entryId":"A1","trackId":"B"}],"shuffleOrder":null}),
+    ] {
+      assert!(save(invalid).is_err());
+      assert_eq!(serde_json::to_value(read_playback_snapshot(&db).unwrap()).unwrap(),before);
+    }
+    save(serde_json::json!({"selectedPlaylistId":"custom"})).unwrap();
+    let after=read_playback_snapshot(&db).unwrap();
+    assert_eq!(after.active_queue_entry_id.as_deref(),Some("A2")); assert_eq!(after.position_seconds,1.25);
+    assert_eq!(after.selected_playlist_id.as_deref(),Some("custom"));
+    // A nullable preference still has no authority over native playback.
+    save(serde_json::json!({"selectedPlaylistId":null})).unwrap();
+    let cleared=read_playback_snapshot(&db).unwrap();
+    assert_eq!(cleared.active_queue_entry_id.as_deref(),Some("A2"));
+    assert_eq!(cleared.position_seconds,1.25);
+    assert_eq!(cleared.shuffle_order,after.shuffle_order);
+    assert_eq!(cleared.selected_playlist_id.as_deref(),Some(DEFAULT_PLAYLIST_ID));
+    let reordered=serde_json::json!([
+      {"entryId":"A2","trackId":"A"},{"entryId":"B1","trackId":"B"},
+      {"entryId":"A1","trackId":"A"},{"entryId":"C1","trackId":"C"},{"entryId":"D1","trackId":"D"}]);
+    save(serde_json::json!({"activeTrackId":"A","activeQueueEntryId":"A2","queueEntries":reordered,
+      "shuffle":true,"shuffleOrder":["C1","A2","A1","B1","D1"]})).unwrap();
+    assert_eq!(db.query_row::<i64,_,_>("SELECT added_at FROM music_queue_items WHERE entry_id='A2'",[],|r|r.get(0)).unwrap(),25);
+    assert_eq!(read_playback_snapshot(&db).unwrap().position_seconds,1.25);
+    drop(db);
+    let reopened = MusicState::initialize_at(&root).unwrap();
+    let snapshot=read_playback_snapshot(&open_music_db(&reopened).unwrap()).unwrap();
+    assert_eq!(snapshot.active_queue_entry_id.as_deref(),Some("A2"));
+    assert_eq!(snapshot.shuffle_order.unwrap(),["C1","A2","A1","B1","D1"]);
+    assert_eq!(snapshot.position_seconds,1.25);
+    save(serde_json::json!({"activeTrackId":"A","activeQueueEntryId":null,"shuffle":false,"shuffleOrder":null})).unwrap();
+    let unbound=read_playback_snapshot(&open_music_db(&reopened).unwrap()).unwrap();
+    assert!(unbound.active_queue_entry_id.is_none() && unbound.shuffle_order.is_none());
+    assert_eq!(unbound.position_seconds,1.25);
+  }
+
+  #[test]
   fn playback_position_round_trips_and_resets_for_a_different_track() {
     let root = test_root("resume-position");
     let state = MusicState::initialize_at(&root).unwrap();
     let connection = open_music_db(&state).unwrap();
     upsert_track(&connection, &sample_track("one", "one.mp3"), None, 1).unwrap();
     upsert_track(&connection, &sample_track("two", "two.mp3"), None, 1).unwrap();
-    upsert_playback_state(&connection, Some("one"), 0.5, false, "off", Some(42.125)).unwrap();
+    upsert_playback_state(&connection, Some("one"), None, 0.5, false, "off", Some(42.125)).unwrap();
     assert_eq!(read_playback_snapshot(&connection).unwrap().position_seconds, 42.125);
-    upsert_playback_state(&connection, Some("one"), 0.7, false, "off", None).unwrap();
+    upsert_playback_state(&connection, Some("one"), None, 0.7, false, "off", None).unwrap();
     assert_eq!(read_playback_snapshot(&connection).unwrap().position_seconds, 42.125);
-    upsert_playback_state(&connection, Some("two"), 0.7, false, "off", None).unwrap();
+    upsert_playback_state(&connection, Some("two"), None, 0.7, false, "off", None).unwrap();
     assert_eq!(read_playback_snapshot(&connection).unwrap().position_seconds, 0.0);
-    upsert_playback_state(&connection, Some("two"), 0.7, false, "off", Some(-30.0)).unwrap();
+    upsert_playback_state(&connection, Some("two"), None, 0.7, false, "off", Some(-30.0)).unwrap();
     assert_eq!(read_playback_snapshot(&connection).unwrap().position_seconds, 0.0);
   }
 

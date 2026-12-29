@@ -53,8 +53,13 @@ test("smart dj polish includes dislike action and feature progress", () => {
   assert.ok(app.includes("dislikeSmartDjTrack"));
 });
 
-test("background acoustic feature worker decodes PCM from path", () => {
-  assert.ok(pcm.includes("summarize_pcm_from_path"));
+test("background acoustic feature worker decodes the authorized file and guards late publication", () => {
+  assert.match(pcm, /fn summarize_pcm_from_file\(file:\s*std::fs::File/);
+  assert.match(pcm, /MediaSourceStream::new\(Box::new\(file\)/);
+  assert.doesNotMatch(pcm, /File::open\(path\)/, "PCM decoder must not reopen a stale path");
+  assert.match(worker, /open_registered_source\(connection,&track_id/);
+  assert.match(worker, /source\.file\.try_clone\(\)\.ok\(\)[\s\S]*summarize_pcm_from_file/);
+  assert.match(worker, /source\.still_current\(&tx\)[\s\S]*continue;[\s\S]*analyze_and_store_track_with_pcm/, "late analysis cannot publish after source revocation");
   assert.ok(worker.includes("start_feature_worker"));
   assert.ok(worker.includes("feature-status-changed"));
   assert.ok(lib.includes("start_feature_worker"));

@@ -227,6 +227,25 @@ h2 {
   font-weight: var(--weight-body);
 }
 
+/* Identity decisions have no folder icon. Keep readable details and both
+   controls in the content column rather than the 28px icon slot. */
+.identity-conflict-row {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.identity-conflict-row .folder-row-copy strong,
+.identity-conflict-row .folder-row-copy span:not([title]) {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.identity-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 8px;
+}
 .folder-empty {
   min-height: 190px;
   display: flex;

@@ -1,4 +1,4 @@
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { openMusicMedia } from "./musicMedia";
 import type { Track } from "../types";
 
 export type PcmFeatureSummary = {
@@ -23,15 +23,19 @@ function mixToMono(buffer: AudioBuffer) {
 }
 
 export async function extractPcmFeatureSummary(track: Track): Promise<PcmFeatureSummary | null> {
+  let media: Awaited<ReturnType<typeof openMusicMedia>> | undefined;
+  let context: AudioContext | undefined;
   try {
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) return null;
-    const context = new AudioContextClass();
-    const response = await fetch(convertFileSrc(track.path, "zone-audio"));
+    context = new AudioContextClass();
+    media = await openMusicMedia(track.id);
+    const response = await fetch(media.url);
+    if (!response.ok) return null;
     const raw = await response.arrayBuffer();
     const audioBuffer = await context.decodeAudioData(raw.slice(0));
     const mono = mixToMono(audioBuffer);
-    await context.close().catch(() => undefined);
+
 
     let sumSquares = 0;
     let peak = 0;
@@ -91,5 +95,8 @@ export async function extractPcmFeatureSummary(track: Track): Promise<PcmFeature
     };
   } catch {
     return null;
+  } finally {
+    media?.release();
+    await context?.close().catch(() => undefined);
   }
 }

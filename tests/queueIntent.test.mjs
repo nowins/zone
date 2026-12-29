@@ -1,3 +1,4 @@
+import { useQueueFixture, occurrenceRows, fixtureEntryId } from "./helpers/queueOccurrenceFixture.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
@@ -5,6 +6,7 @@ import { build } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { mediaFixture } from "./helpers/musicMediaFixture.mjs";
 
 await build({ entryPoints: ["src/hooks/usePlaybackControls.ts"], outfile: ".tmp/queue-intent/hook.js",
   bundle: true, packages: "external", format: "esm", platform: "browser", logLevel: "silent",
@@ -22,11 +24,12 @@ test("the explicit queue-tail menu action passes its mode instead of the setting
   // Keep this adapter guard in addition to the real hook calls below.
   assert.ok(/onAddToQueue=\{\(\) => appendToQueue\(contextMenu\.payload\.tracks,\s*"append_end"\)\}/.test(app), "explicit menu must pass append_end");
   assert.match(app, /backLabel=\{nowPlayingBackLabel\}\s+onPlay=\{playQueueTrack\}/);
-  assert.match(app, /payload\.playlistId === "now"\) playQueueTrack/);
+  assert.match(app, /payload\.playlistId === "now"/);
+  assert.match(app, /item\.entryId === payload\.queueEntryId/);
   const compact = await readFile("src/views/CompactPlayerView.tsx", "utf8");
   const playlists = await readFile("src/views/PlaylistBrowser.tsx", "utf8");
-  assert.match(compact, /trackRows\(queueTracks, queueTracks, props\.onPlayQueueTrack\)/);
-  assert.match(playlists, /onPlay=\{selected\.id === "now" \? track => onPlayQueueTrack\(track\) : onPlay\}/);
+  assert.match(compact, /trackRows\(queueTracks, queueTracks, queueEntries\)/);
+  assert.match(playlists, /nowEntryByTrack\.get\(track\)/);
 });
 
 test("real React hook preserves explicit queue intent across insertion, shuffle, loop and selection", async () => {
@@ -43,7 +46,10 @@ test("real React hook preserves explicit queue intent across insertion, shuffle,
   };
   const catalog = [..."ABCDEFGHI"].map(id => ({ id, title:id, artist:"Artist", album:"Album", path:id+".wav", duration_seconds:120 }));
   const track = id => catalog.find(t => t.id === id);
-  window.__TAURI_INTERNALS__ = { invoke: async (name, {session} = {}) => {
+  const media=mediaFixture();
+  window.__TAURI_INTERNALS__ = { invoke: async (name,args={}) => {
+    if(name.startsWith("music_media_"))return media(name,args);
+    const {session}=args;
     if (name === "music_list_track_features") return {};
     if (name === "music_session_end") return { trackId:session?.trackId, activity:{addedAt:1,playCount:0,completedCount:0,skipCount:0} };
   } };
@@ -58,11 +64,12 @@ test("real React hook preserves explicit queue intent across insertion, shuffle,
     flushPodcastProgress:noop,persistPodcastProgress:noop,resumePodcastProgressWrites:noop,consumePendingPodcastQueueEpisode:noop,handleEpisodeEnded:noop};
   const showActionNotice = note => notices.push(note);
   function Fixture(){
-    const [active,setActive]=useState(null),[queue,setQueue]=useState([]),[playHistory,setPlayHistory]=useState([]),[library,changeLibrary]=useState([]);
+    const [active,setActive]=useState(null),[playHistory,setPlayHistory]=useState([]),[library,changeLibrary]=useState([]);
+    const {queue,setQueue,queueEntries,setQueueEntries,activeQueueEntryId,setActiveQueueEntryId}=useQueueFixture(active,[]);
     durableQueue=queue;activeId=active;setLibrary=changeLibrary;
     state=usePlaybackControls({audioRef,playbackSessionRef:sessionRef,audioEngineRef:engineRef,showActionNotice,
       tracks:library,restored:true,setTrackActivity:noop,activeTrackId:active,setActiveTrackId:setActive,
-      queue,setQueue,playHistory,setPlayHistory,podcast});
+      queueEntries,setQueueEntries,activeQueueEntryId,setActiveQueueEntryId,playHistory,setPlayHistory,podcast});
     hydrate=(order="ABCDE",id="B")=>{changeLibrary(catalog);setQueue([...order]);setActive(id);state.restoreMusicPosition(id,0);};
     return null;
   }
@@ -80,7 +87,7 @@ test("real React hook preserves explicit queue intent across insertion, shuffle,
   // Fall back to that exact call for baseline, then use the dedicated action
   // on the corrected hook. The adapter tests check the corrected wiring.
   const playCurrentQueue = item => typeof state.playQueueTrack === "function"
-    ? state.playQueueTrack(item) : state.playTrack(item,state.playbackQueueIds.map(track));
+    ? state.playQueueTrack(state.playbackQueueEntries.find(entry=>entry.trackId===item.id)) : state.playTrack(item,state.playbackQueueIds.map(track));
   try{
     await act(async()=>root.render(React.createElement(React.StrictMode,null,React.createElement(Fixture))));
     await act(async()=>{hydrate();state.updatePlaybackBehavior({queueInsertMode:"play_next"});});

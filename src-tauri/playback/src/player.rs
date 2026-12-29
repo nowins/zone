@@ -2,7 +2,7 @@ use crate::{
     spectrum::Monitor,
     timing::micros,
     windows::{Apartment, AudioTask, Output, Wake},
-    Command, Event, Failure, Result, Snapshot, Spectrum, Stream,
+    Command, Event, Failure, ReopenSource, Result, Snapshot, Spectrum, Stream,
 };
 use std::{
     sync::{
@@ -15,6 +15,11 @@ use std::{
 
 type Reply = Box<dyn FnOnce(Result<Option<Snapshot>>) + Send>;
 type Notify = Box<dyn Fn(Event, &Snapshot) + Send>;
+
+#[cfg(not(test))]
+const SOURCE_IDLE:Duration=Duration::from_secs(30);
+#[cfg(test)]
+const SOURCE_IDLE:Duration=Duration::from_millis(200);
 
 struct Request {
     key: String,
@@ -123,7 +128,9 @@ struct Engine {
 
 struct Session {
     state: Snapshot,
-    stream: Stream,
+    stream: Option<Stream>,
+    reopen: Option<ReopenSource>,
+    paused_at: Option<Instant>,
     output: Option<Output>,
     audio_task: Option<AudioTask>,
     buffer: Vec<[f32; 2]>,
@@ -144,17 +151,21 @@ impl Engine {
         let mut device_failed = false;
         loop {
             let playing = self.session.as_ref().is_some_and(|s| s.state.playing);
+            let deadline = self.standby.as_ref().map(|(until,_,_)|*until).into_iter()
+                .chain(self.session.as_ref().and_then(|s|s.idle_deadline())).min();
             let request = if playing {
                 match receiver.try_recv() {
                     Ok(value) => Some(value),
                     Err(TryRecvError::Empty) => None,
                     Err(TryRecvError::Disconnected) => break,
                 }
-            } else if let Some((until, _, _)) = self.standby.as_ref() {
+            } else if let Some(until) = deadline {
                 match receiver.recv_timeout(until.saturating_duration_since(Instant::now())) {
                     Ok(value) => Some(value),
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        self.standby = None;
+                        let now=Instant::now();
+                        if self.standby.as_ref().is_some_and(|(until,_,_)|*until<=now){self.standby=None;}
+                        if let Some(session)=self.session.as_mut(){session.release_idle(now);}
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -266,7 +277,7 @@ impl Engine {
             }
             self.session = None;
             monitor.clear();
-            let stream = Stream::open(&track.path)?;
+            let stream = Stream::open_file(track.source, &track.path)?;
             let state = Snapshot {
                 key,
                 id: track.id,
@@ -282,7 +293,9 @@ impl Engine {
             };
             self.session = Some(Session {
                 state,
-                stream,
+                stream:Some(stream),
+                reopen:track.reopen,
+                paused_at:Some(Instant::now()),
                 output: None,
                 audio_task: None,
                 buffer: vec![],
@@ -312,6 +325,7 @@ impl Engine {
         match command {
             Command::Load { .. } => unreachable!(),
             Command::Play if !s.state.playing => {
+                s.ensure_stream()?;
                 if s.state.position >= s.state.duration {
                     s.state.position = 0.0;
                 }
@@ -329,7 +343,7 @@ impl Engine {
                 let resume = s.state.playing;
                 let output = s.reset_output();
                 s.stop(monitor);
-                s.state.duration = s.stream.seek_limit(value, s.state.duration);
+                if let Some(stream)=s.stream.as_mut(){s.state.duration=stream.seek_limit(value,s.state.duration);}
                 s.state.position = value.clamp(0., s.state.duration);
                 if resume && s.state.position >= s.state.duration {
                     s.state.revision += 1;
@@ -373,6 +387,23 @@ impl Engine {
 }
 
 impl Session {
+    fn idle_deadline(&self)->Option<Instant>{
+        if self.stream.is_some() && self.reopen.is_some() && !self.state.playing {self.paused_at.map(|at|at+SOURCE_IDLE)}else{None}
+    }
+    fn release_idle(&mut self,now:Instant){
+        if self.idle_deadline().is_some_and(|at|at<=now){self.stream=None;}
+    }
+    fn ensure_stream(&mut self)->Result<()>{
+        if self.stream.is_none(){
+            let (path,file)=self.reopen.as_ref().ok_or(Failure::Closed)?()?;
+            let stream=Stream::open_file(file,&path)?;
+            self.state.duration=stream.duration().ok_or(Failure::Unsupported)?;
+            self.state.rate=stream.rate();
+            self.state.position=self.state.position.clamp(0.,self.state.duration);
+            self.stream=Some(stream);
+        }
+        Ok(())
+    }
     fn sync_monitor(&self, monitor: &Monitor) {
         if let Some(out) = self.output.as_ref().filter(|_| self.analyze) {
             monitor.start(
@@ -391,6 +422,7 @@ impl Session {
         self.audio_task = None;
         self.state.timing.scheduled = false;
         self.state.playing = false;
+        self.paused_at.get_or_insert_with(Instant::now);
         monitor.clear();
     }
 
@@ -427,7 +459,7 @@ impl Session {
     }
 
     fn prime(&mut self, monitor: &Monitor, output: Output) -> Result<()> {
-        self.stream.seek(self.state.position)?;
+        self.stream.as_mut().ok_or(Failure::Closed)?.seek(self.state.position)?;
         self.eof = false;
         self.buffer.resize(output.capacity(), [0.; 2]);
         self.state.timing.capacity_frames = output.capacity() as u32;
@@ -446,6 +478,7 @@ impl Session {
             return Err(error);
         }
         self.state.playing = true;
+        self.paused_at=None;
         self.progress = Instant::now();
         self.last_write = self.progress;
         self.last_wait = Duration::ZERO;
@@ -467,7 +500,8 @@ impl Session {
     }
 
     fn clock(&mut self, pending: usize) {
-        let played = self.stream.position().saturating_sub(pending as u64);
+        let Some(stream)=self.stream.as_ref()else{return;};
+        let played = stream.position().saturating_sub(pending as u64);
         self.state.position = played as f64 / self.state.rate as f64;
         self.state.duration = self.state.duration.max(self.state.position);
     }
@@ -490,8 +524,9 @@ impl Session {
         if need == 0 {
             return Ok(true);
         }
-        let count = self.stream.read(&mut self.buffer[..need])?;
-        self.state.duration = self.stream.duration().unwrap_or(self.state.duration);
+        let stream=self.stream.as_mut().ok_or(Failure::Closed)?;
+        let count = stream.read(&mut self.buffer[..need])?;
+        self.state.duration = stream.duration().unwrap_or(self.state.duration);
         self.eof = count < need;
         if count == 0 {
             return Ok(pending > 0);
@@ -523,13 +558,13 @@ impl Session {
         }
         output.write(frames)?;
         if before_write != pending {
-            let submitted = self.stream.position().saturating_sub(count as u64);
+            let submitted = stream.position().saturating_sub(count as u64);
             self.state.position =
                 submitted.saturating_sub(before_write as u64) as f64 / self.state.rate as f64;
         }
         let stats = &mut self.state.timing;
-        stats.max_packet_us = self.stream.max_packet_us;
-        stats.max_decode_us = self.stream.max_decode_us;
+        stats.max_packet_us = stream.max_packet_us;
+        stats.max_decode_us = stream.max_decode_us;
         if self.state.playing {
             stats.refill(
                 before_write as u32,
@@ -543,5 +578,53 @@ impl Session {
             monitor.push(frames, before_write, self.state.position);
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod idle_source_tests {
+    use super::*;
+    use std::{fs,os::windows::fs::OpenOptionsExt,path::{Path,PathBuf},sync::atomic::{AtomicBool,Ordering}};
+
+    fn checked(path:&Path)->std::fs::File {
+        fs::OpenOptions::new().read(true).share_mode(0x1|0x4).open(path).unwrap()
+    }
+
+    #[test]
+    fn paused_source_releases_only_decoder_and_reopens_current_authorized_id() {
+        let base=std::env::temp_dir().join(format!("zone-idle-source-{}-{:?}.wav",std::process::id(),thread::current().id()));
+        let moved=base.with_extension("moved.wav");
+        struct Cleanup(PathBuf,PathBuf);impl Drop for Cleanup{fn drop(&mut self){let _=fs::remove_file(&self.0);let _=fs::remove_file(&self.1);}}
+        let _cleanup=Cleanup(base.clone(),moved.clone());
+        let frames=48000u32;let mut bytes=b"RIFF".to_vec();bytes.extend((36+frames*2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");bytes.extend(16u32.to_le_bytes());bytes.extend(1u16.to_le_bytes());bytes.extend(1u16.to_le_bytes());bytes.extend(8000u32.to_le_bytes());bytes.extend(16000u32.to_le_bytes());bytes.extend(2u16.to_le_bytes());bytes.extend(16u16.to_le_bytes());bytes.extend(b"data");bytes.extend((frames*2).to_le_bytes());
+        for i in 0..frames{bytes.extend((i.wrapping_mul(9) as i16).to_le_bytes());}
+        fs::write(&base,&bytes).unwrap();
+        let legacy=fs::File::open(&base).unwrap();assert!(fs::OpenOptions::new().write(true).open(&base).is_ok());drop(legacy);
+        let current=Arc::new(Mutex::new(base.clone()));let authorized=Arc::new(AtomicBool::new(true));
+        let source=current.clone();let enabled=authorized.clone();
+        let track=crate::Track::from_file("stable-id".into(),base.clone(),checked(&base)).with_reopen(move||{
+            if !enabled.load(Ordering::Acquire){return Err(Failure::Stale);}
+            let path=source.lock().unwrap().clone();let file=checked(&path);Ok((path,file))
+        });
+        let shared=Arc::new(Shared{status:Mutex::new(None),monitor:Monitor::default(),wake:Arc::new(Wake::new().unwrap())});
+        let mut engine=Engine{shared,notify:Box::new(|_,_|{}),session:None,standby:None};
+        engine.execute("key".into(),Command::Load{track,volume:0.5}).unwrap();
+        engine.execute("key".into(),Command::Seek(3.0)).unwrap();
+        let session=engine.session.as_mut().unwrap();
+        assert!(fs::OpenOptions::new().write(true).open(&base).is_err());
+        let deadline=session.idle_deadline().unwrap();session.release_idle(deadline-Duration::from_millis(1));assert!(session.stream.is_some());
+        let position=session.state.position;let key=session.state.key.clone();
+        session.release_idle(deadline);assert!(session.stream.is_none());
+        assert!(fs::OpenOptions::new().write(true).open(&base).is_ok());
+        assert_eq!(session.state.position,position);assert_eq!(session.state.key,key);assert_eq!(session.state.id,"stable-id");assert!(!session.state.playing);
+        fs::rename(&base,&moved).unwrap();fs::write(&base,b"different invalid source").unwrap();*current.lock().unwrap()=moved.clone();
+        session.ensure_stream().unwrap();assert_eq!(session.state.position,position);assert_eq!(session.state.key,key);
+        let stream=session.stream.as_mut().unwrap();stream.seek(position).unwrap();let mut pcm=[[0f32;2];1];assert_eq!(stream.read(&mut pcm).unwrap(),1);
+        let expected=(24000u32.wrapping_mul(9) as i16) as f32/32768.0;assert_eq!(pcm[0],[expected,expected]);
+        session.release_idle(deadline);authorized.store(false,Ordering::Release);
+        assert_eq!(engine.execute("key".into(),Command::Play).unwrap_err(),Failure::Stale);
+        let session=engine.session.as_ref().unwrap();assert!(!session.state.playing);assert_eq!(session.state.position,position);assert_eq!(session.state.id,"stable-id");
+        assert!(fs::OpenOptions::new().write(true).open(&moved).is_ok());
     }
 }

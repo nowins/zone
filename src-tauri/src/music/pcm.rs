@@ -18,8 +18,7 @@ const TARGET_SAMPLE_RATE: u32 = 22050;
 /// Decode up to `ANALYSIS_SECONDS` from the middle of the file at `path` and
 /// compute a light acoustic summary. Returns `None` if the file cannot be
 /// decoded (unsupported/corrupt); callers should treat that as best-effort.
-pub(crate) fn summarize_pcm_from_path(path: &str) -> Option<PcmFeatureSummary> {
-  let file = std::fs::File::open(path).ok()?;
+pub(crate) fn summarize_pcm_from_file(file:std::fs::File,path: &str) -> Option<PcmFeatureSummary> {
   let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
   let mut hint = Hint::new();

@@ -57,7 +57,7 @@ fn inspect_background(app: tauri::AppHandle) {
                 "status" => {
                     let snapshot = host.snapshot();
                     result = json!({
-                        "player": playback::music_transport_status(app.state()),
+                        "player": tauri::async_runtime::block_on(playback::music_transport_status(app.state())).unwrap(),
                         "timing": snapshot.map(|state| format!("{:?}", state.timing)),
                         "views": app.webview_windows().len(),
                         "attached": app.state::<tray::Tray>().attached(),

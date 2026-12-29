@@ -1,9 +1,11 @@
+import { useQueueFixture, occurrenceRows, fixtureEntryId } from "./helpers/queueOccurrenceFixture.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { mediaFixture } from "./helpers/musicMediaFixture.mjs";
 import { setTimeout as delay } from "node:timers/promises";
 
 await build({ entryPoints: ["src/hooks/usePlaybackControls.ts"], outfile: ".tmp/smartdj-context/hook.js",
@@ -27,7 +29,9 @@ test("ordinary source selection stops SmartDJ while a queue cursor selection kee
     report.push({label,actual,expected});
     try{assert.deepEqual(actual,expected,label);}catch(error){errors.push(error.message);}
   };
+  const media=mediaFixture();
   window.__TAURI_INTERNALS__={invoke:async(name,args={})=>{
+    if(name.startsWith("music_media_"))return media(name,args);
     switch(name){
       case "music_list_track_features": return {};
       case "music_get_radio_session": return persistedActiveId===storedRadio?.id&&storedRadio?.status==="playing"?storedRadio:null;
@@ -56,11 +60,12 @@ test("ordinary source selection stops SmartDJ while a queue cursor selection kee
     flushPodcastProgress:noop,persistPodcastProgress:noop,resumePodcastProgressWrites:noop,consumePendingPodcastQueueEpisode:noop,handleEpisodeEnded:noop};
   const context=()=>({tracks,activity:{},favoriteTrackIds:new Set()});
   function Fixture(){
-    const [active,setActive]=useState(null),[queue,setQueue]=useState([]),[playHistory,setPlayHistory]=useState([]),[library,changeLibrary]=useState([]);
+    const [active,setActive]=useState(null),[playHistory,setPlayHistory]=useState([]),[library,changeLibrary]=useState([]);
+    const {queue,setQueue,queueEntries,setQueueEntries,activeQueueEntryId,setActiveQueueEntryId}=useQueueFixture(active,[]);
     durableQueue=queue;activeId=active;changeTracks=changeLibrary;
     state=usePlaybackControls({audioRef,playbackSessionRef:sessionRef,audioEngineRef:engineRef,showActionNotice:noop,
       tracks:library,restored:true,setTrackActivity:noop,activeTrackId:active,setActiveTrackId:setActive,
-      queue,setQueue,playHistory,setPlayHistory,podcast,getSmartDjContext:context});
+      queueEntries,setQueueEntries,activeQueueEntryId,setActiveQueueEntryId,playHistory,setPlayHistory,podcast,getSmartDjContext:context});
     hydrate=()=>{changeLibrary(tracks);setQueue(["A","B"]);setActive("A");state.restoreMusicPosition("A",0);};
     return null;
   }
@@ -80,7 +85,7 @@ test("ordinary source selection stops SmartDJ while a queue cursor selection kee
     await act(async()=>hydrate());
     const radioId=await start("A");
     const prior=durableQueue.slice(), cursor=prior[1], stopCount=stops.length;
-    await act(async()=>state.playQueueTrack(track(cursor)));
+    await act(async()=>state.playQueueTrack(state.playbackQueueEntries.find(entry=>entry.trackId===cursor)));
     check("queue selection keeps radio",state.getIsSmartDjActive(),true);
     check("queue selection keeps session identity",storedRadio.id,radioId);
     check("queue selection keeps base",durableQueue,prior);

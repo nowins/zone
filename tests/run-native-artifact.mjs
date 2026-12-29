@@ -9,11 +9,17 @@ import { hash, validateArtifact, verifyShellIsolation, writeWave } from './nativ
 if (process.platform !== 'win32') throw Error('Native artifact smoke requires a Windows desktop and WebView2.');
 const root = resolve(import.meta.dirname, '..');
 const assetLifecycle = process.argv.includes('--asset-lifecycle');
-const queueIntent = process.argv.includes('--queue-intent');
+const queueOccurrenceOld = process.argv.includes('--queue-occurrence-old');
+const queueOccurrence = queueOccurrenceOld || process.argv.includes('--queue-occurrence');
+const queueIntent = queueOccurrence || process.argv.includes('--queue-intent');
 const listenEvidence = process.argv.includes('--listen-evidence');
 const smartDjContext = process.argv.includes('--smartdj-context');
-if (listenEvidence && ['--smartdj-context', '--queue-intent', '--asset-lifecycle', '--incomplete-audio', '--resources', '--faults', '--handoff', '--journey', '--baselines', '--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Listen evidence uses its own isolated audio fixture.');
-if (smartDjContext && ['--listen-evidence','--queue-intent','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('SmartDJ context uses its own fixture and isolated profile.');
+const identityTransport = process.argv.includes('--identity-transport');
+const identityConfirmation = process.argv.includes('--identity-confirmation');
+if (identityConfirmation && ['--identity-transport','--listen-evidence','--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Identity confirmation uses a dedicated M4A fixture.');
+if (identityTransport && ['--identity-confirmation','--listen-evidence','--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Identity transport uses a dedicated audio fixture.');
+if (listenEvidence && ['--identity-confirmation','--identity-transport','--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Listen evidence uses its own isolated audio fixture.');
+if (smartDjContext && ['--identity-confirmation','--identity-transport','--listen-evidence','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('SmartDJ context uses its own fixture and isolated profile.');
 if (queueIntent && ['--asset-lifecycle', '--incomplete-audio', '--resources', '--faults', '--handoff', '--journey', '--baselines', '--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Queue intent uses an independent fixture and isolated profile.');
 const incompleteAudio = process.argv.includes('--incomplete-audio');
 if (incompleteAudio && !assetLifecycle) throw Error('Use --incomplete-audio with --asset-lifecycle.');
@@ -25,7 +31,7 @@ const suppliedManifest = argument('manifest', undefined);
 const manifestPath = suppliedManifest ?? JSON.parse(await readFile(join(root, '.tmp/ci-native/latest.json'), 'utf8')).manifest;
 const { manifest, executable } = await validateArtifact(resolve(manifestPath));
 const report = resolve(argument('report', join(dirname(dirname(executable)), 'smoke')));
-if ((assetLifecycle || queueIntent || listenEvidence || smartDjContext) && existsSync(report)) throw Error('This scenario requires a fresh report directory.');
+if ((assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation) && existsSync(report)) throw Error('This scenario requires a fresh report directory.');
 await mkdir(report, { recursive: true });
 const driverPath = resolve(argument('driver', join(root, '.tmp/ci-tools/msedgedriver.exe')));
 if (!existsSync(driverPath)) throw Error('Run scripts/ci/setup-webdriver.ps1 first.');
@@ -46,9 +52,11 @@ const media = join(report, 'media');
 await mkdir(media);
 const child = join(media, 'Child');
 if (assetLifecycle) await mkdir(child);
-const paths = listenEvidence ? ['Long','Short','Successor'].map(name => join(media, name + '.wav')) : (queueIntent || smartDjContext) ? [...'ABCDEFGH'].map(name => join(media, name + '.wav')) : [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
-const fixtureWriter = smartDjContext ? (await import('./native/musicSmartDjContext.mjs')).writeSmartDjWave : writeWave;
-const originalHashes = await Promise.all(paths.map((path, i) => fixtureWriter(path, listenEvidence ? { seconds: [85, 5, 8][i] } : (assetLifecycle || queueIntent || smartDjContext) ? { seconds: 30 + i } : {})));
+const paths = identityConfirmation ? ['Accept new.m4a','Confirm same.m4a'].map(name=>join(media,name)) : identityTransport ? ['Native','Compatible','Successor'].map(name => join(media, name + '.wav')) : listenEvidence ? ['Long','Short','Successor'].map(name => join(media, name + '.wav')) : (queueIntent || smartDjContext) ? [...'ABCDEFGH'].map(name => join(media, name + '.wav')) : [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
+const fixtureWriter = identityConfirmation ? async path=>{
+  const bytes=await readFile(join(root,'tests/fixtures/track-identity/Encoded.m4a'));await writeFile(path,bytes);return hash(bytes);
+} : smartDjContext ? (await import('./native/musicSmartDjContext.mjs')).writeSmartDjWave : writeWave;
+const originalHashes = await Promise.all(paths.map((path, i) => fixtureWriter(path, identityTransport ? { seconds: [85, 85, 8][i], channels: i === 1 ? 4 : 1 } : listenEvidence ? { seconds: [85, 5, 8][i] } : (assetLifecycle || queueIntent || smartDjContext) ? { seconds: 30 + i } : {})));
 const server = createServer();
 await new Promise(yes => server.listen(0, '127.0.0.1', yes));
 const port = server.address().port;
@@ -64,7 +72,7 @@ driver.on('error', error => { driverError = error; });
 let session;
 let mayOwnAssetProcess = false;
 const steps = [];
-const assetDeadline = (assetLifecycle || queueIntent || listenEvidence || smartDjContext) ? Date.now() + 12 * 60_000 : Infinity;
+const assetDeadline = (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation) ? Date.now() + 12 * 60_000 : Infinity;
 const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.executableSha256, identifier: manifest.identifier,
   startedAt: new Date().toISOString(), ok: false, steps,
   coverage: { core: false, sqliteLock: false, unavailableSource: false, shellIsolation: false },
@@ -73,7 +81,7 @@ const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.exec
 async function record(name, details = {}) { steps.push({ name, at: new Date().toISOString(), ...details }); console.log(name); }
 async function request(method, path, body, timeout = 90000) {
   if (driverError) throw driverError;
-  if (method !== 'DELETE' && (assetLifecycle || queueIntent || listenEvidence || smartDjContext)) {
+  if (method !== 'DELETE' && (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation)) {
     const remaining = assetDeadline - Date.now();
     if (remaining <= 0) throw Error('Isolated native scenario exceeded its 12-minute deadline.');
     timeout = Math.min(timeout, remaining);
@@ -182,12 +190,37 @@ async function closeNormally() {
 try {
   assert.equal(ownedProcesses().length, 0, 'Refuse an already running artifact.');
   await until(() => request('GET', '/status', undefined, 3000), 'WebDriver ready', 15000);
-  mayOwnAssetProcess = assetLifecycle || queueIntent || listenEvidence || smartDjContext; // Only after we proved the executable was not running.
+  mayOwnAssetProcess = assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation; // Only after we proved the executable was not running.
   await launch();
   await record('This build launched with an empty isolated library');
   assert.equal((await invoke('music_get_library_snapshot')).tracks.length, 0);
   await screenshot('01-empty');
-  if (listenEvidence) {
+  if (identityConfirmation) {
+    const { checkMusicIdentityConfirmation } = await import('./native/musicIdentityConfirmation.mjs');
+    const resizeWindow=async(width,height)=>{
+      const pids=ownedProcesses();assert.equal(pids.length,1);
+      const resized=spawnSync('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',
+        join(root,'tests/native/setBaselineWindow.ps1'),'-RootPid',String(pids[0]),'-ExpectedExecutable',executable,
+        '-Identifier',manifest.identifier,'-Width',String(width),'-Height',String(height)],{windowsHide:true,encoding:'utf8',timeout:30000});
+      assert.equal(resized.status,0,String(resized.stderr));
+      await until(()=>script((w,h)=>innerWidth===w&&innerHeight===h,width,height),'actual native viewport '+width+'x'+height,10000);
+      return JSON.parse(resized.stdout.replace(/^\uFEFF/,''));
+    };
+    outcome.musicIdentityConfirmation=await checkMusicIdentityConfirmation({root,report,dataDirectory,media,paths,originalHashes,script,asynchronous,invoke,click,clickText,launch,closeNormally,until,screenshot,resizeWindow});
+    await closeNormally();
+    for(let i=0;i<paths.length;i++) assert.equal(hash(await readFile(paths[i])),originalHashes[i],'Original M4A fixtures unchanged');
+    outcome.coverage.musicIdentityConfirmation=outcome.musicIdentityConfirmation.ok;
+    assert.ok(outcome.musicIdentityConfirmation.ok,'Real Settings identity confirmation failed; see music-identity-confirmation.json');
+    await record('Real Settings identity confirmation and stale/damaged rejection passed');
+  } else if (identityTransport) {
+    const { checkMusicIdentityTransport } = await import('./native/musicIdentityTransport.mjs');
+    outcome.musicIdentityTransport = await checkMusicIdentityTransport({report,dataDirectory,media,paths,originalHashes,script,asynchronous,invoke,click,clickText,launch,closeNormally,assertOfflineFixture,until,screenshot});
+    await closeNormally();
+    for (let i=0;i<paths.length;i++) assert.equal(hash(await readFile(paths[i])),originalHashes[i],'Original source audio unchanged');
+    outcome.coverage.musicIdentityTransport=outcome.musicIdentityTransport.ok;
+    assert.ok(outcome.musicIdentityTransport.ok,'Same-ID native/compatibility transport failed; see music-identity-transport.json');
+    await record('Real native and compatible same-ID rename transport passed');
+  } else if (listenEvidence) {
     const { checkMusicListenEvidence } = await import('./native/musicListenEvidence.mjs');
     outcome.musicListenEvidence = await checkMusicListenEvidence({ report, dataDirectory, media, paths, originalHashes, command, script, asynchronous, invoke, click, launch, closeNormally, until, screenshot, ownedProcesses });
     await closeNormally();
@@ -197,7 +230,7 @@ try {
     await record('Native music consumption, seek, terminal statistics and restart checks passed');
   } else if (smartDjContext) {
     const { checkMusicSmartDjContext } = await import('./native/musicSmartDjContext.mjs');
-    outcome.musicSmartDjContext = await checkMusicSmartDjContext({ report, dataDirectory, media, paths, originalHashes, command, script, asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot });
+    outcome.musicSmartDjContext = await checkMusicSmartDjContext({ report, dataDirectory, media, paths, originalHashes, command, script, asynchronous, invoke, click, clickText, launch, closeNormally, assertOfflineFixture, until, screenshot });
     await closeNormally();
     for (let i = 0; i < paths.length; i++) assert.equal(hash(await readFile(paths[i])), originalHashes[i], 'Source audio must remain unchanged.');
     outcome.coverage.musicSmartDjContext = outcome.musicSmartDjContext.ok;
@@ -205,7 +238,7 @@ try {
     await record('Native SmartDJ context transitions, transport and SQLite passed');
   } else if (queueIntent) {
     const { checkMusicQueueIntent } = await import('./native/musicQueueIntent.mjs');
-    outcome.musicQueueIntent = await checkMusicQueueIntent({ report, dataDirectory, media, paths, originalHashes, command, script, asynchronous, invoke, click, clickText, launch, closeNormally, assertOfflineFixture, until, screenshot });
+    outcome.musicQueueIntent = await checkMusicQueueIntent({ report, dataDirectory, media, paths, originalHashes, command, script, asynchronous, invoke, click, clickText, launch, closeNormally, assertOfflineFixture, until, screenshot }, { occurrence: queueOccurrence, oldOccurrence: queueOccurrenceOld });
     await closeNormally();
     for (let i = 0; i < paths.length; i++) assert.equal(hash(await readFile(paths[i])), originalHashes[i], 'Source audio must remain unchanged.');
     outcome.coverage.musicQueueIntent = outcome.musicQueueIntent.ok;
@@ -244,11 +277,17 @@ try {
   await clickText('//nav[@aria-label="主要导航"]', '收藏');
   await clickText('//nav[@aria-label="收藏视图"]', '歌曲');
   await until(() => script(() => document.querySelectorAll('.collection-track-row').length === 2), 'Scanned songs rendered');
-  const range = await asynchronous(async path => {
-    const url = window.__TAURI_INTERNALS__.convertFileSrc(path, 'zone-audio');
-    const response = await fetch(url, { headers: { Range: 'bytes=0-43' } });
-    return { status: response.status, contentRange: response.headers.get('Content-Range'), bytes: Array.from(new Uint8Array(await response.arrayBuffer())) };
-  }, paths[0]);
+  const range = await asynchronous(async fixture => {
+    const api = window.__TAURI_INTERNALS__;
+    const token = await api.invoke('music_media_open', { trackId: fixture.id });
+    const url = api.convertFileSrc('music-' + token, 'zone-audio');
+    try {
+      const response = await fetch(url, { headers: { Range: 'bytes=0-43' } });
+      const raw = await fetch(api.convertFileSrc(fixture.path, 'zone-audio'), { headers: { Range: 'bytes=0-43' } });
+      return { status: response.status, rawStatus: raw.status, contentRange: response.headers.get('Content-Range'), bytes: Array.from(new Uint8Array(await response.arrayBuffer())) };
+    } finally { await api.invoke('music_media_close', { token }); }
+  }, { id: scan.tracks.find(t => t.path === paths[0]).id, path: paths[0] });
+  assert.equal(range.rawStatus, 404, 'Old raw music URI is not a registered source');
   assert.equal(range.status, 206);
   assert.equal(range.bytes.length, 44);
   assert.equal(Buffer.from(range.bytes).subarray(0, 4).toString(), 'RIFF');
@@ -361,7 +400,7 @@ try {
   if (assetLifecycle) {
     const { checkMusicAssetLifecycle } = await import('./native/musicAssetLifecycle.mjs');
     outcome.musicAssetLifecycle = await checkMusicAssetLifecycle({ report, dataDirectory, media, child, paths, originalHashes, restored, incompleteAudio,
-      command, script, asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot });
+      command, script, asynchronous, invoke, click, clickText, launch, closeNormally, assertOfflineFixture, until, screenshot });
     outcome.coverage.musicAssetLifecycle = true;
     if (incompleteAudio) outcome.coverage.incompleteAudio = true;
     await record('Real asset lifecycle, source membership, durable user state and explicit clear passed');
@@ -384,7 +423,7 @@ try {
     };
     outcome.musicResources = await checkMusicResources({
       root, report, dataDirectory, script, asynchronous, invoke, click, clickText,
-      launch, closeNormally, until, screenshot, restoreWindow,
+      launch, closeNormally, assertOfflineFixture, until, screenshot, restoreWindow,
     });
     await record('Native music resource checks passed with a generated library and one minute of playback');
   }

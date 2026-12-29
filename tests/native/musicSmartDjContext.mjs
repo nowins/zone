@@ -31,10 +31,10 @@ export async function writeSmartDjWave(path, options = {}) {
 
 export async function checkMusicSmartDjContext(context) {
   const { report, dataDirectory, media, paths, originalHashes, command, script,
-    asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot } = context;
+    asynchronous, invoke, click, clickText, launch, closeNormally, assertOfflineFixture, until, screenshot } = context;
   const result = { ok: false, fixture: { hashes: originalHashes }, cases: [], boundaries: [
     'Actual isolated Release process, WebView2 pointer/click actions, native transport, production scan and independent SQLite reads.',
-    'Only initial scan, ordinary playlist and paused bookmark are seeded with production IPC; radio and all tested playback changes are actual UI actions.',
+    'Only initial scan and playlist use actual IPC; synthetic starting bookmark seeded offline after proven owned process exit. All tested changes are actual UI actions.',
     'Generated RIFF INFO metadata and PCM tones; no real library, network music, system volume or audible-output claim.',
     'No forced RNG, IPC delays or native process crashes; hostile asynchronous ordering is covered by the deterministic production-hook regression.'
   ] };
@@ -65,9 +65,35 @@ export async function checkMusicSmartDjContext(context) {
   await until(()=>script(()=>Boolean(document.querySelector('.quickplay'))&&!document.querySelector('.startup-loading')),'fixture refresh');
   await delay(1100);
   await invoke('music_save_playlists',{playlists:[playlist],removedIds:[]});
-  await invoke('music_save_playback_state',{playback:{activeTrackId:ids.A,queue:[ids.A,ids.B],
-    positionSeconds:1,playHistory:[],shuffle:false,repeat:'off',volume:0.0001,selectedPlaylistId:playlist.id}});
-  await closeNormally();await launch();
+  await closeNormally();await assertOfflineFixture();
+  // A final live UI checkpoint can supersede an earlier seed. Write only
+  // the isolated, synthetic starting bookmark after all its writers exit.
+  const db=new DatabaseSync(join(dataDirectory,'zone.sqlite'));
+  try {
+    db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000; BEGIN IMMEDIATE');
+    const registered=db.prepare('SELECT id,path FROM music_tracks').all();
+    assert.deepEqual(registered.map(r=>r.id).sort(),Object.values(ids).sort());
+    assert.deepEqual(registered.map(r=>r.path).sort(),[...paths].sort());
+    assert.deepEqual(db.prepare('SELECT track_id FROM music_playlist_items WHERE playlist_id=? ORDER BY position').all(playlist.id).map(r=>r.track_id),playlist.trackIds);
+    const now=Date.now();
+    db.exec('DELETE FROM music_queue_items; DELETE FROM music_play_history;');
+    const insert=db.prepare('INSERT INTO music_queue_items(position,track_id,added_at) VALUES(?,?,?)');
+    [ids.A,ids.B].forEach((id,i)=>insert.run(i,id,now));
+    db.prepare(`INSERT INTO music_playback_state(id,active_track_id,position_ms,shuffle,repeat_mode,volume,updated_at)
+      VALUES(1,?,1000,0,'off',0.0001,?) ON CONFLICT(id) DO UPDATE SET active_track_id=excluded.active_track_id,
+      position_ms=1000,shuffle=0,repeat_mode='off',volume=0.0001,updated_at=excluded.updated_at`).run(ids.A,now);
+    if(db.prepare("PRAGMA table_info(music_playback_state)").all().some(r=>r.name==="active_queue_entry_id")){
+      const entry=db.prepare('SELECT entry_id FROM music_queue_items WHERE track_id=?').get(ids.A).entry_id;
+      db.prepare('UPDATE music_playback_state SET active_queue_entry_id=? WHERE id=1').run(entry);
+    }
+    db.prepare(`INSERT INTO app_settings(key,value_json,updated_at) VALUES('music.selected_playlist_id',?,?)
+       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`).run(JSON.stringify(playlist.id),now);
+    const seeded={state:db.prepare('SELECT * FROM music_playback_state WHERE id=1').get(),queue:db.prepare('SELECT track_id FROM music_queue_items ORDER BY position').all().map(r=>r.track_id)};
+    assert.deepEqual(seeded.queue,[ids.A,ids.B]);assert.equal(seeded.state.position_ms,1000);assert.equal(seeded.state.volume,0.0001);
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
+    db.exec('COMMIT');await writeFile(join(report,'smartdj-fixture-initialization.json'),JSON.stringify(seeded,null,2));
+  } catch(error){try{db.exec('ROLLBACK');}catch{} throw error;}finally{db.close();}
+  await launch();
   await until(async()=>{
     const s=await snapshot(),p=await native();
     return s.playlists.some(list=>list.id===playlist.id&&list.trackIds.join()===playlist.trackIds.join()) &&

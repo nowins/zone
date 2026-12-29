@@ -1,6 +1,6 @@
 use crate::{timing::micros, Failure, Result};
 use std::time::Instant;
-use std::{fs::File, io::ErrorKind, path::Path};
+use std::{fs::File, io::{ErrorKind, Seek, SeekFrom}, path::Path};
 use symphonia::core::{
     audio::SampleBuffer,
     codecs::{Decoder, CODEC_TYPE_AAC, CODEC_TYPE_ALAC},
@@ -34,6 +34,12 @@ pub struct Stream {
 impl Stream {
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|_| Failure::Io)?;
+        Self::open_file(file, path)
+    }
+
+    /// Consume the already selected file; never reopen a mutable pathname.
+    pub fn open_file(mut file: File, path: &Path) -> Result<Self> {
+        file.seek(SeekFrom::Start(0)).map_err(|_| Failure::Io)?;
         let metadata = file.metadata().map_err(|_| Failure::Io)?;
         if !metadata.is_file() {
             return Err(Failure::Invalid);
@@ -45,6 +51,9 @@ impl Stream {
                 return Err(Failure::Unsupported);
             }
         }
+        let mut edits = if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) {
+            Some(file.try_clone().map_err(|_| Failure::Io)?)
+        } else { None };
         let reader = symphonia::default::get_probe()
             .format(
                 &hint,
@@ -99,12 +108,16 @@ impl Stream {
             if reader.tracks().len() != 1 || time_base.numer != 1 || time_base.denom != rate {
                 return Err(Failure::Unsupported);
             }
-            presentation = crate::mp4edit::presentation(
-                &mut File::open(path).map_err(|_| Failure::Io)?,
-                metadata.len(),
-                rate,
+            // The duplicated handle may share a file offset with the demuxer.
+            // Save and restore its physical cursor around the edit-list read.
+            let edit_file = edits.as_mut().ok_or(Failure::Io)?;
+            let position = edit_file.stream_position().map_err(|_| Failure::Io)?;
+            let timeline = crate::mp4edit::presentation(
+                edit_file, metadata.len(), rate,
                 params.n_frames.ok_or(Failure::Unsupported)?,
-            )?;
+            );
+            edit_file.seek(SeekFrom::Start(position)).map_err(|_| Failure::Io)?;
+            presentation = timeline?;
             duration = Some((presentation.end - presentation.start) as f64 / rate as f64);
         }
         let mut stream = Self {

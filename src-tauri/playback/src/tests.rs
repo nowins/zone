@@ -228,10 +228,7 @@ fn device_notifications_survive_recreating_the_last_player() {
             .submit(
                 cycle.to_string(),
                 Command::Load {
-                    track: Track {
-                        id: "one".into(),
-                        path: file.0.clone(),
-                    },
+                    track: Track::open("one".into(), file.0.clone()).unwrap(),
                     volume: 0.,
                 },
                 move |state| send.send(state).unwrap(),
@@ -283,10 +280,7 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
                 .unwrap()
         };
         let init = send(Command::Load {
-            track: Track {
-                id: name.into(),
-                path: dir.join(name),
-            },
+            track: Track::open(name.into(), dir.join(name)).unwrap(),
             volume: 0.02,
         });
         assert_eq!(init.position, 0.);
@@ -350,10 +344,7 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
     let key = "vbr";
     let vbr = |command| request(key, command).unwrap().unwrap();
     vbr(Command::Load {
-        track: Track {
-            id: key.into(),
-            path: dir.join("variable.aac"),
-        },
+        track: Track::open(key.into(), dir.join("variable.aac")).unwrap(),
         volume: 0.02,
     });
     assert_eq!(vbr(Command::Seek(24.)).position, 24.);
@@ -378,10 +369,7 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
     }
     let file = wave(1, 9000);
     let load = Command::Load {
-        track: Track {
-            id: "end".into(),
-            path: file.0.clone(),
-        },
+        track: Track::open("end".into(), file.0.clone()).unwrap(),
         volume: 0.001,
     };
     request("end", load).unwrap();
@@ -407,10 +395,7 @@ fn output_tracks_the_device_clock_and_owns_only_one_stream() {
     request(
         "late",
         Command::Load {
-            track: Track {
-                id: "late".into(),
-                path: file.0.clone(),
-            },
+            track: Track::open("late".into(), file.0.clone()).unwrap(),
             volume: 0.,
         },
     )

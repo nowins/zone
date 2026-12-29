@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync } from 'node:fs';
-import { readFile, rename, writeFile } from 'node:fs/promises';
+import { appendFile, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hash, within, writeWave } from './artifactSupport.mjs';
@@ -10,7 +10,7 @@ import { hash, within, writeWave } from './artifactSupport.mjs';
 // production IPC/UI and generated assets. No real library or user profile access.
 export async function checkMusicAssetLifecycle(context) {
   const { report, dataDirectory, media, child, paths, originalHashes, restored, incompleteAudio = false,
-    script, asynchronous, invoke, click, clickText, launch, closeNormally, until, screenshot } = context;
+    script, asynchronous, invoke, click, clickText, launch, closeNormally, assertOfflineFixture, until, screenshot } = context;
   const [pathA, pathB] = paths;
   assert.ok(paths.every(path => within(media, path)) && within(media, child) && within(report, media));
   assert.equal(restored.tracks.length, 2);
@@ -24,7 +24,7 @@ export async function checkMusicAssetLifecycle(context) {
   const pin = { id: `track:${a.id}`, kind: 'track', targetId: a.id, createdAt: 100, size: 'medium', tone: 'cover', live: false };
   const cases = [];
   const result = { fixture: { ids, hashes: originalHashes, lengthsSeconds: [30, 31], initialPosition: 6, initialPlayCount: 8 },
-    cases, ok: false, boundaries: ['Seeded user activity via production persistence IPC (not eight real listens).',
+    cases, ok: false, boundaries: ['Seeded user activity via production persistence IPC (not eight real listens); synthetic bookmark placed offline only after proof of owned process exit.',
       'Directory selection changes use the actual scan command since the current Settings UI does not offer source disable.',
       'No NTFS alias, case-spelling equivalence, symlink/junction behavior, audible-output, or tray-release/reconnect claim.'] };
   const save = () => writeFile(join(report, 'music-asset-lifecycle.json'), JSON.stringify(result, null, 2));
@@ -153,13 +153,43 @@ export async function checkMusicAssetLifecycle(context) {
     await invoke('music_save_playlists', { playlists: [{ ...favorite, trackIds: [a.id] }, { ...list, trackIds: ids }], removedIds: [] });
     await invoke('music_save_home_pins', { pins: [pin] });
     await invoke('music_save_track_activity', { activity: { [a.id]: { addedAt: 100, playCount: 8, completedCount: 5, skipCount: 2, lastPlayedAt: 200 } } });
-    await invoke('music_save_playback_state', { playback: { activeTrackId: a.id, positionSeconds: position, queue: ids,
-      playHistory: [a.id], volume: 0.0001, shuffle: false, repeat: 'off', selectedPlaylistId: list.id } });
-    await closeNormally(); await launch();
+    await closeNormally(); await assertOfflineFixture();
+    const db=new DatabaseSync(join(dataDirectory,'zone.sqlite'));
+    try{
+      db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=2000; BEGIN IMMEDIATE');
+      const registered=db.prepare('SELECT id,path FROM music_tracks').all();
+      assert.ok(registered.every(row=>within(media,row.path)),'only generated fixture tracks in isolated SQLite');
+      assert.ok(registered.some(row=>row.id===a.id&&row.path===pathA));
+      assert.ok(registered.some(row=>row.id===b.id&&row.path===pathB));
+      assert.deepEqual(db.prepare('SELECT track_id FROM music_playlist_items WHERE playlist_id=? ORDER BY position').all(list.id).map(r=>r.track_id),ids);
+      assert.equal(db.prepare('SELECT play_count FROM music_track_stats WHERE track_id=?').get(a.id).play_count,8);
+      assert.ok(db.prepare('SELECT 1 FROM music_home_pins WHERE target_id=?').get(a.id));
+      const now=Date.now();
+      db.exec('DELETE FROM music_queue_items; DELETE FROM music_play_history;');
+      const insert=db.prepare('INSERT INTO music_queue_items(position,track_id,added_at) VALUES(?,?,?)');
+      ids.forEach((id,i)=>insert.run(i,id,now));
+      db.prepare('INSERT INTO music_play_history(position,track_id,played_at) VALUES(0,?,?)').run(a.id,now);
+      db.prepare(`INSERT INTO music_playback_state(id,active_track_id,position_ms,shuffle,repeat_mode,volume,updated_at)
+        VALUES(1,?,?,0,'off',?,?) ON CONFLICT(id) DO UPDATE SET active_track_id=excluded.active_track_id,position_ms=excluded.position_ms,
+        shuffle=0,repeat_mode='off',volume=excluded.volume,updated_at=excluded.updated_at`).run(a.id,Math.round(position*1000),Math.fround(.0001),now);
+      if(db.prepare("PRAGMA table_info(music_playback_state)").all().some(row=>row.name==="active_queue_entry_id")){
+        const entry=db.prepare('SELECT entry_id FROM music_queue_items WHERE track_id=?').get(a.id).entry_id;
+        db.prepare('UPDATE music_playback_state SET active_queue_entry_id=? WHERE id=1').run(entry);
+      }
+      db.prepare(`INSERT INTO app_settings(key,value_json,updated_at) VALUES('music.selected_playlist_id',?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`).run(JSON.stringify(list.id),now);
+      const seeded={state:db.prepare('SELECT * FROM music_playback_state WHERE id=1').get(),queue:db.prepare('SELECT track_id FROM music_queue_items ORDER BY position').all().map(r=>r.track_id),
+        history:db.prepare('SELECT track_id FROM music_play_history ORDER BY position').all().map(r=>r.track_id)};
+      assert.deepEqual(seeded.queue,ids);assert.deepEqual(seeded.history,[a.id]);assert.equal(seeded.state.position_ms,Math.round(position*1000));
+      assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);db.exec('COMMIT');
+      await appendFile(join(report,'asset-fixture-initialization.jsonl'),JSON.stringify(seeded)+'\n');
+    }catch(error){try{db.exec('ROLLBACK');}catch{}throw error;}finally{db.close();}
+    await launch();
     await waitPaused(position, 'Seeded A paused');
   }
   const renamed = join(media, 'Renamed original.wav');
   const shelfB = join(report, 'removed-B.wav');
+  const shelfA = join(report, 'original-A-replacement.wav');
   const partialOld = incompleteAudio ? await readFile(pathA) : null;
   const newcomerPaths = [join(media, 'Incomplete newcomer.wav'), join(media, 'Empty newcomer.wav'), join(media, 'Invalid newcomer.mp3'), join(media, 'Valid newcomer.wav')];
   assert.ok(!existsSync(renamed) && !existsSync(shelfB) && newcomerPaths.every(p => !existsSync(p) && within(media,p)));
@@ -168,11 +198,14 @@ export async function checkMusicAssetLifecycle(context) {
     const before = await capture('baseline'); pausedA(before);
     assert.ok(before.ui.pins.includes(pin.id));
     await rename(pathA, renamed);
-    await manualScan(s => !s.tracks.some(t => t.id === a.id) && s.tracks.some(t => t.path === renamed), 'rename');
-    await quickplay(); await waitAbsent('Missing A released native source');
-    const missing = await capture('rename-missing'); unavailable(missing);
-    assert.equal(rowFor(missing, a.id).missing, 1);
-    assert.ok(!missing.ui.pins.includes(pin.id), 'Unavailable pin is hidden, not deleted');
+    await manualScan(s => s.tracks.some(t => t.id === a.id && t.path === renamed), 'confirmed same-volume rename');
+    await quickplay(); await waitPaused(6, 'A retains its paused original identity');
+    const moved = await capture('rename-same-id'); preserve(moved);
+    assert.equal(rowFor(moved, a.id).missing, 0);
+    assert.equal(rowFor(moved, a.id).path, renamed);
+    assert.equal(moved.native?.id, a.id);
+    assert.ok(moved.ui.pins.includes(pin.id), 'Confirmed move preserves the pin');
+    assert.deepEqual(visibleIds(moved), [...ids].sort());
     assert.equal(hash(await readFile(renamed)), originalHashes[0]);
     await rename(renamed, pathA);
     await manualScan(s => s.tracks.some(t => t.id === a.id && t.path === pathA), 'return-original');
@@ -257,12 +290,16 @@ export async function checkMusicAssetLifecycle(context) {
       const trustedFields = ['title','artist','album','duration_seconds','file_size','file_mtime_ms','added_at','genres_json','raw_tags_json','cover_path'];
       const trustedState = row => trustedFields.map(key => row?.[key]);
       assert.equal(trustedRow.duration_seconds, 30);
+      await assert.rejects(writeFile(pathA, partialOld.subarray(0, 1024)), "Active native source excludes an external writer");
+      assert.equal(hash(await readFile(pathA)), originalHashes[0]);
+      await closeNormally();
       await writeFile(pathA, partialOld.subarray(0, 1024));
       await writeFile(truncatedNew, partialOld.subarray(0, 1024));
       await writeFile(emptyNew, Buffer.alloc(0));
       await writeFile(badNew, 'Invalid non-audio bytes, not an MP3.');
       await rename(validStaged, validNew);
       await rename(pathB, shelfB);
+      await launch();
       try {
         // Wait only on independently expected successful work, not on new
         // unavailable semantics: the OLD binary should reach capture and fail
@@ -305,6 +342,34 @@ export async function checkMusicAssetLifecycle(context) {
       assert.deepEqual(visibleIds(finalRecovery), [...ids].sort());
     }
 
+    // A real different recording may take A's original name. It must not
+    // acquire A's statistics, saved references, compatibility token or decoder.
+    await seed(6);
+    const oldBytes = await readFile(pathA);
+    const oldToken = await invoke('music_media_open', { trackId: a.id });
+    await rename(pathA, shelfA);
+    const changed = Buffer.from(oldBytes);
+    for (let offset = 44; offset + 2 < Math.min(changed.length, 8192); offset += 2) changed.writeInt16LE(7000, offset);
+    assert.notEqual(hash(changed), originalHashes[0]);
+    await writeFile(pathA, changed);
+    await manualScan(s => s.tracks.some(t => t.path === pathA && t.id !== a.id) && !s.tracks.some(t => t.id === a.id), 'same pathname different recording');
+    await quickplay(); await waitAbsent('Historical A cannot open replacement');
+    const newRecording = await capture('replacement-new-id');
+    unavailable(newRecording); assert.equal(rowFor(newRecording, a.id).play_count, 8);
+    const newTrack = newRecording.tracks.find(t => t.path === pathA);
+    assert.ok(newTrack && newTrack.id !== a.id); assert.equal(rowFor(newRecording, newTrack.id).play_count, null);
+    assert.equal(newRecording.db.tracks.filter(t => t.path === pathA).length,2);
+    const stale = await asynchronous(async token => {
+      const api=window.__TAURI_INTERNALS__;
+      const response=await fetch(api.convertFileSrc('music-' + token,'zone-audio'),{headers:{Range:'bytes=0-43'}});
+      return response.status;
+    }, oldToken);
+    assert.equal(stale,404); await assert.rejects(invoke('music_media_open',{trackId:a.id}));
+    await invoke('music_media_close',{token:oldToken});
+    // Restore original fixture bytes before the explicit library clear. No
+    // source transfer is guessed from this intentionally ambiguous return.
+    await rename(pathA,join(report,'replacement-A.wav')); await rename(shelfA,pathA);
+
     await settings(); await click('css selector', '.settings-danger-action');
     assert.ok(await script(() => document.querySelector('[role="dialog"]')?.textContent.includes('确认清空')));
     await click('css selector', '[role="dialog"] button[type="submit"]');
@@ -324,6 +389,10 @@ export async function checkMusicAssetLifecycle(context) {
   } finally {
     if (existsSync(renamed) && !existsSync(pathA)) await rename(renamed, pathA);
     if (existsSync(shelfB) && !existsSync(pathB)) await rename(shelfB, pathB);
+    if (existsSync(shelfA)) {
+      if (existsSync(pathA)) await rename(pathA,join(report, "replacement-A-on-failure.wav"));
+      await rename(shelfA,pathA);
+    }
     if (partialOld && existsSync(pathA) && hash(await readFile(pathA)) !== originalHashes[0]) await writeFile(pathA, partialOld);
     await save();
   }

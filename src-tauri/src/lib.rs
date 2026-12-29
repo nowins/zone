@@ -205,6 +205,9 @@ pub fn run() {
   let initial_window_fitted = std::sync::atomic::AtomicBool::new(false);
   tauri::Builder::default()
     .on_page_load(move |webview, payload| {
+      if webview.label()=="main" && payload.event()==tauri::webview::PageLoadEvent::Started {
+        if let Some(media)=webview.try_state::<music::media_source::MediaLeases>(){media.clear();}
+      }
       #[cfg(windows)]
       if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
         window_mode::disable_external_drops(&webview);
@@ -225,11 +228,16 @@ pub fn run() {
     .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main(app)))
     .plugin(tauri_plugin_opener::init())
     .manage(library::LibraryWatcherState::default())
+    .manage(music::media_source::MediaLeases::default())
     .manage(window_mode::CompactWindowState::default())
     .register_asynchronous_uri_scheme_protocol("zone-audio", |ctx, request, responder| {
-      let cache_dir = ctx.app_handle().path().app_cache_dir().ok().map(|path| path.join("audio-transcodes"));
+      let app=ctx.app_handle();
+      let cache=app.path().app_cache_dir().ok().map(|path|path.join("audio-transcodes"));
+      let music=app.try_state::<music::MusicState>().map(|state|state.inner().clone());
+      let podcasts=app.try_state::<podcast::PodcastState>().map(|state|state.inner().clone());
+      let leases=app.state::<music::media_source::MediaLeases>().inner().clone();
       tauri::async_runtime::spawn_blocking(move || {
-        responder.respond(audio_protocol::serve_audio_protocol_with_cache(request, cache_dir.as_deref()));
+        responder.respond(audio_protocol::serve_registered_audio_protocol(request,cache.as_deref(),music.as_ref(),podcasts.as_ref(),&leases));
       });
     })
     .register_asynchronous_uri_scheme_protocol("zone-podcast-artwork", |_ctx, request, responder| {
@@ -257,6 +265,8 @@ pub fn run() {
       });
     })
     .setup(|app| {
+      let media=app.state::<music::media_source::MediaLeases>().inner().clone();
+      tauri::async_runtime::spawn(async move {let mut ticks=tokio::time::interval(std::time::Duration::from_secs(30));loop{ticks.tick().await;media.prune();}});
       library::init_cover_cache_dir(app.handle());
       let podcast_state = match podcast::PodcastState::initialize(app.handle()) {
         Ok(state) => state,
@@ -319,9 +329,14 @@ pub fn run() {
       library::watch_music_folders,
       music::music_get_library_snapshot,
       music::music_allow_covers,
+      audio_protocol::music_media_open,
+      audio_protocol::music_media_close,
+      audio_protocol::music_media_touch,
       music::music_import_legacy_player_state,
       music::music_scan_library,
       music::music_cancel_scan,
+      music::music_list_identity_conflicts,
+      music::music_resolve_identity_conflict,
       #[cfg(windows)]
       playback::music_transport_load,
       #[cfg(windows)]
@@ -459,6 +474,9 @@ pub fn run() {
     .build(context)
     .expect("error while building Zone")
     .run(|app, event| {
+      if matches!(&event,tauri::RunEvent::WindowEvent { label, event:tauri::WindowEvent::Destroyed, .. } if label=="main") {
+        if let Some(media)=app.try_state::<music::media_source::MediaLeases>(){media.clear();}
+      }
       #[cfg(windows)]
       tray::on_event(app, &event);
       #[cfg(not(windows))]

@@ -67,6 +67,12 @@ export async function checkMusicListenEvidence(context) {
       db.exec('DELETE FROM music_queue_items; DELETE FROM music_play_history;');
       const insert=db.prepare('INSERT INTO music_queue_items(position,track_id,added_at) VALUES(?,?,?)');
       fixtureIds.forEach((id,i)=>insert.run(i,id,now));
+      // Old artifacts had only Track ID. For occurrence-aware builds bind a
+      // unique seed cursor after inserting rows, never pick a duplicate.
+      if (db.prepare("PRAGMA table_info(music_playback_state)").all().some(row=>row.name==="active_queue_entry_id")) {
+        const matches=db.prepare("SELECT entry_id FROM music_queue_items WHERE track_id=?").all(trackId);
+        db.prepare("UPDATE music_playback_state SET active_queue_entry_id=? WHERE id=1").run(matches.length===1?matches[0].entry_id:null);
+      }
       db.exec('COMMIT');
       seeded={state:db.prepare('SELECT active_track_id,position_ms,shuffle,repeat_mode,volume FROM music_playback_state WHERE id=1').get(),
         queue:db.prepare('SELECT track_id FROM music_queue_items ORDER BY position').all().map(r=>r.track_id)};

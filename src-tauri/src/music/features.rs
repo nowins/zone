@@ -485,7 +485,7 @@ fn load_track(connection: &Connection, track_id: &str) -> Result<Track, String> 
       SELECT
         id, path, file_name, title, artist, album, album_artist,
         track_number, disc_number, year, duration_seconds, genres_json,
-        added_at, extension, cover_path
+        added_at, extension, cover_path, file_revision
       FROM music_tracks
       WHERE id = ?1
       ",
@@ -509,6 +509,7 @@ fn load_track(connection: &Connection, track_id: &str) -> Result<Track, String> 
           added_at: row.get::<_, Option<i64>>(12)?.and_then(|value| u64::try_from(value).ok()),
           extension: row.get(13)?,
           cover_path: row.get(14)?,
+          source_revision: row.get(15)?,
         })
       },
     )
@@ -644,6 +645,7 @@ mod tests {
       added_at: Some(1),
       extension: "mp3".to_string(),
       cover_path: None,
+      source_revision: None,
     }
   }
 

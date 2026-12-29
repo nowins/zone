@@ -9,10 +9,10 @@ description = "Standalone playback engine for Zone"
 transport = ["dep:serde", "dep:tokio"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
 symphonia = { version = "0.5", default-features = false, features = ["mp3", "aac", "alac", "flac", "vorbis", "pcm", "wav", "ogg", "isomp4", "mkv"] }
 
 [target.'cfg(windows)'.dependencies]
-serde = { version = "1", features = ["derive"], optional = true }
 tokio = { version = "1", features = ["rt", "sync"], optional = true }
 windows = { version = "0.61.3", features = [
   "Foundation",

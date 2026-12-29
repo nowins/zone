@@ -50,7 +50,7 @@ async function fixture(queue = tracks, { settle = true } = {}) {
   const played = [];
   let props = { track: tracks[0], tracks: queue, queue, isPlaying: true, playbackClock: () => 10,
     progress: 10, duration: 300, shuffle: false, repeat: "off", isFavorite: false, volume: 0.5,
-    onBack: noop, onPlay: track => played.push(track.id), onPlayPause: noop, onToggleFavorite: noop,
+    onBack: noop, onPlay: entry => played.push(entry.trackId), onPlayPause: noop, onToggleFavorite: noop,
     onPrevious: noop, onNext: noop, onSeek: noop, onShuffle: noop, onRepeat: noop, onVolume: noop, onSaveQueueAsPlaylist: noop };
   let source;
   const render = async patch => {
@@ -58,8 +58,9 @@ async function fixture(queue = tracks, { settle = true } = {}) {
     if (source !== props.queue) {
       source = props.queue;
       props.collectionIndex = { trackById: new Map(source.map(item => [item.id, item])) };
-      props.queueIds = source.map(item => item.id);
+      props.queueEntries = source.map((item,index)=>({entryId:item.id+'-'+index,trackId:item.id}));
     }
+    props.activeQueueEntryId=props.queueEntries.find(item=>item.trackId===props.track?.id)?.entryId??null;
     await act(() => root.render(React.createElement(React.StrictMode, null, React.createElement(NowPlayingView, props))));
   };
   const advance = async ms => act(() => {
@@ -167,7 +168,7 @@ test("large playback queues preserve position, focus and cursor-only actions wit
       const calls = [];
       await env.render({ onPlay: (...args) => calls.push(args) });
       await env.event(button(size - 1), "click");
-      assert.equal(calls[0][0], queue[size - 1]);
+      assert.deepEqual(calls[0][0], {entryId:queue[size-1].id+'-'+(size-1),trackId:queue[size-1].id});
       assert.equal(calls[0].length, 1, "queue click sends only the selected item, not a rewritten 100000-item source");
     } finally { await env.close(); }
   }
@@ -230,7 +231,7 @@ test("progress updates reuse long queue elements while handlers keep current pla
     const calls = [];
     iconRenders = 0;
     for (let progress = 20; progress < 25; progress++) await env.render({ progress,
-      onPlay: (...args) => calls.push([progress, args[0].id, args.length]), onPlayPause: () => calls.push([progress, "pause"]) });
+      onPlay: (...args) => calls.push([progress, args[0].trackId, args.length]), onPlayPause: () => calls.push([progress, "pause"]) });
     assert.equal(iconRenders, 0, "the queue is not reconciled for clock ticks or new callback identities");
     await env.event(rows[6], "click");
     assert.deepEqual(calls[0], [24, "6", 1], "a cached row calls the latest cursor-only playback handler");

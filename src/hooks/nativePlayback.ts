@@ -1,9 +1,12 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-import type { RepeatMode } from "../types";
+import type { QueueEntry, RepeatMode } from "../types";
 
 export type NativeProgram = {
-  queue: string[];
+  queueEntries: QueueEntry[];
+  availableTrackIds: string[];
+  activeQueueEntryId: string | null;
+  shuffleEnabled: boolean;
   shuffled: string[] | null;
   repeat: RepeatMode;
   adaptivePrevious: boolean;
@@ -22,6 +25,7 @@ type Continuation = {
 
 export type Status = {
   id: string;
+  activeQueueEntryId?: string | null;
   key: string;
   revision: number;
   sequence?: number;
@@ -34,6 +38,7 @@ export type Status = {
   change?: {
     history: string[];
     shuffled?: string[];
+    shuffleEnabled?: boolean;
     continuing?: Continuation;
     refill?: { session: string; departed: string | null; skip: boolean };
   };
@@ -42,7 +47,8 @@ export type Status = {
 type Attachment = {
   lease: string;
   state: Status;
-  queue: string[];
+  queueEntries: QueueEntry[];
+  shuffleEnabled: boolean;
   repeat: RepeatMode;
   adaptivePrevious: boolean;
 };
@@ -153,6 +159,7 @@ export class NativePlayback {
   readonly lease: string = window.crypto.randomUUID();
   key: string = this.lease;
   managed = false;
+  readonly expectsManaged: boolean;
   fallback = false;
   duration = 0;
   paused = true;
@@ -172,14 +179,18 @@ export class NativePlayback {
 
   constructor(
     public id: string,
+    public entryId: string | null,
     private volume: number,
     previous: NativeRelease | null,
     private callbacks: Callbacks,
     program?: NativeProgram,
     connection?: NativeConnection,
+    beforeLoad?: () => Promise<void>,
   ) {
+    this.expectsManaged = Boolean(program || connection);
     if (connection) {
       const { state, pending, events } = connection;
+      this.entryId = state.activeQueueEntryId ?? null;
       this.lease = connection.lease;
       this.key = state.key;
       this.sequence = state.sequence ?? 0;
@@ -197,6 +208,10 @@ export class NativePlayback {
     if (previous) previous.successor = this;
     this.tail = (previous?.done ?? Promise.resolve()).then(async () => {
       if (this.closed) return;
+      // A dispatched compatibility save must finish before native takes the
+      // occurrence cursor. Managed writes themselves are controller-owned.
+      if (beforeLoad) await beforeLoad();
+      if (this.closed) return;
       const events = new Channel<Status>();
       const pending: Status[] = [];
       events.onmessage = event => pending.push(event);
@@ -205,6 +220,7 @@ export class NativePlayback {
         trackId: id, volume, events, program,
       });
       this.managed = Boolean(state.managed);
+      if (state.activeQueueEntryId !== undefined) this.entryId = state.activeQueueEntryId;
       this.loaded = true;
       if (this.closed) return;
       this.apply(state);
@@ -253,6 +269,7 @@ export class NativePlayback {
     if (this.managed && event.event === "transport") {
       if (event.key !== this.key || event.id !== this.id || event.revision < this.revision) return;
       this.seeking = 0;
+      if (event.activeQueueEntryId !== undefined) this.entryId = event.activeQueueEntryId;
       this.paused = !event.playing;
       this.apply(event);
       this.callbacks.track(event);
@@ -260,9 +277,10 @@ export class NativePlayback {
     }
     if (this.managed && (event.event === "track" || event.event === "fallback")) {
       if (event.key === this.key && event.revision < this.revision) return;
-      const same = event.id === this.id;
+      const same = event.id === this.id && (event.activeQueueEntryId ?? null) === this.entryId;
       this.key = event.key;
       this.id = event.id;
+      this.entryId = event.activeQueueEntryId ?? null;
       this.seeking = 0;
       this.revision = -1;
       this.paused = !event.playing;
@@ -304,7 +322,7 @@ export class NativePlayback {
     const key = this.key;
     const next = this.tail.then(async () => {
       if (this.closed || this.failed || skip?.()) return;
-      if (this.key !== key && action.kind === "seek") return;
+      if (this.key !== key && (action.kind === "seek" || action.kind === "configure")) return;
       return this.command(action);
     });
     this.tail = next.then(() => {}, () => {
@@ -327,6 +345,8 @@ export class NativePlayback {
     }, () => {});
   }
 
+  // A relocation may keep an already checked source object, not a pending or failed load.
+  get hasBoundSource() { return this.loaded && !this.closed && !this.failed && !this.fallback; }
   get currentTime() { return this.position; }
   async releaseView(scene: string) {
     await this.tail;

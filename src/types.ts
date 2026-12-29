@@ -37,9 +37,13 @@ export type MetadataImageAsset = {
   updatedAt: number;
 };
 
+export type QueueEntry = { entryId: string; trackId: string };
+
 export type Track = {
   id: string;
   path: string;
+  // Opaque local media revision from the scanner; not an identity or access grant.
+  sourceRevision?: string | null;
   file_name: string;
   title: string;
   artist: string;
@@ -257,6 +261,7 @@ export type ContextPayload = {
       pins never have to reverse-engineer identity from display strings. */
   targetId?: string;
   playlistId?: string;
+  queueEntryId?: string;
   playlistKind?: "manual" | "smart";
 };
 

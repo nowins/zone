@@ -1,3 +1,4 @@
+import { occurrenceRows, fixtureEntryId } from "./helpers/queueOccurrenceFixture.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -58,7 +59,7 @@ function deferred() { let resolve, reject; const promise = new Promise((yes, no)
 const track = { id: "startup-track", title: "启动恢复的歌曲", artist: "测试艺术家", album: "测试专辑",
   path: "C:/fixture/song.wav", file_name: "song.wav", extension: "wav", cover_path: null, duration_seconds: 120 };
 function snapshot(tracks = [track]) { return { tracks, folders: [], homePins: [], playlists: [], trackActivity: {},
-  playback: { activeTrackId: tracks[0]?.id ?? null, queue: tracks.map(item => item.id), positionSeconds: 42, playHistory: [], volume: 0.6, shuffle: false, repeat: "off" }, hasLibrary: true }; }
+  playback: { activeTrackId: tracks[0]?.id ?? null, queue: tracks.map(item => item.id), queueEntries: occurrenceRows(tracks.map(item=>item.id)), activeQueueEntryId: tracks[0] ? fixtureEntryId(tracks[0].id) : null, shuffleOrder: null, positionSeconds: 42, playHistory: [], volume: 0.6, shuffle: false, repeat: "off" }, hasLibrary: true }; }
 
 function environment(t, overrides = {}) {
   const dom = new JSDOM('<body><div id="root"></div></body>', { url: "http://localhost/", pretendToBeVisual: true });
@@ -76,6 +77,7 @@ function environment(t, overrides = {}) {
   window.zoneTrayBinds = 0;
   const commands = [];
   const calls = [];
+  const mediaLeases=new Set();let mediaSequence=0;
   window.zoneInvoke = async (command, args) => {
     commands.push(command);
     calls.push({ command, args });
@@ -84,6 +86,9 @@ function environment(t, overrides = {}) {
     if (command === "podcast_get_preferences") return {};
     if (command === "music_list_track_features") return {};
     if (command === "music_get_library_snapshot") return snapshot();
+    if (command === "music_media_open") { const token=String(args.trackId)+"-"+(++mediaSequence);mediaLeases.add(token);return token; }
+    if (command === "music_media_touch") return mediaLeases.has(args.token);
+    if (command === "music_media_close") {mediaLeases.delete(args.token);return;}
     return [];
   };
   const frames = new Map(), idles = new Map(); let clockId = 0;
@@ -199,7 +204,9 @@ test("cold startup with missing selected media never writes a destructive snapsh
   const audio = document.querySelector("audio");
   Object.defineProperty(audio, "duration", { value: 120, configurable: true });
   await act(async () => audio.dispatchEvent(new window.Event("loadedmetadata")));
-  assert.equal(audio.getAttribute("src"), `asset://${track.path}`);
+  assert.match(audio.getAttribute("src"), /^asset:\/\/music-startup-track-\d+$/);
+  assert.ok(env.calls.some(c => c.command === "music_media_open" && c.args.trackId === track.id));
+  assert.ok(!env.calls.some(c => c.command === "music_media_open" && c.args.trackId === second.id), "missing selection never opened B");
   assert.equal(audio.currentTime, 42);
   assert.equal(audio.paused, true);
   assert.ok(document.querySelector(`[data-pin-id="track:${track.id}"]`));
@@ -291,16 +298,41 @@ const saveCommands = ["music_save_playlists", "music_save_home_pins", "music_sav
 
 test("one hour of checkpoints only sends the active track and position, even with 100k IDs", async t => {
   const env = environment(t);
-  const state = { ...snapshot().playback, queue: Array.from({ length: 100000 }, (_, i) => String(i)), activeTrackId: "0" };
+  const queue=Array.from({length:100000},(_,i)=>String(i));
+  const state = { ...snapshot().playback, queue, queueEntries:occurrenceRows(queue), activeTrackId:"0", activeQueueEntryId:fixtureEntryId("0") };
   const persist = createMusicPersistence(state, [], []);
-  await persist.playback({ ...state, queue: [...state.queue] });
+  await persist.playback({ ...state, queueEntries: [...state.queueEntries] });
   assert.equal(env.calls.length, 0);
   for (let tick = 1; tick <= 720; tick++) await persist.playback({ ...state, positionSeconds: tick * 5 });
   assert.equal(env.calls.length, 720);
   for (const [i, call] of env.calls.entries()) {
     assert.equal(call.command, "music_save_playback_state");
-    assert.deepEqual(call.args.playback, { activeTrackId: "0", positionSeconds: (i + 1) * 5, positionOnly: true });
+    assert.deepEqual(call.args.playback, { activeTrackId: "0", activeQueueEntryId:fixtureEntryId("0"), positionSeconds: (i + 1) * 5, positionOnly: true });
   }
+});
+
+test("native managed cursor does not write from React and compatibility waits for native retirement", async t => {
+  const release = deferred();
+  const env=environment(t);
+  const state={...snapshot().playback,queue:["two","two"],queueEntries:occurrenceRows(["two","two"]),activeTrackId:"two",activeQueueEntryId:fixtureEntryId("two",1)};
+  const persist=createMusicPersistence(state,[],[],()=>release.promise);
+  const native={...state,nativeManaged:true,activeQueueEntryId:fixtureEntryId("two",2),positionSeconds:17};
+  await persist.playback(native);
+  assert.equal(env.calls.length,0,"React cannot overwrite a native occurrence bookmark");
+  await persist.playback({...native,selectedPlaylistId:"favorites"});
+  assert.deepEqual(env.calls[0].args.playback,{selectedPlaylistId:"favorites"});
+  await persist.playback({...native,selectedPlaylistId:null});
+  assert.deepEqual(env.calls[1].args.playback,{selectedPlaylistId:null});
+  let drained=false;
+  const compatibility={...native,nativeManaged:false,positionSeconds:18,selectedPlaylistId:"favorites"};
+  const pending=persist.playback(compatibility);
+  const drain=persist.playback.drain().then(()=>{drained=true;});
+  await Promise.resolve();await Promise.resolve();
+  assert.equal(env.calls.length,2,"no compatibility save while native final checkpoint remains queued");
+  assert.equal(drained,false,"future native acquisition waits on dispatched compatibility persistence");
+  release.resolve();await pending;await drain;
+  assert.equal(drained,true);assert.equal(env.calls[2].args.playback.activeQueueEntryId,compatibility.activeQueueEntryId);
+  assert.deepEqual(env.calls[2].args.playback.queueEntries,compatibility.queueEntries);
 });
 
 test("an in-flight edit, failed retry and reversion compare against the last committed version", async t => {
@@ -313,7 +345,7 @@ test("an in-flight edit, failed retry and reversion compare against the last com
   const state = snapshot().playback;
   const list = { id: "a", name: "A", trackIds: [] };
   const persist = createMusicPersistence(state, [list, { ...list, id: "b" }], []);
-  const edited = { ...state, queue: ["two", "two"], activeTrackId: "two", playHistory: ["two"] };
+  const edited = { ...state, queue:["two","two"], queueEntries:occurrenceRows(["two","two"]), activeTrackId:"two", activeQueueEntryId:fixtureEntryId("two",2), playHistory:["two"] };
   const first = persist.playback(edited);
   await Promise.resolve();
   const superseded = persist.playback({ ...state, volume: 0.3 });
@@ -323,10 +355,10 @@ test("an in-flight edit, failed retry and reversion compare against the last com
   await assert.rejects(reverted, /database full/);
   await persist.playback(state);
   assert.equal(writes, 3);
-  assert.deepEqual(env.calls[2].args.playback.queue, state.queue);
+  assert.deepEqual(env.calls[2].args.playback.queueEntries, state.queueEntries);
   assert.deepEqual(env.calls[2].args.playback.playHistory, []);
   await persist.playback({ ...state, playHistory: [track.id] });
-  assert.equal("queue" in env.calls.at(-1).args.playback, false);
+  assert.equal("queueEntries" in env.calls.at(-1).args.playback, false);
   await persist.playlists([{ ...list, trackIds: [] }, { ...list, id: "c" }]);
   assert.deepEqual(env.calls.at(-1).args, { playlists: [{ ...list, id: "c" }], removedIds: ["b"] });
   const pins = [{ id: "p", kind: "podcastFeed" }];

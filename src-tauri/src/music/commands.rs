@@ -12,6 +12,25 @@ use tauri::State;
 use crate::library::MusicFolder;
 
 #[tauri::command]
+pub(crate) async fn music_list_identity_conflicts(state:State<'_,MusicState>)->Result<Vec<MusicIdentityConflict>,String>{
+  let state=state.inner().clone();
+  tauri::async_runtime::spawn_blocking(move||list_identity_conflicts(&state)).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn music_resolve_identity_conflict(state:State<'_,MusicState>,media:State<'_,super::media_source::MediaLeases>,track_id:String,token:String,same_recording:bool)->Result<String,String>{
+  let state=state.inner().clone();let media=media.inner().clone();
+  let generation=SCAN_GENERATION.fetch_add(1,Ordering::SeqCst)+1;
+  tauri::async_runtime::spawn_blocking(move||{
+    let _lock=SCAN_LOCK.lock().map_err(|_|"Music scan state unavailable")?;
+    let cancelled=||SCAN_GENERATION.load(Ordering::SeqCst)!=generation;
+    let result=resolve_identity_conflict(&state,&track_id,&token,same_recording,&cancelled)?;
+    if let Ok(db)=open_music_db(&state){media.reconcile(&db);}
+    Ok(result)
+  }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn music_get_library_snapshot(
   state: State<'_, MusicState>,
 ) -> Result<MusicLibrarySnapshot, String> {
@@ -53,12 +72,14 @@ pub(crate) async fn music_scan_library(
   progress: tauri::ipc::Channel<usize>,
   state: State<'_, MusicState>,
   watcher: State<'_, crate::library::LibraryWatcherState>,
+  media: State<'_,super::media_source::MediaLeases>,
   folders: Vec<MusicFolder>,
   changed_paths: Option<Vec<String>>,
   known_revision: Option<i64>,
 ) -> Result<ScanReply, String> {
   watcher.scanning(changed_paths.as_deref());
   let state = state.inner().clone();
+  let media=media.inner().clone();
   let generation = SCAN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
   tauri::async_runtime::spawn_blocking(move || {
     let _lock = SCAN_LOCK.lock().map_err(|_| "曲库扫描暂不可用".to_string())?;
@@ -66,9 +87,12 @@ pub(crate) async fn music_scan_library(
     if cancelled() { return Err("曲库扫描已取消".into()); }
     let report = |count| { let _ = progress.send(count); };
     let Some(paths) = changed_paths else {
-      return scan_and_store_library_controlled(&state, folders, &cancelled, &report).map(ScanReply::Full);
+      let result=scan_and_store_library_controlled(&state, folders, &cancelled, &report)?;
+      if let Ok(db)=open_music_db(&state){media.reconcile(&db);}
+      return Ok(ScanReply::Full(result));
     };
     let result = scan_with_changes(&state, folders, Some(&paths), &cancelled, &report)?;
+    if let Ok(db)=open_music_db(&state){media.reconcile(&db);}
     // A cover's bytes can change without changing the path in the library.
     if known_revision == Some(result.library_revision)
       && !paths.iter().any(|path| crate::library::is_folder_cover(std::path::Path::new(path))) {
@@ -114,12 +138,15 @@ pub(crate) fn music_save_playback_state(
 }
 
 #[tauri::command]
-pub(crate) async fn music_clear_library(state: State<'_, MusicState>) -> Result<(), String> {
+pub(crate) async fn music_clear_library(state: State<'_, MusicState>,media:State<'_,super::media_source::MediaLeases>) -> Result<(), String> {
+  let media=media.inner().clone();
   let state = state.inner().clone();
   SCAN_GENERATION.fetch_add(1, Ordering::SeqCst);
   tauri::async_runtime::spawn_blocking(move || {
     let _lock = SCAN_LOCK.lock().map_err(|_| "曲库扫描暂不可用".to_string())?;
-    clear_library(&state)
+    clear_library(&state)?;
+    media.clear();
+    Ok(())
   }).await.map_err(|error| format!("音乐库清理任务异常结束：{error}"))?
 }
 

@@ -35,14 +35,15 @@ function Harness() {
   const audioEngineRef = useRef<AudioEngineHandle | null>(null);
   const playbackSessionRef = useRef<PlaybackSession | null>(null);
   const [tracks] = useState<Track[]>([]);
-  const [queue, setQueue] = useState<string[]>([]);
+  const [queueEntries, setQueueEntries] = useState<{entryId:string;trackId:string}[]>([]);
+  const [activeQueueEntryId, setActiveQueueEntryId] = useState<string|null>(null);
   const [history, setHistory] = useState<string[]>([]);
   const [activeTrackId, setActiveTrackId] = useState<string | null>(null);
   const [, setActivity] = useState<TrackActivityMap>({});
   const showActionNotice = (message: string) => notices.push(message);
   const domain = usePodcastPlayback({ audioRef, playbackControlsRef, playbackSessionRef, showActionNotice, requestNavigation() {} });
   const controls = usePlaybackControls({ audioRef, audioEngineRef, playbackSessionRef, showActionNotice,
-    tracks, queue, setQueue, playHistory: history, setPlayHistory: setHistory, activeTrackId, setActiveTrackId,
+    tracks, queueEntries, setQueueEntries, activeQueueEntryId, setActiveQueueEntryId, playHistory: history, setPlayHistory: setHistory, activeTrackId, setActiveTrackId,
     setTrackActivity: setActivity, restored: true, podcast: domain.transport });
   playbackControlsRef.current = controls;
   audioEngineRef.current = useAudioEngine({ audioRef, volume: 0, progress: controls.progress,

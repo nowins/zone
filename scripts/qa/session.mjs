@@ -18,29 +18,37 @@ const source = await readFile(join(root, 'src', 'utils', 'playback.ts'), 'utf8')
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
 });
-const { createShuffleOrder, resolvePreviousAction, resolveQueueMove } =
+const { createShuffleOrder, resolvePreviousAction, resolveQueueEntryMove, playableQueueEntries } =
   await import('data:text/javascript;base64,' + Buffer.from(outputText).toString('base64'));
 
 const rows = [];
-for (const queue of [[], ['a'], ['a', 'b'], ['a', 'b', 'c', 'd', 'e'], ['a', 'a', 'b']]) {
-  for (const shuffle of [false, true]) {
-    const initial = shuffle ? createShuffleOrder(queue, 'b', () => 0.25) : queue;
-    for (const current of new Set([...queue, 'missing'])) {
-      for (const repeat of ['off', 'one', 'all']) {
-        for (const reason of ['next', 'previous', 'ended']) {
-          for (const adaptive of [false, true]) {
-            for (const position of [0, 3, 3.001]) {
-              let order = initial;
-              const index = initial.indexOf(current);
-              if (shuffle && repeat === 'all' && reason !== 'previous' && initial.length > 1 && index === initial.length - 1) {
-                order = createShuffleOrder(queue, current, () => 0.75);
+for (const trackIds of [[], ['a'], ['a', 'b'], ['a', 'b', 'c', 'd', 'e'], ['a', 'a', 'b'], ['a', 'b', 'a', 'c']]) {
+  const entries = trackIds.map((trackId, i) => ({ entryId: `entry-${i}`, trackId }));
+  const queue = entries.map(entry => entry.entryId);
+  const allTracks = [...new Set(trackIds)];
+  for (const availableTrackIds of [allTracks, allTracks.filter(id => id !== 'b'), []]) {
+    for (const shuffleEnabled of [false, true]) {
+      const initial = shuffleEnabled ? createShuffleOrder(queue, queue[1] ?? null, () => 0.25) : null;
+      for (const current of [...queue, null, 'missing']) {
+        for (const repeat of ['off', 'one', 'all']) {
+          for (const reason of ['next', 'previous', 'ended']) {
+            for (const adaptive of [false, true]) {
+              for (const position of [0, 3, 3.001]) {
+                let order = initial;
+                let playable = playableQueueEntries(entries, order, availableTrackIds);
+                const index = playable.findIndex(entry => entry.entryId === current);
+                if (shuffleEnabled && repeat === 'all' && reason !== 'previous'
+                    && playable.length > 1 && index === playable.length - 1) {
+                  order = createShuffleOrder(queue, current, () => 0.75);
+                  playable = playableQueueEntries(entries, order, availableTrackIds);
+                }
+                const restart = (reason === 'ended' && repeat === 'one') || (index >= 0 && reason === 'previous'
+                  && resolvePreviousAction(position, adaptive) === 'restart');
+                const step = restart ? { kind: 'restart' }
+                  : resolveQueueEntryMove(playable, current, reason === 'previous' ? -1 : 1, repeat);
+                rows.push({ entries, shuffled: initial, shuffleEnabled, availableTrackIds, current, repeat, reason,
+                  adaptive, position, order: order ?? queue, expected: step.kind === 'move' ? step.entry.entryId : step.kind });
               }
-              const restart = (reason === 'ended' && repeat === 'one') || (queue.length && reason === 'previous'
-                && resolvePreviousAction(position, adaptive) === 'restart');
-              const step = restart ? { kind: 'restart' }
-                : resolveQueueMove(order, current, reason === 'previous' ? -1 : 1, repeat);
-              rows.push({ queue, shuffled: shuffle ? initial : null, current, repeat, reason,
-                adaptive, position, order, expected: step.kind === 'move' ? step.trackId : step.kind });
             }
           }
         }
@@ -50,7 +58,7 @@ for (const queue of [[], ['a'], ['a', 'b'], ['a', 'b', 'c', 'd', 'e'], ['a', 'a'
 }
 await writeFile(traces, JSON.stringify(rows));
 console.log(`Comparing ${rows.length} transport decisions in ${traces}`);
-const run = execFileSync('cargo', ['test', '--locked', '-p', 'zone-player', '--lib', 'replay_compatibility_queue', '--', '--ignored'], {
+const run = execFileSync('cargo', ['test', '--locked', ...(process.argv.includes('--release') ? ['--release'] : []), '-p', 'zone-player', '--lib', 'replay_compatibility_queue', '--', '--ignored'], {
   cwd: join(root, 'src-tauri'), stdio: ['ignore','pipe','inherit'], encoding: 'utf8', windowsHide: true,
   env: { ...process.env, ZONE_SESSION_TRACES: traces },
 });

@@ -197,6 +197,20 @@ impl PodcastState {
     }
   }
 
+  pub(crate) fn registered_local_audio(&self,path:&Path)->bool {
+    if self.ensure_ready().is_err(){return false;}
+    let Some(id)=path.file_stem().and_then(|stem|stem.to_str()) else{return false;};
+    if !network::is_managed_download_path(&self.downloads_dir,id,path){return false;}
+    if !fs::symlink_metadata(path).is_ok_and(|meta|meta.is_file()&&!meta.file_type().is_symlink()){return false;}
+    match (fs::canonicalize(path),fs::canonicalize(&self.downloads_dir)){
+      (Ok(path),Ok(directory)) if path.parent()==Some(directory.as_path())=>{},
+      _=>return false,
+    }
+    open_database(&self.db_path).ok().and_then(|db|db.query_row(
+      "SELECT EXISTS(SELECT 1 FROM podcast_downloads WHERE episode_id=?1 AND local_path=?2 AND state='downloaded')",
+      rusqlite::params![id,path.to_string_lossy().as_ref()],|r|r.get::<_,bool>(0)).ok()).unwrap_or(false)
+  }
+
   pub(crate) fn ensure_ready(&self) -> Result<(), String> {
     if let Some(error) = self.initialization_error.as_deref() {
       Err(format!("播客功能初始化失败：{error}"))

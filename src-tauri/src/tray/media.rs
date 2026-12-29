@@ -32,6 +32,7 @@ pub(super) async fn follow(app: AppHandle, mut events: watch::Receiver<Option<Ba
   let music = app.state::<MusicState>().inner().clone();
   let mut track = None::<SystemMediaTrack>;
   let mut playing = None;
+  let mut available = None;
   let mut checked = None::<String>;
   loop {
     let event = events.borrow_and_update().clone();
@@ -55,7 +56,7 @@ pub(super) async fn follow(app: AppHandle, mut events: watch::Receiver<Option<Ba
     if events.has_changed().is_err() {
       break;
     }
-    let update = (changed || playing != Some(state.playing)).then(|| SystemMediaState {
+    let update = (changed || playing != Some(state.playing) || available != Some(event.available)).then(|| SystemMediaState {
       track: track.clone(),
       is_playing: state.playing,
       can_previous: event.available.0,
@@ -63,6 +64,7 @@ pub(super) async fn follow(app: AppHandle, mut events: watch::Receiver<Option<Ba
       is_favorite: false,
     });
     playing = Some(state.playing);
+    available = Some(event.available);
     let _ = tokio::task::spawn_blocking(move || {
       system_media::update_background(update, state.duration, state.position)
     })

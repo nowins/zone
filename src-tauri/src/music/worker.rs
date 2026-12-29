@@ -14,7 +14,7 @@ use tauri::{AppHandle, Emitter};
 use super::features::{
   analyze_and_store_track_with_pcm, enqueue_due_feature_jobs, feature_status, FEATURE_ANALYZER_VERSION,
 };
-use super::pcm::summarize_pcm_from_path;
+use super::pcm::summarize_pcm_from_file;
 use super::types::MusicState;
 use crate::db::open_zone_database;
 
@@ -179,7 +179,7 @@ fn process_batch(
   let mut statement = connection
     .prepare(
       "
-      SELECT j.track_id, t.path
+      SELECT j.track_id
       FROM music_feature_jobs j
       JOIN music_available_tracks t ON t.id = j.track_id
       WHERE j.status = 'pending'
@@ -190,7 +190,7 @@ fn process_batch(
     .map_err(|error| format!("无法读取分析任务：{error}"))?;
   let jobs = statement
     .query_map(params![limit as i64], |row| {
-      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+      row.get::<_, String>(0)
     })
     .map_err(|error| format!("无法读取分析任务：{error}"))?
     .collect::<Result<Vec<_>, _>>()
@@ -200,7 +200,7 @@ fn process_batch(
   let total = jobs.len();
   let mut processed = 0_usize;
   let mut last_update = std::time::Instant::now();
-  for (track_id, path) in jobs {
+  for track_id in jobs {
     let claimed = connection
       .execute(
         "
@@ -214,7 +214,9 @@ fn process_batch(
       .map_err(|error| format!("无法更新分析任务：{error}"))?;
 
     if claimed == 0 { continue; }
-    let pcm = summarize_pcm_from_path(&path);
+    let source = super::media_source::open_registered_source(connection,&track_id,&||false);
+    let pcm=source.as_ref().ok().and_then(|source|source.file.try_clone().ok()
+      .and_then(|file|summarize_pcm_from_file(file,&source.path.to_string_lossy())));
     // Decode outside SQLite. A concurrent scan can retire this job while we read.
     let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
       .map_err(|error| format!("无法开始保存分析结果：{error}"))?;
@@ -222,12 +224,12 @@ fn process_batch(
     // The audio decode may have overlapped a scan that rejected this file.
     // Do not replace its previously trustworthy feature vector with data
     // derived from interrupted media. A later valid scan can resume the job.
-    let available: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM music_available_tracks WHERE id=?1)",
-      [&track_id], |row| row.get(0)).map_err(|error| format!("无法读取分析曲目状态：{error}"))?;
-    if !available {
-      tx.execute("UPDATE music_feature_jobs SET status='pending' WHERE track_id=?1 AND status='running' AND started_at=?2",
-        params![track_id,now]).map_err(|error| format!("无法保留分析任务：{error}"))?;
-      tx.commit().map_err(|error| format!("无法提交分析任务状态：{error}"))?;
+    if !source.as_ref().is_ok_and(|source|source.still_current(&tx)) {
+      // A stale source cannot replace the existing feature vector. Delay a
+      // retry rather than spin on a changed file before the scanner runs.
+      tx.execute("UPDATE music_feature_jobs SET status='failed',finished_at=?3,last_error='Source changed before analysis completed' WHERE track_id=?1 AND status='running' AND started_at=?2",
+        params![track_id,now,crate::db::unix_millis()]).map_err(|e|e.to_string())?;
+      tx.commit().map_err(|e|e.to_string())?;
       continue;
     }
     match analyze_and_store_track_with_pcm(&tx, &track_id, pcm) {

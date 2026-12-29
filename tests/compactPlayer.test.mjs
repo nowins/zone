@@ -35,7 +35,7 @@ function setup() {
 async function viewFixture(overrides = {}) {
   const env = setup(), calls = [];
   const props = { index: buildCollectionIndex(tracks), playlists: [{ id: "list", name: "我的列表", trackIds: ["3", "1"] }], activity: {},
-    favoriteTrackIds: new Set(["2"]), track: tracks[1], queueIds: ["3", "2", "1"], episode: null, podcastQueue: [], podcastStatus: "idle",
+    favoriteTrackIds: new Set(["2"]), track: tracks[1], activeQueueEntryId:"2-1", queueEntries: ["3", "2", "1"].map((trackId,index)=>({entryId:trackId+"-"+index,trackId})), episode: null, podcastQueue: [], podcastStatus: "idle",
     playbackRate: 1, isPlaying: true, ready: true, progress: 30, duration: 180, volume: 0.5, shuffle: false, repeat: "off" };
   for (const name of ["onPlay", "onPlayQueueTrack", "onPlayTracks", "onToggleFavorite", "onPlayPause", "onPrevious", "onNext", "onSeek", "onVolume", "onShuffle", "onRepeat", "onPlaybackRate", "onToggleSaved", "onPlayEpisode", "onRetryPodcast", "onOpenNormal"])
     props[name] = (...args) => calls.push([name, ...args]);
@@ -63,7 +63,8 @@ test("compact queue preserves source order and favorites do not change playback"
     assert.match(document.querySelector('.compact-track[aria-current="true"]').textContent, /歌曲 2/);
     await click('.compact-track-row:last-child .compact-track');
     assert.equal(env.calls[0][0], "onPlayQueueTrack");
-    assert.equal(env.calls[0][1].id, "1");
+    assert.equal(env.calls[0][1].trackId, "1");
+    assert.equal(env.calls[0][1].entryId, "1-2");
     assert.equal(env.calls[0].length, 2, "choosing a current queue item is not a new source list");
     await click('.compact-track-row:first-child .compact-favorite');
     assert.equal(env.calls[1][0], "onToggleFavorite");

@@ -37,6 +37,7 @@ import {
 import { CoverAccessContext, createCoverAccess } from "./app/coverAccess";
 import { createMusicPersistence } from "./app/musicPersistence";
 import { normalizePlaylists } from "./utils/music";
+import { reconcileQueueEntries, unambiguousEntry } from "./utils/playback";
 import { seedFromTracks } from "./utils/smartDj";
 import { customizeHomePin, homePinStateForPayload, moveHomePin, normalizeHomePins, setHomePinSize, shiftHomePin } from "./utils/homePins";
 import { useSystemMedia } from "./hooks/useSystemMedia";
@@ -62,6 +63,7 @@ import type {
   ContextPayload,
   PodcastFeed,
   PodcastRefreshReport,
+  QueueEntry,
   SmartPlaylist,
   Track,
 } from "./types";
@@ -98,7 +100,9 @@ export default function App() {
   const [activeTrackId, setActiveTrackId] = useState<string | null>(null);
   const [podcastQueueRequest,setPodcastQueueRequest]=useState(0);
   const podcastQueueRequestNonce=useRef(0);
-  const [queue, setQueue] = useState<string[]>([]);
+  const [queueEntries, setQueueEntries] = useState<QueueEntry[]>([]);
+  const [activeQueueEntryId, setActiveQueueEntryId] = useState<string | null>(null);
+  const queue = useMemo(() => queueEntries.map(entry => entry.trackId), [queueEntries]);
   const [playHistory, setPlayHistory] = useState<string[]>([]);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [infoTarget, setInfoTarget] = useState<ContextPayload | null>(null);
@@ -255,6 +259,9 @@ export default function App() {
     activePlayback,
     activePlaybackSourceKey,
     playbackQueueIds,
+    playbackQueueEntries,
+    fullShuffleOrder,
+    restoreQueueOrder,
     canMovePrevious,
     canMoveNext,
     playTrack,
@@ -266,6 +273,7 @@ export default function App() {
     restoreMusicPosition,
     restoreNative,
     finishWindowPlayback,
+    awaitNativeRelease,
     getIsSmartDjActive,
     getMusicPosition,
     dislikeSmartDjTrack,
@@ -297,6 +305,7 @@ export default function App() {
     hasEpisodeStartedOnDevice,
   } = usePlaybackControls({
     persistenceReady: libraryPersistenceReady,
+    beforeNativeLoad: () => musicPersistence.current?.playback.drain() ?? Promise.resolve(),
     subscribeToMusicProgress: compactMode.active,
     audioRef,
     showActionNotice,
@@ -312,8 +321,10 @@ export default function App() {
     }),
     activeTrackId,
     setActiveTrackId,
-    queue,
-    setQueue,
+    queueEntries,
+    setQueueEntries,
+    activeQueueEntryId,
+    setActiveQueueEntryId,
     playHistory,
     setPlayHistory,
     podcast: podcastTransport,
@@ -503,6 +514,9 @@ export default function App() {
           activeTrackId: snapshot.playback.activeTrackId ?? null,
           positionSeconds: snapshot.playback.positionSeconds ?? 0,
           queue: snapshot.playback.queue ?? [],
+          queueEntries: snapshot.playback.queueEntries ?? reconcileQueueEntries([], snapshot.playback.queue ?? []),
+          activeQueueEntryId: snapshot.playback.activeQueueEntryId ?? null,
+          shuffleOrder: snapshot.playback.shuffleOrder ?? null,
           playHistory: snapshot.playback.playHistory ?? [],
           volume: snapshot.playback.volume ?? 0.8,
           shuffle: snapshot.playback.shuffle ?? false,
@@ -511,7 +525,7 @@ export default function App() {
         };
         const live = await reconnectNative();
         if (cancelled) return;
-        musicPersistence.current = createMusicPersistence(playback, playlists, pins);
+        musicPersistence.current = createMusicPersistence(playback, playlists, pins, awaitNativeRelease);
         libraryPersistenceReadyRef.current = true;
         setLibraryPersistenceReady(true);
         setLibraryDegraded(false);
@@ -521,14 +535,15 @@ export default function App() {
         setTracks(snapshot.tracks ?? []);
         if (live) {
           podcastTransport.cancelPodcastSessionRestore();
-          restoreNative(live.source, playback.queue);
+          restoreNative(live.source, playback.queueEntries);
         } else {
           restoreMusicPosition(playback.activeTrackId, playback.positionSeconds);
           setActiveTrackId(playback.activeTrackId);
-          setQueue(playback.queue);
+          setQueueEntries(playback.queueEntries);
+          setActiveQueueEntryId(playback.activeQueueEntryId);
           setPlayHistory(playback.playHistory);
           setVolume(playback.volume);
-          setShuffle(playback.shuffle);
+          restoreQueueOrder(playback.shuffle, playback.shuffleOrder);
           setRepeat(playback.repeat);
         }
         setTrackActivity(snapshot.trackActivity ?? {});
@@ -559,7 +574,9 @@ export default function App() {
             setTracks(state.tracks ?? []);
             restoreMusicPosition(state.activeTrackId ?? null, state.positionSeconds ?? 0);
             setActiveTrackId(state.activeTrackId ?? null);
-            setQueue(state.queue ?? []);
+            const legacyEntries = reconcileQueueEntries([], state.queue ?? []);
+            setQueueEntries(legacyEntries);
+            setActiveQueueEntryId(unambiguousEntry(legacyEntries, state.activeTrackId ?? null));
             setPlayHistory(state.playHistory ?? []);
             activityMigrationRef.current = !state.trackActivity || (
               state.librarySchemaVersion !== LIBRARY_SCHEMA_VERSION
@@ -568,7 +585,7 @@ export default function App() {
             );
             setTrackActivity(state.trackActivity ?? {});
             setVolume(state.volume ?? 0.8);
-            setShuffle(state.shuffle ?? false);
+            restoreQueueOrder(state.shuffle ?? false, null);
             setRepeat(state.repeat ?? "off");
             setPlaylists(normalizePlaylists(state.playlists));
             setSelectedPlaylistId(state.selectedPlaylistId ?? DEFAULT_PLAYLIST_ID);
@@ -593,13 +610,14 @@ export default function App() {
   }, [restoreAttempt]);
 
   function playbackSnapshot() {
-    return { activeTrackId, positionSeconds: getMusicPosition(), queue, playHistory, volume, shuffle, repeat, selectedPlaylistId };
+    return { activeTrackId, activeQueueEntryId, positionSeconds: getMusicPosition(), queue, queueEntries, shuffleOrder: fullShuffleOrder,
+      nativeManaged: Boolean(nativeRef.current?.expectsManaged), playHistory, volume, shuffle, repeat, selectedPlaylistId };
   }
 
   useTrayRelease(() => {
     const source = nativeRef.current;
     const persistence = musicPersistence.current;
-    if (!source?.managed || source.id !== activeTrackId || !isPlaying || !closeToTray ||
+    if (!source?.managed || source.id !== activeTrackId || source.entryId !== activeQueueEntryId || !isPlaying || !closeToTray ||
         !startupReady || !libraryPersistenceReadyRef.current || !persistence || persistenceFailed ||
         libraryDegraded || retryingPersistence || pendingMusicWritesRef.current.size ||
         clearingLibraryRef.current || isScanning || needsMetadataRefresh || activePodcastEpisode ||
@@ -661,7 +679,7 @@ export default function App() {
       window.clearTimeout(timer);
       if (checkpoint !== null) window.clearInterval(checkpoint);
     };
-  }, [restored, libraryPersistenceReady, clearingLibrary, activeTrackId, queue, playHistory, volume, shuffle, repeat, selectedPlaylistId, isPlaying, activePodcastEpisode?.episodeId, positionSource]);
+  }, [restored, libraryPersistenceReady, clearingLibrary, activeTrackId, activeQueueEntryId, queueEntries, fullShuffleOrder, playHistory, volume, shuffle, repeat, selectedPlaylistId, isPlaying, activePodcastEpisode?.episodeId, positionSource]);
 
   useEffect(() => {
     if (!restored || !libraryPersistenceReadyRef.current) return;
@@ -746,8 +764,15 @@ export default function App() {
   function playContextPayload(payload: ContextPayload) {
     const track = payload.kind === "track" ? payload.tracks[0] : null;
     if (track) {
-      if (payload.playlistId === "now") playQueueTrack(track);
-      else playTrack(track, payload.playbackTracks ?? payload.tracks);
+      if (payload.playlistId === "now") {
+        const entry = playbackQueueEntries.find(item => item.entryId === payload.queueEntryId);
+        if (entry) playQueueTrack(entry);
+      } else playTrack(track, payload.playbackTracks ?? payload.tracks);
+      return;
+    }
+    if (payload.kind === "playlist" && payload.playlistId === "now") {
+      const entry = playbackQueueEntries.find(item => item.entryId === payload.queueEntryId);
+      if (entry) playQueueTrack(entry);
       return;
     }
     playTracks(payload.tracks);
@@ -1003,7 +1028,7 @@ export default function App() {
         onNext={() => move(1)}
         onSeek={seek}
         onVolume={setVolume}
-        onShuffle={() => setShuffle((value) => !value)}
+        onShuffle={() => setShuffle(!shuffle)}
         onRepeat={() => setRepeat((value) => (value === "off" ? "all" : value === "all" ? "one" : "off"))}
         onToggleFavorite={toggleFavorite}
         onOpenNowPlaying={openNowPlaying}
@@ -1194,12 +1219,12 @@ export default function App() {
 
       {compactMode.active ? <Suspense fallback={loadingPage}><CompactPlayerView
         index={collectionIndex} playlists={playlists} activity={trackActivity} favoriteTrackIds={favoriteTrackIds}
-        track={activeTrack} queueIds={playbackQueueIds} episode={activePodcastEpisode} podcastQueue={podcastQueue}
+        track={activeTrack} queueEntries={playbackQueueEntries} activeQueueEntryId={activeQueueEntryId} episode={activePodcastEpisode} podcastQueue={podcastQueue}
         podcastStatus={podcastPlaybackStatus} playbackRate={podcastPlaybackRate} playbackRateScope={podcast.podcastPlaybackRateScope} isPlaying={isPlaying}
         ready={restored && podcastSessionHydrated} progress={progress} duration={duration} volume={volume} shuffle={shuffle} repeat={repeat}
         onPlay={playTrack} onPlayQueueTrack={playQueueTrack} onPlayTracks={playTracks} onToggleFavorite={toggleFavoriteTrack} onPlayPause={togglePlay}
         onPrevious={() => move(-1)} onNext={() => { if (activePodcastEpisode) playNextPodcastEpisode(); else move(1); }}
-        onSeek={seek} onVolume={setVolume} onShuffle={() => setShuffle(value => !value)}
+        onSeek={seek} onVolume={setVolume} onShuffle={() => setShuffle(!shuffle)}
         onRepeat={() => setRepeat(value => value === "off" ? "all" : value === "all" ? "one" : "off")}
         onPlaybackRate={setPodcastPlaybackRate} onToggleSaved={() => void toggleActivePodcastSaved()}
         onPlayEpisode={playPodcastQueueEpisodeById} onRetryPodcast={retryPodcastPlayback}
@@ -1253,7 +1278,7 @@ export default function App() {
         {startupReady && page === "collection" && <Suspense fallback={loadingPage}><CollectionView view={view} index={collectionIndex} navigation={collection}
           onTravel={travelCollection} onOpen={openCollectionEntity} searchInputRef={searchInputRef}
           onQuery={setCollectionSearchQuery} onClearSearch={clearCollectionSearch}
-          queueIds={playbackQueueIds} activeTrackId={activeTrackId} onPlay={playTrack} onPlayQueueTrack={playQueueTrack} onPlayTracks={playTracks}
+          queueEntries={playbackQueueEntries} activeQueueEntryId={activeQueueEntryId} activeTrackId={activeTrackId} onPlay={playTrack} onPlayQueueTrack={playQueueTrack} onPlayTracks={playTracks}
           onContextMenu={showContextMenu} playlists={playlists} selectedPlaylistId={selectedPlaylistId}
           onSelectPlaylist={setSelectedPlaylistId} onCreatePlaylist={openCreatePlaylistDialog}
           onEditSmartPlaylist={openSmartPlaylistEditor} onRefreshSmartPlaylist={refreshSmartPlaylist}
@@ -1352,7 +1377,7 @@ export default function App() {
               collectionIndex={collectionIndex}
               track={activeTrack}
               tracks={tracks}
-              queueIds={playbackQueueIds}
+              queueEntries={playbackQueueEntries} activeQueueEntryId={activeQueueEntryId}
               isPlaying={isPlaying}
               playbackClock={() => nativeRef.current?.lyricTime() ?? audioRef.current?.currentTime ?? positionSource.read()}
               progress={positionSource}
@@ -1369,7 +1394,7 @@ export default function App() {
               onPrevious={() => move(-1)}
               onNext={() => move(1)}
               onSeek={seek}
-              onShuffle={() => setShuffle((value) => !value)}
+              onShuffle={() => setShuffle(!shuffle)}
               onRepeat={() => setRepeat((value) => (value === "off" ? "all" : value === "all" ? "one" : "off"))}
               onVolume={setVolume}
               onSaveQueueAsPlaylist={saveQueueAsPlaylist}
@@ -1408,13 +1433,15 @@ export default function App() {
                   // Queue and playlists were cleared atomically. Keep pending edits to
                   // podcast pins and preferences eligible for the next flush.
                   const reset = createMusicPersistence({
-                    activeTrackId: null, positionSeconds: 0, queue: [], playHistory: [],
+                    activeTrackId: null, activeQueueEntryId: null, positionSeconds: 0, queue: [], queueEntries: [], shuffleOrder: null, playHistory: [],
                     volume: 0.8, shuffle: false, repeat: "off", selectedPlaylistId: null,
-                  }, normalizePlaylists(undefined), []);
+                  }, normalizePlaylists(undefined), [], awaitNativeRelease);
                   musicPersistence.current = { ...reset, pins: musicPersistence.current!.pins };
                   setFolders([]);
                   setTracks([]);
-                  setQueue([]);
+                  setQueueEntries([]);
+                  setActiveQueueEntryId(null);
+                  restoreQueueOrder(false, null);
                   setPlayHistory([]);
                   setTrackActivity({});
                   setActiveTrackId(null);
