@@ -28,6 +28,8 @@ export async function checkQuickplayOfflinePins(context) {
       const disabled=el.querySelector('.quick-pin-unavailable');
       return {id:el.dataset.pinId,unavailable:!!disabled,label:disabled?.title??null,
         slot:disabled?.querySelector('.quick-pin-unavailable-number')?.textContent??null,
+        unavailableTitle:disabled?.querySelector('strong')?.textContent??null,
+        unavailableArtist:disabled?.querySelector('small')?.textContent??null,
         tone:el.style.getPropertyValue('--pin-tone'),size:[...el.classList].find(c=>['small','medium','wide','large'].includes(c))};
     }),
     edit:!!document.querySelector('.quick-pins-edit'),editing:document.querySelector('.quick-pins-edit')?.getAttribute('aria-pressed')==='true',
@@ -62,6 +64,9 @@ export async function checkQuickplayOfflinePins(context) {
     },folders);
     assert.ok(Array.isArray(reply.tracks));
     return reply.tracks;
+  }
+  async function waitOfflineLabels(){
+    await until(()=>script(()=>!Array.from(document.querySelectorAll('.quick-pin-unavailable small')).some(el=>el.textContent==='正在读取名称')),'Unavailable pin identity reads settled');
   }
   async function nativeContextMenu(selector){
     await script(value=>document.querySelector(value)?.scrollIntoView({block:'nearest',inline:'center',behavior:'instant'}),selector);
@@ -122,12 +127,18 @@ export async function checkQuickplayOfflinePins(context) {
     const remaining=await scan([available]);
     assert.deepEqual(remaining.map(t=>t.id),[current.id]);
     await reload();
+    await waitOfflineLabels();
     await resizeNativeWindow(context,1180,760);
     state=await ui();out.allUnavailable=state;
     await check('all-twelve-still-visible',state.pins.map(p=>[p.id,p.unavailable]),initial.map(p=>[p.id,true]));
     await check('unique-offline-identities',new Set(state.pins.map(p=>p.label)).size,12);
     await check('unique-visible-slot-numbers',state.pins.map(p=>p.slot),initial.map((_,i)=>String(i+1)));
     await check('offline-album-identity-readable',state.pins.some(p=>p.id==='album:'+unavailableAlbum&&p.label?.includes(unavailableAlbum.replace(/\u0000/g,' · '))),true);
+    const expectedNames=sourceTracks.map(t=>({id:'track:'+t.id,title:t.title,artist:t.artist}));
+    await check('retained-offline-track-titles-and-artists',state.pins.filter(p=>p.id.startsWith('track:')).map(p=>({
+      id:p.id,title:p.unavailableTitle,artist:p.unavailableArtist})),expectedNames);
+    await check('retained-offline-accessible-real-metadata',expectedNames.map(t=>state.pins.some(p=>p.id===t.id&&p.label?.includes(t.title)&&p.label.includes(t.artist))),expectedNames.map(()=>true));
+    await check('retained-track-labels-include-stable-id',state.pins.filter(p=>p.id.startsWith('track:')).every(p=>p.label?.includes(p.id.slice(6))),true);
     await check('edit-available-when-no-pins-resolve',state.edit,true);
     await check('not-misrepresented-as-empty',state.emptyPin,false);
     await persisted('no-availability-induced-delete',initial);
@@ -178,6 +189,8 @@ export async function checkQuickplayOfflinePins(context) {
     await persisted('cold-reopen-preserves-edited-wall',expectedFinal);
     state=await ui();
     await check('cold-reopen-visible-wall',state.pins.map(p=>[p.id,p.unavailable]),expectedFinal.map(p=>[p.id,p.id!==newId]));
+    await waitOfflineLabels();
+    await check('cold-reopen-retained-track-labels',(await ui()).pins.filter(p=>p.id.startsWith('track:')).map(p=>({id:p.id,title:p.unavailableTitle,artist:p.unavailableArtist})),expectedNames.slice(1));
     const returned=await scan(both);
     assert.deepEqual(returned.map(t=>t.id).sort(),ordered.map(t=>t.id).sort());
     await reload();
@@ -231,6 +244,36 @@ export async function checkQuickplayOfflinePins(context) {
     await check('no-listening-history',dbAfter.history,dbBefore.history);
     await check('no-play-sessions',dbAfter.sessions,dbBefore.sessions);
     await check('source-cycling-did-not-delete-track-records',dbAfter.tracks,dbBefore.tracks);
+    // Negative control: one truly absent durable row and one retained source
+    // from the exact same real scanned fixture. This is not a synthetic label.
+    const missingRowId='t-quickplay-no-retained-record';
+    assert.ok(!dbAfter.tracks.some(t=>t.id===missingRowId));
+    const retained=initial[0], unknown={id:'track:'+missingRowId,kind:'track',targetId:missingRowId,createdAt:400,size:'medium',tone:null,live:null};
+    const controlPins=[retained,unknown];
+    await invoke('music_save_home_pins',{pins:controlPins});
+    await scan([available]);await reload();await waitOfflineLabels();
+    const labels=await invoke('music_get_pin_track_labels',{trackIds:[retained.targetId,missingRowId,current.id]});
+    await check('label-query-only-saved-track-identities',labels,[{id:retained.targetId,title:sourceTracks[0].title,artist:sourceTracks[0].artist},
+      {id:missingRowId,title:null,artist:null}]);
+    let bounded=false;try{await invoke('music_get_pin_track_labels',{trackIds:Array(13).fill(retained.targetId)});}catch{bounded=true;}
+    await check('label-query-hard-limit-12',bounded,true);
+    state=await ui();out.unknownControl=state;
+    await check('retained-versus-no-retained-record',state.pins.map(p=>({id:p.id,title:p.unavailableTitle,artist:p.unavailableArtist,unavailable:p.unavailable})),[
+      {id:retained.id,title:sourceTracks[0].title,artist:sourceTracks[0].artist,unavailable:true},
+      {id:unknown.id,title:'未知歌曲',artist:'无保留的曲目记录',unavailable:true}]);
+    await screenshot('retained-vs-unknown');
+    await click('css selector','.quick-pin[data-pin-id='+JSON.stringify(unknown.id)+'] .quick-pin-unavailable');
+    await check('unknown-record-explicitly-selected',(await ui()).selected,unknown.id);
+    await click('css selector','.quick-pin.selected .quick-pin-unpin');
+    await until(async()=>!(await snapshot()).homePins.some(p=>p.id===unknown.id),'Unknown pin singly removed');
+    await persisted('unknown-removal-preserves-real-retained-pin',[retained]);
+    await click('css selector','.quick-pin.selected .quick-pin-unpin');
+    await until(async()=>(await snapshot()).homePins.length===0,'Retained pin singly removed');
+    await persisted('label-negative-control-final-pins',[]);
+    await scan(both);await reload();
+    await check('label-negative-control-no-playback',(await transport())?.playing??false,false);
+    await check('label-negative-control-no-history',dbState().history,dbBefore.history);
+    await check('label-negative-control-no-sessions',dbState().sessions,dbBefore.sessions);
     out.ok=out.cases.every(c=>c.ok);
   }catch(e){out.error=String(e);out.ok=false;}
   finally{await save();}
