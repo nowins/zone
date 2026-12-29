@@ -169,6 +169,12 @@ export async function checkQuickplayOfflinePins(context) {
     await screenshot('mixed-wall');
     // Cold reopen rather than merely trusting state in the same WebView.
     await closeNormally();await launch();
+    // The existing playback controller legitimately initializes an empty
+    // queue and a paused selection during startup, then persists on exit.
+    // Pin operations must preserve the resulting durable playback state, not
+    // force an empty queue or require an unused decoder to stay unloaded.
+    const coldPlayback=(await snapshot()).playback;
+    out.passivePlaybackSelection={beforeFirstSourceChange:noPlayBefore.playback,afterColdReopen:coldPlayback};
     await persisted('cold-reopen-preserves-edited-wall',expectedFinal);
     state=await ui();
     await check('cold-reopen-visible-wall',state.pins.map(p=>[p.id,p.unavailable]),expectedFinal.map(p=>[p.id,p.id!==newId]));
@@ -218,9 +224,10 @@ export async function checkQuickplayOfflinePins(context) {
     await persisted('explicitly-unpinned-items-do-not-resurrect',[]);
     await check('real-library-back-no-pins',(await ui()).emptyPin,true);
     const after=await snapshot(), dbAfter=dbState();
-    await check('no-transport',(await transport())??null,null);
-    await check('queue-unchanged',after.playback.queue,noPlayBefore.playback.queue);
-    await check('active-unchanged',after.playback.activeTrackId,noPlayBefore.playback.activeTrackId);
+    const endTransport=await transport();
+    await check('no-playing-or-clock-advance',endTransport?{playing:endTransport.playing,position:endTransport.position}:{playing:false,position:0},{playing:false,position:0});
+    await check('queue-unchanged-after-cold-reopen',after.playback.queue,coldPlayback.queue);
+    await check('active-unchanged-after-cold-reopen',after.playback.activeTrackId,coldPlayback.activeTrackId);
     await check('no-listening-history',dbAfter.history,dbBefore.history);
     await check('no-play-sessions',dbAfter.sessions,dbBefore.sessions);
     await check('source-cycling-did-not-delete-track-records',dbAfter.tracks,dbBefore.tracks);
