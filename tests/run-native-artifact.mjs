@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:net';
 import { existsSync, createWriteStream } from 'node:fs';
-import { mkdir, readFile, writeFile, stat } from 'node:fs/promises';
-import { join, resolve, dirname } from 'node:path';
+import { mkdir, readFile, writeFile, stat, rename } from 'node:fs/promises';
+import { join, resolve, dirname, basename } from 'node:path';
 import { hash, validateArtifact, verifyShellIsolation, writeWave } from './native/artifactSupport.mjs';
 
 if (process.platform !== 'win32') throw Error('Native artifact smoke requires a Windows desktop and WebView2.');
@@ -17,11 +17,14 @@ const smartDjContext = process.argv.includes('--smartdj-context');
 const identityTransport = process.argv.includes('--identity-transport');
 const identityConfirmation = process.argv.includes('--identity-confirmation');
 const searchJourney = process.argv.includes('--search-journey');
-if (searchJourney && (!process.argv.includes('--search-fixture') || !process.argv.includes('--manifest') ||
+const quickplayOfflineJourney = process.argv.includes('--quickplay-offline-journey');
+const taggedJourney = searchJourney || quickplayOfflineJourney;
+if (searchJourney && quickplayOfflineJourney) throw Error('Run tagged journeys independently.');
+if (taggedJourney && (!process.argv.includes('--search-fixture') || !process.argv.includes('--manifest') ||
   !process.argv.includes('--report') || ['--identity-confirmation','--identity-transport','--listen-evidence',
   '--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio',
   '--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag=>process.argv.includes(flag)))) {
-  throw Error('Search journey requires explicit immutable fixture, artifact, and report; run independently.');
+  throw Error('Tagged journey requires explicit immutable fixture, artifact, and report; run independently.');
 }
 if (identityConfirmation && ['--identity-transport','--listen-evidence','--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Identity confirmation uses a dedicated M4A fixture.');
 if (identityTransport && ['--identity-confirmation','--listen-evidence','--smartdj-context','--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--resources','--faults','--handoff','--journey','--baselines','--mosaic'].some(flag => process.argv.includes(flag))) throw Error('Identity transport uses a dedicated audio fixture.');
@@ -38,7 +41,7 @@ const suppliedManifest = argument('manifest', undefined);
 const manifestPath = suppliedManifest ?? JSON.parse(await readFile(join(root, '.tmp/ci-native/latest.json'), 'utf8')).manifest;
 const { manifest, executable } = await validateArtifact(resolve(manifestPath));
 const report = resolve(argument('report', join(dirname(dirname(executable)), 'smoke')));
-if ((assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || searchJourney) && existsSync(report)) throw Error('This scenario requires a fresh report directory.');
+if ((assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney) && existsSync(report)) throw Error('This scenario requires a fresh report directory.');
 await mkdir(report, { recursive: true });
 const driverPath = resolve(argument('driver', join(root, '.tmp/ci-tools/msedgedriver.exe')));
 if (!existsSync(driverPath)) throw Error('Run scripts/ci/setup-webdriver.ps1 first.');
@@ -59,7 +62,17 @@ const media = join(report, 'media');
 await mkdir(media);
 const child = join(media, 'Child');
 if (assetLifecycle) await mkdir(child);
-const searchFixture=searchJourney?await (await import('./native/musicSearchFixture.mjs')).copySearchFixture(argument('search-fixture'),media):null;
+const primary = quickplayOfflineJourney ? join(media,'primary') : media;
+if (quickplayOfflineJourney) await mkdir(primary);
+const searchFixture=taggedJourney?await (await import('./native/musicSearchFixture.mjs')).copySearchFixture(argument('search-fixture'),primary):null;
+if (quickplayOfflineJourney) {
+  // Split this run's own verified fixture copies into two independent
+  // library sources. The original manifest and its files are never moved.
+  const available = join(media,'available'); await mkdir(available);
+  const from = searchFixture.paths.at(-1), to = join(available, basename(from));
+  assert.equal(dirname(from),primary);
+  await rename(from,to); searchFixture.paths[searchFixture.paths.length-1]=to;
+}
 const paths = searchFixture ? searchFixture.paths : identityConfirmation ? ['Accept new.m4a','Confirm same.m4a'].map(name=>join(media,name)) : identityTransport ? ['Native','Compatible','Successor'].map(name => join(media, name + '.wav')) : listenEvidence ? ['Long','Short','Successor'].map(name => join(media, name + '.wav')) : (queueIntent || smartDjContext) ? [...'ABCDEFGH'].map(name => join(media, name + '.wav')) : [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
 const fixtureWriter = identityConfirmation ? async path=>{
   const bytes=await readFile(join(root,'tests/fixtures/track-identity/Encoded.m4a'));await writeFile(path,bytes);return hash(bytes);
@@ -80,7 +93,7 @@ driver.on('error', error => { driverError = error; });
 let session;
 let mayOwnAssetProcess = false;
 const steps = [];
-const assetDeadline = (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || searchJourney) ? Date.now() + 12 * 60_000 : Infinity;
+const assetDeadline = (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney) ? Date.now() + 12 * 60_000 : Infinity;
 const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.executableSha256, identifier: manifest.identifier,
   startedAt: new Date().toISOString(), ok: false, steps,
   coverage: { core: false, sqliteLock: false, unavailableSource: false, shellIsolation: false },
@@ -89,7 +102,7 @@ const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.exec
 async function record(name, details = {}) { steps.push({ name, at: new Date().toISOString(), ...details }); console.log(name); }
 async function request(method, path, body, timeout = 90000) {
   if (driverError) throw driverError;
-  if (method !== 'DELETE' && (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || searchJourney)) {
+  if (method !== 'DELETE' && (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney)) {
     const remaining = assetDeadline - Date.now();
     if (remaining <= 0) throw Error('Isolated native scenario exceeded its 12-minute deadline.');
     timeout = Math.min(timeout, remaining);
@@ -198,12 +211,21 @@ async function closeNormally() {
 try {
   assert.equal(ownedProcesses().length, 0, 'Refuse an already running artifact.');
   await until(() => request('GET', '/status', undefined, 3000), 'WebDriver ready', 15000);
-  mayOwnAssetProcess = assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || searchJourney; // Only after we proved the executable was not running.
+  mayOwnAssetProcess = assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney; // Only after we proved the executable was not running.
   await launch();
   await record('This build launched with an empty isolated library');
   assert.equal((await invoke('music_get_library_snapshot')).tracks.length, 0);
   await screenshot('01-empty');
-  if (searchJourney) {
+  if (quickplayOfflineJourney) {
+    const {checkQuickplayOfflinePins}=await import('./native/quickplayOfflinePins.mjs');
+    outcome.quickplayOfflineJourney=await checkQuickplayOfflinePins({report,dataDirectory,fixture:searchFixture,
+      invoke,asynchronous,command,script,click,clickText,until,screenshot,launch,closeNormally,ownedProcesses,executable,manifest});
+    await closeNormally();
+    for(let i=0;i<paths.length;i++)assert.equal(hash(await readFile(paths[i])),originalHashes[i],'Original tagged Quickplay fixtures unchanged');
+    outcome.coverage.quickplayOfflineJourney=outcome.quickplayOfflineJourney.ok;
+    assert.ok(outcome.quickplayOfflineJourney.ok,'Real offline Quickplay journey failed; see quickplay-offline-pins.json');
+    await record('Unavailable Quickplay pins remain visible, editable and recoverable');
+  } else if (searchJourney) {
     const {checkMusicLibrarySearch}=await import('./native/musicLibrarySearch.mjs');
     outcome.musicSearchJourney=await checkMusicLibrarySearch({report,dataDirectory,media,fixture:searchFixture,
       invoke,asynchronous,command,script,click,clickText,until,screenshot});

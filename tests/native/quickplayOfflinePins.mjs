@@ -1,0 +1,192 @@
+import assert from 'node:assert/strict';
+import { writeFile } from 'node:fs/promises';
+import { join, dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { resizeNativeWindow } from './surfaceHandoff.mjs';
+
+/** Full native Quickplay lifecycle with real scanned local metadata and a
+ * deliberately seeded saved pin wall. No audio playback or external content. */
+export async function checkQuickplayOfflinePins(context) {
+  const {report,dataDirectory,fixture,invoke,asynchronous,command,script,click,until,screenshot,closeNormally,launch}=context;
+  const out={format:'ZoneNativeQuickplayOfflinePinsV1',ok:false,cases:[],
+    fixtureManifestSha256:fixture.manifestSha256,
+    boundaries:['Real backend scanning, source enable/disable, SQLite pin fixture, native Quickplay controls, cold reopen.',
+      'Fixture seeds 12 saved identities derived from the real scan; no production media, external network, or audio playback.',
+      'Legacy opaque track IDs have no saved display names; unavailable labels show the actual identity and slot, not guessed metadata.']};
+  const save=()=>writeFile(join(report,'quickplay-offline-pins.json'),JSON.stringify(out,null,2));
+  async function check(name,actual,expected) {
+    const row={name,actual,expected,ok:false};out.cases.push(row);
+    try{assert.deepEqual(actual,expected);row.ok=true;}catch(e){row.error=String(e);}
+    await save();
+  }
+  const snapshot=()=>invoke('music_get_library_snapshot');
+  const transport=()=>invoke('music_transport_status');
+  const ready=()=>until(()=>script(()=>Boolean(document.querySelector('.quickplay'))&&!document.querySelector('.startup-loading')),'Real Quickplay startup');
+  const reload=async()=>{await command('POST','/refresh',{});await ready();};
+  const ui=()=>script(()=>({
+    pins:[...document.querySelectorAll('.quick-pin')].map(el=>{
+      const disabled=el.querySelector('.quick-pin-unavailable');
+      return {id:el.dataset.pinId,unavailable:!!disabled,label:disabled?.title??null,
+        slot:disabled?.querySelector('.quick-pin-unavailable-number')?.textContent??null,
+        tone:el.style.getPropertyValue('--pin-tone'),size:[...el.classList].find(c=>['small','medium','wide','large'].includes(c))};
+    }),
+    edit:!!document.querySelector('.quick-pins-edit'),editing:document.querySelector('.quick-pins-edit')?.getAttribute('aria-pressed')==='true',
+    emptyPin:!!document.querySelector('.quick-pins-empty'),emptyQuickplay:!!document.querySelector('.quickplay-empty-content'),
+    selected:document.querySelector('.quick-pin.selected')?.dataset.pinId??null,
+    viewport:[innerWidth,innerHeight,devicePixelRatio],
+  }));
+  const pinsOf=list=>list.map(p=>({id:p.id,kind:p.kind,targetId:p.targetId,createdAt:p.createdAt,
+    size:p.size??null,tone:p.tone??null,live:p.live??null}));
+  function dbState(){
+    const db=new DatabaseSync(join(dataDirectory,'zone.sqlite'),{readOnly:true});
+    try{db.exec('PRAGMA busy_timeout=2000');
+      return {
+        pins:db.prepare('SELECT id,kind,target_id,position,created_at,size,tone,live FROM music_home_pins ORDER BY position').all(),
+        history:db.prepare('SELECT COUNT(*) AS n FROM music_play_history').get().n,
+        sessions:db.prepare('SELECT COUNT(*) AS n FROM music_play_sessions').get().n,
+        tracks:db.prepare('SELECT id,title,artist,album,missing FROM music_tracks ORDER BY id').all()
+      };
+    }finally{db.close();}
+  }
+  async function persisted(label,expected){
+    const actual=pinsOf((await snapshot()).homePins);
+    await check(label,actual,expected);
+    const db= dbState();
+    await check(label+'-sqlite',db.pins.map(p=>[p.id,p.position,p.created_at,p.size,p.tone,p.live]),expected.map((p,i)=>[p.id,i,p.createdAt,p.size,p.tone,p.live===null?null:Number(p.live)]));
+  }
+  async function scan(folders){
+    const reply=await asynchronous(async folders=>{
+      const api=window.__TAURI_INTERNALS__,progress=api.transformCallback(()=>{});
+      try{return await api.invoke('music_scan_library',{folders,progress:'__CHANNEL__:'+progress});}
+      finally{api.unregisterCallback(progress);}
+    },folders);
+    assert.ok(Array.isArray(reply.tracks));
+    return reply.tracks;
+  }
+  async function pinAvailableAlbum(){
+    await script(()=>document.querySelector('.quick-recent .quick-album')?.scrollIntoView({block:'nearest',inline:'center',behavior:'instant'}));
+    const element=await command('POST','/element',{using:'css selector',value:'.quick-recent .quick-album'});
+    // Native WebDriver pointer context action, followed by actual context menu button.
+    try {
+      await command('POST','/actions',{actions:[{type:'pointer',id:'quickplay-mouse',parameters:{pointerType:'mouse'},actions:[
+        {type:'pointerMove',duration:0,origin:element,x:0,y:0},{type:'pointerDown',button:2},{type:'pointerUp',button:2}
+      ]}]});
+    }finally {await command('DELETE','/actions').catch(()=>{});}
+    await click('xpath','//button[@role="menuitem"][normalize-space(.)="固定到 quickplay"]');
+  }
+  const primary={path:dirname(fixture.paths[0]),name:'Synthetic temporarily disabled'};
+  const available={path:dirname(fixture.paths.at(-1)),name:'Synthetic available'};
+  const both=[primary,available];
+  try{
+    assert.equal((await snapshot()).tracks.length,0);
+    const providers=await invoke('metadata_list_providers');
+    await script(values=>{
+      localStorage.setItem('zone-metadata-providers-v1',JSON.stringify(values));
+      localStorage.setItem('zone-lyrics-providers-v1',JSON.stringify(
+        ['amll-ttml-db','qq','netease','lrclib'].map((id,i)=>({id,enabled:false,priority:(i+1)*10,timeoutMs:10000}))));
+    },Object.fromEntries(providers.map(p=>[p.id,false])));
+    await reload();
+    const tracks=await scan(both);
+    assert.equal(tracks.length,fixture.paths.length);
+    const ordered=fixture.paths.map((path,i)=>{
+      const track=tracks.find(t=>t.path===path);
+      assert.ok(track,'Actual fixture scan path absent: '+path);
+      const {title,artist,album}=fixture.manifest.tracks[i];
+      assert.deepEqual([track.title,track.artist,track.album],[title,artist,album]);
+      return track;
+    });
+    await check('real-tagged-scan',ordered.map(t=>[t.title,t.artist,t.album]),fixture.manifest.tracks.map(t=>[t.title,t.artist,t.album]));
+    const sourceTracks=ordered.slice(0,-1), current=ordered.at(-1);
+    const initial=pinsOf([
+      ...sourceTracks.map((t,i)=>({id:'track:'+t.id,kind:'track',targetId:t.id,createdAt:100+i,
+        size:['medium','small','wide','large','small','medium'][i],tone:'teal',live:false})),
+      ...sourceTracks.map((t,i)=>({id:'artist:'+t.artist,kind:'artist',targetId:t.artist,createdAt:200+i,
+        size:['wide','medium','small','wide','medium','small'][i],tone:'blue',live:false}))
+    ]);
+    assert.equal(initial.length,12);assert.equal(new Set(initial.map(p=>p.id)).size,12);
+    await invoke('music_save_home_pins',{pins:initial});
+    await reload();
+    await persisted('seeded-twelve-real-entities',initial);
+    let state=await ui();
+    await check('initial-all-visible',state.pins.map(p=>[p.id,p.unavailable]),initial.map(p=>[p.id,false]));
+    out.initial=state;
+    const noPlayBefore = await snapshot(), dbBefore=dbState();
+    // Native source disable is an actual persisted backend operation, not
+    // a mocked missing-entity state. A seventh song remains available.
+    const remaining=await scan([available]);
+    assert.deepEqual(remaining.map(t=>t.id),[current.id]);
+    await reload();
+    await resizeNativeWindow(context,1180,760);
+    state=await ui();out.allUnavailable=state;
+    await check('all-twelve-still-visible',state.pins.map(p=>[p.id,p.unavailable]),initial.map(p=>[p.id,true]));
+    await check('unique-offline-identities',new Set(state.pins.map(p=>p.label)).size,12);
+    await check('unique-visible-slot-numbers',state.pins.map(p=>p.slot),initial.map((_,i)=>String(i+1)));
+    await check('edit-available-when-no-pins-resolve',state.edit,true);
+    await check('not-misrepresented-as-empty',state.emptyPin,false);
+    await persisted('no-availability-induced-delete',initial);
+    await screenshot('offline-wall-normal');
+    await resizeNativeWindow(context,920,620);
+    await screenshot('offline-wall-minimum');
+    await resizeNativeWindow(context,1180,760);
+    await pinAvailableAlbum();
+    await until(()=>script(()=>document.querySelector('.action-toast')?.textContent.includes('最多固定 12')),'full board capacity notice');
+    await check('full-board-does-not-overfill',(await snapshot()).homePins.length,12);
+    // Old product lacks this control. Keep collecting durable state and real
+    // recovery evidence; mark the missing user action as a failed check.
+    const chosen=initial[0], selector='.quick-pin[data-pin-id='+JSON.stringify(chosen.id)+'] .quick-pin-unavailable';
+    const found=await script(selector=>!!document.querySelector(selector),selector);
+    if(found){
+      await click('css selector',selector);
+      await until(()=>script(()=>document.querySelector('.quick-pins-edit')?.getAttribute('aria-pressed')==='true'),'Offline click enters edit');
+    }
+    await check('offline-item-enters-existing-editor',(await ui()).selected,chosen.id);
+    if(found) {
+      await screenshot('offline-remove-selected');
+      await click('css selector','.quick-pin.selected .quick-pin-unpin');
+      await until(async()=>!(await snapshot()).homePins.some(p=>p.id===chosen.id),'Specific pin removed and persisted');
+    }
+    const afterRemoval=initial.slice(1);
+    await persisted('only-chosen-pin-removed',afterRemoval);
+    if((await ui()).editing)await click('css selector','.quick-pins-edit');
+    await pinAvailableAlbum();
+    const albumKey=current.album.trim().toLocaleLowerCase()+'\u0000'+(current.album_artist||current.artist).trim().toLocaleLowerCase();
+    const newId='album:'+albumKey;
+    if(found)await until(async()=>(await snapshot()).homePins.some(p=>p.id===newId),'New pin persisted');
+    const finalPins=pinsOf((await snapshot()).homePins);
+    const created=finalPins.find(p=>p.id===newId);
+    const expectedFinal=[...afterRemoval,{id:newId,kind:'album',targetId:albumKey,createdAt:created?.createdAt??-1,size:null,tone:null,live:null}];
+    await persisted('slot-reused-by-actual-context-menu',expectedFinal);
+    state=await ui();out.mixed=state;
+    await check('mixed-wall-available-and-unavailable',state.pins.map(p=>[p.id,p.unavailable]),expectedFinal.map(p=>[p.id,p.id!==newId]));
+    await screenshot('mixed-wall');
+    // Cold reopen rather than merely trusting state in the same WebView.
+    await closeNormally();await launch();
+    await persisted('cold-reopen-preserves-edited-wall',expectedFinal);
+    state=await ui();
+    await check('cold-reopen-visible-wall',state.pins.map(p=>[p.id,p.unavailable]),expectedFinal.map(p=>[p.id,p.id!==newId]));
+    const returned=await scan(both);
+    assert.deepEqual(returned.map(t=>t.id).sort(),ordered.map(t=>t.id).sort());
+    await reload();
+    state=await ui();out.returned=state;
+    await check('real-source-reenabled-no-identity-reset',state.pins.map(p=>[p.id,p.unavailable]),expectedFinal.map(p=>[p.id,false]));
+    await check('returned-size-and-order',state.pins.map(p=>[p.id,p.size]),expectedFinal.map(p=>[p.id,p.size??'medium']));
+    await persisted('source-reenabled-preserves-all-config',expectedFinal);
+    await screenshot('source-reenabled');
+    const none=await scan([]);assert.deepEqual(none,[]);
+    await reload();state=await ui();out.noLibrary=state;
+    await check('no-enabled-source-still-editable',state.pins.map(p=>[p.id,p.unavailable]),expectedFinal.map(p=>[p.id,true]));
+    await check('not-false-empty-library',state.emptyQuickplay,false);
+    await persisted('all-disabled-preserves-edited-wall',expectedFinal);
+    await screenshot('no-enabled-source');
+    const after=await snapshot(), dbAfter=dbState();
+    await check('no-transport',(await transport())??null,null);
+    await check('queue-unchanged',after.playback.queue,noPlayBefore.playback.queue);
+    await check('active-unchanged',after.playback.activeTrackId,noPlayBefore.playback.activeTrackId);
+    await check('no-listening-history',dbAfter.history,dbBefore.history);
+    await check('no-play-sessions',dbAfter.sessions,dbBefore.sessions);
+    await check('disabled-sources-did-not-delete-track-records',dbAfter.tracks,dbBefore.tracks);
+    out.ok=out.cases.every(c=>c.ok);
+  }catch(e){out.error=String(e);out.ok=false;}
+  finally{await save();}
+  return out;
+}
