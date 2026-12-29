@@ -59,7 +59,7 @@ export async function checkConcurrentLoads(asynchronous, ids, report) {
 // Called only after the artifact runner verified a fresh, isolated CI identity.
 export async function checkMusicResources({
   root, report, dataDirectory, script, asynchronous, invoke, click, clickText,
-  launch, closeNormally, assertOfflineFixture, until, screenshot, restoreWindow,
+  launch, closeNormally, assertOfflineFixture, until, screenshot, captureWindow, restoreWindow,
 }) {
   const folder = join(report, "music-workload");
   const album = join(folder, "album");
@@ -357,9 +357,11 @@ export async function checkMusicResources({
     await invoke("plugin:window|set_focus", { label: "main" });
     await visible(true);
   };
+  const windowBeforeMinimize = await captureWindow();
   await css('.window-controls button[title="最小化"]');
   await visible(false);
-  restoreWindow();
+  metrics.windowRestore = await restoreWindow(windowBeforeMinimize);
+  await save();
   await visible(true);
   await invoke("plugin:window|hide", { label: "main" });
   await visible(false);

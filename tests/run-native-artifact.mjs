@@ -410,20 +410,35 @@ try {
   outcome.coverage.core = true;
   if (process.argv.includes('--resources')) {
     const { checkMusicResources } = await import('./native/musicResources.mjs');
-    const restoreWindow = () => {
+    const windowControl = (action, captured) => {
       const pids = ownedProcesses();
       assert.equal(pids.length, 1);
-      const restored = spawnSync('powershell.exe', ['-NoProfile', '-Command', `
-        Add-Type -Name Restore -Namespace CI -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindowAsync(System.IntPtr hwnd, int cmd);'
-        $p = Get-Process -Id ${pids[0]}
-        if ($p.Path -ne $env:ZONE_CI_TEST_APP) { throw 'Expected the isolated executable' }
-        if (![CI.Restore]::ShowWindowAsync($p.MainWindowHandle, 9)) { throw 'Restore failed' }
-      `], { windowsHide: true, timeout: 15000, env: { ...process.env, ZONE_CI_TEST_APP: executable } });
-      assert.equal(restored.status, 0, String(restored.stderr));
+      if (captured) assert.equal(pids[0], captured.pid, 'Isolated window PID changed');
+      const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+        join(root, 'tests/native/restoreOwnedWindow.ps1'), '-Action', action,
+        '-RootPid', String(pids[0]), '-ExpectedExecutable', executable, '-Identifier', manifest.identifier];
+      if (captured) args.push('-Handle', captured.handle, '-StartTicks', captured.startTicks);
+      const checked = spawnSync('powershell.exe', args, { windowsHide: true, encoding: 'utf8', timeout: 15000 });
+      assert.equal(checked.status, 0, String(checked.stderr));
+      return JSON.parse(checked.stdout.replace(/^\uFEFF/, ''));
+    };
+    const captureWindow = async () => {
+      const captured = windowControl('Capture');
+      await writeFile(join(report, 'owned-window-capture.json'), JSON.stringify(captured, null, 2));
+      return captured;
+    };
+    const restoreWindow = async captured => {
+      const restored = windowControl('Restore', captured);
+      await writeFile(join(report, 'owned-window-restore.json'), JSON.stringify(restored, null, 2));
+      assert.equal(restored.handle, captured.handle);
+      assert.equal(restored.before.iconic, true);
+      assert.equal(restored.after.iconic, false);
+      assert.equal(restored.after.visible, true);
+      return restored;
     };
     outcome.musicResources = await checkMusicResources({
       root, report, dataDirectory, script, asynchronous, invoke, click, clickText,
-      launch, closeNormally, assertOfflineFixture, until, screenshot, restoreWindow,
+      launch, closeNormally, assertOfflineFixture, until, screenshot, captureWindow, restoreWindow,
     });
     await record('Native music resource checks passed with a generated library and one minute of playback');
   }
