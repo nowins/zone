@@ -63,15 +63,18 @@ export async function checkQuickplayOfflinePins(context) {
     assert.ok(Array.isArray(reply.tracks));
     return reply.tracks;
   }
-  async function pinAvailableAlbum(){
-    await script(()=>document.querySelector('.quick-recent .quick-album')?.scrollIntoView({block:'nearest',inline:'center',behavior:'instant'}));
-    const element=await command('POST','/element',{using:'css selector',value:'.quick-recent .quick-album'});
+  async function nativeContextMenu(selector){
+    await script(value=>document.querySelector(value)?.scrollIntoView({block:'nearest',inline:'center',behavior:'instant'}),selector);
+    const element=await command('POST','/element',{using:'css selector',value:selector});
     // Native WebDriver pointer context action, followed by actual context menu button.
     try {
       await command('POST','/actions',{actions:[{type:'pointer',id:'quickplay-mouse',parameters:{pointerType:'mouse'},actions:[
         {type:'pointerMove',duration:0,origin:element,x:0,y:0},{type:'pointerDown',button:2},{type:'pointerUp',button:2}
       ]}]});
     }finally {await command('DELETE','/actions').catch(()=>{});}
+  }
+  async function pinAvailableAlbum(){
+    await nativeContextMenu('.quick-recent .quick-album');
     await click('xpath','//button[@role="menuitem"][normalize-space(.)="固定到 quickplay"]');
   }
   const primary={path:dirname(fixture.paths[0]),name:'Synthetic temporarily disabled'};
@@ -97,11 +100,14 @@ export async function checkQuickplayOfflinePins(context) {
     });
     await check('real-tagged-scan',ordered.map(t=>[t.title,t.artist,t.album]),fixture.manifest.tracks.map(t=>[t.title,t.artist,t.album]));
     const sourceTracks=ordered.slice(0,-1), current=ordered.at(-1);
+    const albumId=t=>t.album.trim().toLocaleLowerCase()+'\u0000'+(t.album_artist||t.artist).trim().toLocaleLowerCase();
+    const unavailableAlbum=albumId(sourceTracks.at(-1));
     const initial=pinsOf([
       ...sourceTracks.map((t,i)=>({id:'track:'+t.id,kind:'track',targetId:t.id,createdAt:100+i,
         size:['medium','small','wide','large','small','medium'][i],tone:'teal',live:false})),
-      ...sourceTracks.map((t,i)=>({id:'artist:'+t.artist,kind:'artist',targetId:t.artist,createdAt:200+i,
-        size:['wide','medium','small','wide','medium','small'][i],tone:'blue',live:false}))
+      ...sourceTracks.slice(0,-1).map((t,i)=>({id:'artist:'+t.artist,kind:'artist',targetId:t.artist,createdAt:200+i,
+        size:['wide','medium','small','wide','medium'][i],tone:'blue',live:false})),
+      {id:'album:'+unavailableAlbum,kind:'album',targetId:unavailableAlbum,createdAt:300,size:'medium',tone:'orange',live:false}
     ]);
     assert.equal(initial.length,12);assert.equal(new Set(initial.map(p=>p.id)).size,12);
     await invoke('music_save_home_pins',{pins:initial});
@@ -121,6 +127,7 @@ export async function checkQuickplayOfflinePins(context) {
     await check('all-twelve-still-visible',state.pins.map(p=>[p.id,p.unavailable]),initial.map(p=>[p.id,true]));
     await check('unique-offline-identities',new Set(state.pins.map(p=>p.label)).size,12);
     await check('unique-visible-slot-numbers',state.pins.map(p=>p.slot),initial.map((_,i)=>String(i+1)));
+    await check('offline-album-identity-readable',state.pins.some(p=>p.id==='album:'+unavailableAlbum&&p.label?.includes(unavailableAlbum.replace(/\u0000/g,' · '))),true);
     await check('edit-available-when-no-pins-resolve',state.edit,true);
     await check('not-misrepresented-as-empty',state.emptyPin,false);
     await persisted('no-availability-induced-delete',initial);
@@ -149,12 +156,13 @@ export async function checkQuickplayOfflinePins(context) {
     await persisted('only-chosen-pin-removed',afterRemoval);
     if((await ui()).editing)await click('css selector','.quick-pins-edit');
     await pinAvailableAlbum();
-    const albumKey=current.album.trim().toLocaleLowerCase()+'\u0000'+(current.album_artist||current.artist).trim().toLocaleLowerCase();
+    const albumKey=albumId(current);
     const newId='album:'+albumKey;
     if(found)await until(async()=>(await snapshot()).homePins.some(p=>p.id===newId),'New pin persisted');
     const finalPins=pinsOf((await snapshot()).homePins);
     const created=finalPins.find(p=>p.id===newId);
-    const expectedFinal=[...afterRemoval,{id:newId,kind:'album',targetId:albumKey,createdAt:created?.createdAt??-1,size:null,tone:null,live:null}];
+    await check('actual-new-pin-created',Boolean(created&&created.createdAt>0),true);
+    const expectedFinal=[...afterRemoval,{id:newId,kind:'album',targetId:albumKey,createdAt:created?.createdAt??null,size:null,tone:null,live:null}];
     await persisted('slot-reused-by-actual-context-menu',expectedFinal);
     state=await ui();out.mixed=state;
     await check('mixed-wall-available-and-unavailable',state.pins.map(p=>[p.id,p.unavailable]),expectedFinal.map(p=>[p.id,p.id!==newId]));
@@ -172,19 +180,49 @@ export async function checkQuickplayOfflinePins(context) {
     await check('returned-size-and-order',state.pins.map(p=>[p.id,p.size]),expectedFinal.map(p=>[p.id,p.size??'medium']));
     await persisted('source-reenabled-preserves-all-config',expectedFinal);
     await screenshot('source-reenabled');
+    const restored=initial[1];
+    await nativeContextMenu('.quick-pin[data-pin-id='+JSON.stringify(restored.id)+']');
+    await check('real-restored-item-context-menu',await script(()=>({
+      unpin:[...document.querySelectorAll('.context-menu [role="menuitem"]')].some(n=>n.textContent.trim()==='从 quickplay 取消固定'),
+      play:[...document.querySelectorAll('.context-menu [role="menuitem"]')].some(n=>n.textContent.trim()==='播放'&&!n.disabled)})),{unpin:true,play:true});
+    // Close the menu without ever playing or changing the restored media.
+    await command('POST','/actions',{actions:[{type:'key',id:'quickplay-key',actions:[{type:'keyDown',value:'\uE00C'},{type:'keyUp',value:'\uE00C'}]}]});
+    await command('DELETE','/actions').catch(()=>{});
     const none=await scan([]);assert.deepEqual(none,[]);
     await reload();state=await ui();out.noLibrary=state;
     await check('no-enabled-source-still-editable',state.pins.map(p=>[p.id,p.unavailable]),expectedFinal.map(p=>[p.id,true]));
     await check('not-false-empty-library',state.emptyQuickplay,false);
     await persisted('all-disabled-preserves-edited-wall',expectedFinal);
     await screenshot('no-enabled-source');
+    const removed=[];
+    if(state.edit){
+      // Exercise all remaining explicit single-item removals, including the
+      // last item that transitions the completely unavailable library to empty.
+      await click('css selector','.quick-pins-edit');
+      for(let i=0;i<expectedFinal.length;i++){
+        const id=(await ui()).selected;
+        assert.ok(id,'Expected one selected unavailable item');
+        if(i===expectedFinal.length-1)await screenshot('last-offline-pin-edit');
+        await click('css selector','.quick-pin.selected .quick-pin-unpin');
+        await until(async()=>!(await snapshot()).homePins.some(p=>p.id===id),'Single unavailable pin persisted as removed');
+        removed.push(id);
+      }
+    }
+    await check('all-explicit-removals-including-last',removed,expectedFinal.map(p=>p.id));
+    await persisted('last-removal-is-real-empty-state',[]);
+    await check('empty-library-after-last-removal',(await ui()).emptyQuickplay,true);
+    await screenshot('after-last-offline-pin');
+    const restoredAgain=await scan(both);assert.deepEqual(restoredAgain.map(t=>t.id).sort(),ordered.map(t=>t.id).sort());
+    await reload();
+    await persisted('explicitly-unpinned-items-do-not-resurrect',[]);
+    await check('real-library-back-no-pins',(await ui()).emptyPin,true);
     const after=await snapshot(), dbAfter=dbState();
     await check('no-transport',(await transport())??null,null);
     await check('queue-unchanged',after.playback.queue,noPlayBefore.playback.queue);
     await check('active-unchanged',after.playback.activeTrackId,noPlayBefore.playback.activeTrackId);
     await check('no-listening-history',dbAfter.history,dbBefore.history);
     await check('no-play-sessions',dbAfter.sessions,dbBefore.sessions);
-    await check('disabled-sources-did-not-delete-track-records',dbAfter.tracks,dbBefore.tracks);
+    await check('source-cycling-did-not-delete-track-records',dbAfter.tracks,dbBefore.tracks);
     out.ok=out.cases.every(c=>c.ok);
   }catch(e){out.error=String(e);out.ok=false;}
   finally{await save();}
