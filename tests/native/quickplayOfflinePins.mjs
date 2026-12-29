@@ -182,6 +182,7 @@ export async function checkQuickplayOfflinePins(context) {
     await screenshot('source-reenabled');
     const restored=initial[1];
     await nativeContextMenu('.quick-pin[data-pin-id='+JSON.stringify(restored.id)+']');
+    await until(()=>script(()=>Boolean(document.querySelector('.context-menu'))),'Actual restored pin context menu visible');
     await check('real-restored-item-context-menu',await script(()=>({
       unpin:[...document.querySelectorAll('.context-menu [role="menuitem"]')].some(n=>n.textContent.trim()==='从 quickplay 取消固定'),
       play:[...document.querySelectorAll('.context-menu [role="menuitem"]')].some(n=>n.textContent.trim()==='播放'&&!n.disabled)})),{unpin:true,play:true});
