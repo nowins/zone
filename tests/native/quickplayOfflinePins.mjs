@@ -255,7 +255,7 @@ export async function checkQuickplayOfflinePins(context) {
     const labels=await invoke('music_get_pin_track_labels',{trackIds:[retained.targetId,missingRowId,current.id]});
     await check('label-query-only-saved-track-identities',labels,[{id:retained.targetId,title:sourceTracks[0].title,artist:sourceTracks[0].artist},
       {id:missingRowId,title:null,artist:null}]);
-    let bounded=false;try{await invoke('music_get_pin_track_labels',{trackIds:Array(13).fill(retained.targetId)});}catch{bounded=true;}
+    let bounded=false;try{await invoke('music_get_pin_track_labels',{trackIds:Array(13).fill(retained.targetId)});}catch(error){bounded=String(error).includes('最多 12 项');}
     await check('label-query-hard-limit-12',bounded,true);
     state=await ui();out.unknownControl=state;
     await check('retained-versus-no-retained-record',state.pins.map(p=>({id:p.id,title:p.unavailableTitle,artist:p.unavailableArtist,unavailable:p.unavailable})),[

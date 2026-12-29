@@ -69,3 +69,20 @@ test("a pending response from a previous outage cannot be reused after a real av
   await act(async()=>env.requests[1].resolve([{id:"a",title:"current",artist:"current"}]));
   assert.equal(env.labels().get("a").title,"current");
 });
+
+test("an explicit unpin invalidates its outstanding label read before the debounced save completes",async t=>{
+  const env=setup(t), a=pin("a"),b=pin("b"),empty=new Map();
+  await env.render(true,[a,b],empty,'["a","b"]');
+  assert.deepEqual(env.requests[0].ids,["a","b"]);
+  // The persisted authorization still contains a, but current pins don't.
+  await env.render(true,[b],empty,'["a","b"]');
+  assert.deepEqual(env.requests[1].ids,["b"]);
+  await act(async()=>env.requests[0].resolve([{id:"a",title:"removed",artist:"old"},{id:"b",title:"stale",artist:"old"}]));
+  assert.equal(env.labels().has("a"),false);
+  assert.equal(env.labels().has("b"),false);
+  await act(async()=>env.requests[1].resolve([{id:"b",title:"retained",artist:"actual"}]));
+  await env.render(true,[b],empty,'["b"]');
+  assert.equal(env.requests.length,2,"save completion must not re-fetch unchanged current request");
+  assert.equal(env.labels().has("a"),false);
+  assert.equal(env.labels().get("b").title,"retained");
+});
