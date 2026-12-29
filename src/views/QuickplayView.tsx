@@ -23,6 +23,7 @@ import type {
   ArtistGroup,
   ContextPayload,
   HomePin,
+  PinTrackLabel,
   HomePinSize,
   HomePinCustomization,
   Playlist,
@@ -32,12 +33,20 @@ import type {
   ViewMode,
 } from "../types";
 
-function unavailablePin(pin: HomePin): ResolvedPin {
+const EMPTY_PIN_LABELS: ReadonlyMap<string, PinTrackLabel> = new Map();
+
+function unavailablePin(pin: HomePin, labels: ReadonlyMap<string, PinTrackLabel>, loading: boolean): ResolvedPin {
   // Older pins persist identity and appearance, not the old display name.
   // Album keys contain a separator; show its two parts instead of inventing
   // metadata for an entity that isn't in the current library.
+  const record = pin.kind === "track" ? labels.get(pin.targetId) : undefined;
+  const recorded = record && (record.title !== null || record.artist !== null);
+  const title = pin.kind !== "track" ? pin.targetId.replace(/\u0000/g, " · ")
+    : recorded ? record.title?.trim() || "未命名歌曲" : record ? "未知歌曲" : "歌曲";
+  const subtitle = pin.kind !== "track" ? "" : recorded ? record.artist?.trim() || ""
+    : record ? "无保留的曲目记录" : loading ? "正在读取名称" : "名称暂未读取";
   return {
-    pin, title: pin.targetId.replace(/\u0000/g, " · "), subtitle: "暂不可用",
+    pin, title, subtitle,
     tracks: [], artPaths: [], payload: null, size: homePinSize(pin),
     isSmart: false, liveLine: "", unavailable: true,
   };
@@ -70,6 +79,8 @@ export function QuickplayView({
   activity,
   favoriteTrackIds,
   homePins,
+  trackPinLabels = EMPTY_PIN_LABELS,
+  trackPinLabelsLoading = false,
   onPlay,
   onPlayTracks,
   onResumePlayback,
@@ -98,6 +109,8 @@ export function QuickplayView({
   activity: TrackActivityMap;
   favoriteTrackIds: ReadonlySet<string>;
   homePins: HomePin[];
+  trackPinLabels?: ReadonlyMap<string, PinTrackLabel>;
+  trackPinLabelsLoading?: boolean;
   onPlay: (track: Track, sourceTracks?: Track[]) => void;
   onPlayTracks: (tracks: Track[]) => void;
   onResumePlayback: () => void;
@@ -184,7 +197,7 @@ export function QuickplayView({
     return homePins.flatMap<ResolvedPin>((pin) => {
       if (pin.kind === "track") {
         const track = trackMap.get(pin.targetId);
-        if (!track) return [unavailablePin(pin)];
+        if (!track) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
         const payload: ContextPayload = {
           kind: "track",
           title: track.title,
@@ -207,7 +220,7 @@ export function QuickplayView({
 
       if (pin.kind === "album") {
         const album = albumMap.get(pin.targetId);
-        if (!album) return [unavailablePin(pin)];
+        if (!album) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
         const payload: ContextPayload = {
           kind: "album",
           title: album.album,
@@ -230,7 +243,7 @@ export function QuickplayView({
 
       if (pin.kind === "artist") {
         const artist = artistMap.get(pin.targetId);
-        if (!artist) return [unavailablePin(pin)];
+        if (!artist) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
         const payload: ContextPayload = {
           kind: "artist",
           title: artist.artist,
@@ -252,7 +265,7 @@ export function QuickplayView({
 
       if (pin.kind === "podcastFeed") {
         const feed = podcastFeedMap.get(pin.targetId);
-        if (!feed) return [unavailablePin(pin)];
+        if (!feed) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
         const updatedDays = feed.latestEpisodeAt
           ? Math.floor((Date.now() - feed.latestEpisodeAt) / 86_400_000)
           : null;
@@ -284,7 +297,7 @@ export function QuickplayView({
       }
 
       const playlist = playlistMap.get(pin.targetId);
-      if (!playlist) return [unavailablePin(pin)];
+      if (!playlist) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
       const result = resolvePlaylistTracks(playlist, tracks, { favoriteTrackIds, activity });
       const smart = isSmartPlaylist(playlist);
       const payload: ContextPayload = {
@@ -311,7 +324,7 @@ export function QuickplayView({
         liveLine: liveLineFor(result.tracks, result.tracks.length, "歌单"),
       }];
     });
-  }, [activity, albums, artists, favoriteTrackIds, homePins, playlists, podcastFeeds, tracks]);
+  }, [activity, albums, artists, favoriteTrackIds, homePins, playlists, podcastFeeds, tracks, trackPinLabels, trackPinLabelsLoading]);
   const empty = tracks.length === 0 && homePins.length === 0;
   const sections = useMemo(() => [
     "pins",

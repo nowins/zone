@@ -119,6 +119,13 @@ pub(crate) struct HomePinRecord {
   pub tone: Option<String>,
 }
 
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct PinTrackLabel {
+  pub id: String,
+  pub title: Option<String>,
+  pub artist: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PlaylistRecord {

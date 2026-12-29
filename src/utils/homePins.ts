@@ -14,6 +14,10 @@ export function homePinId(kind: HomePinKind, targetId: string) {
   return `${kind}:${targetId}`;
 }
 
+export function trackPinIdsKey(pins: readonly HomePin[]) {
+  return JSON.stringify(pins.filter(pin => pin.kind === "track").map(pin => pin.targetId).sort());
+}
+
 /** Size ladder for quickplay tiles, smallest to largest. */
 export const HOME_PIN_SIZES = ["small", "medium", "wide", "large"] as const satisfies readonly HomePinSize[];
 export const HOME_PIN_TONES = {

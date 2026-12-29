@@ -186,6 +186,34 @@ test("a feed read failure never removes a saved podcast tile", async t => {
   assert.ok(!env.commands.includes("music_save_home_pins"));
 });
 
+test("unavailable fixed songs read actual durable titles and authors, distinguishing a truly absent record", async t => {
+  const current={...track,id:"available-song",title:"当前歌曲"};
+  const missing="t-previously-scanned", unknown="t-no-retained-record";
+  const pins=[{kind:"track",targetId:missing,createdAt:1},{kind:"track",targetId:unknown,createdAt:2},
+    {kind:"track",targetId:current.id,createdAt:3}];
+  const env=environment(t,{
+    music_get_library_snapshot:()=>({...snapshot([current]),homePins:pins}),
+    music_get_pin_track_labels:({trackIds})=>{
+      assert.deepEqual(trackIds,[unknown,missing].sort());
+      return [{id:missing,title:"真实离线曲名",artist:"真实离线作者"},{id:unknown,title:null,artist:null}];
+    },
+  });
+  await env.mount();
+  const requests=env.calls.filter(c=>c.command==="music_get_pin_track_labels");
+  assert.deepEqual(requests.map(c=>c.args.trackIds),[[unknown,missing].sort()],"only current unavailable track pin IDs and no available track request");
+  const button=id=>document.querySelector('[data-pin-id="track:'+id+'"] .quick-pin-unavailable');
+  assert.ok(button(missing).textContent.includes("真实离线曲名"));
+  assert.ok(button(missing).textContent.includes("真实离线作者"));
+  assert.ok(button(missing).title.includes(missing),"full raw identity remains available for troubleshooting");
+  assert.ok(button(unknown).textContent.includes("未知歌曲"));
+  assert.ok(button(unknown).title.includes(unknown));
+  assert.equal(button(current.id),null);
+  assert.ok(!env.calls.some(c=>c.command==="music_media_open"&&[missing,unknown].includes(c.args.trackId)),"missing labels cannot open media");
+  await settleSaves();
+  assert.equal(env.calls.filter(c=>c.command==="music_get_pin_track_labels").length,1);
+  assert.ok(!env.commands.includes("music_save_home_pins"),"read projections must not write stored pin identities");
+});
+
 test("cold startup with missing selected media never writes a destructive snapshot and restores it when available", async t => {
   const second = { ...track, id: "second", title: "Second", path: "C:/fixture/second.wav" };
   const record = { ...snapshot([second]), homePins: [{ kind: "track", targetId: track.id, createdAt: 1 }],

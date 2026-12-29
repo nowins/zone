@@ -31,6 +31,7 @@ import { migrateLegacyState } from "./utils/legacyMigration";
 import {
   musicClearLibrary,
   musicGetLibrarySnapshot,
+  musicGetPinTrackLabels,
   musicImportLegacyPlayerState,
   type MusicPlaySessionEndResult,
 } from "./app/musicLibraryApi";
@@ -39,7 +40,8 @@ import { createMusicPersistence } from "./app/musicPersistence";
 import { normalizePlaylists } from "./utils/music";
 import { reconcileQueueEntries, unambiguousEntry } from "./utils/playback";
 import { seedFromTracks } from "./utils/smartDj";
-import { customizeHomePin, homePinStateForPayload, moveHomePin, normalizeHomePins, setHomePinSize, shiftHomePin } from "./utils/homePins";
+import { customizeHomePin, homePinStateForPayload, moveHomePin, normalizeHomePins, setHomePinSize, shiftHomePin, trackPinIdsKey } from "./utils/homePins";
+import { useQuickplayPinLabels } from "./hooks/useQuickplayPinLabels";
 import { useSystemMedia } from "./hooks/useSystemMedia";
 import { reconnectNative } from "./hooks/nativePlayback";
 import { useTrayRelease } from "./hooks/useTrayRelease";
@@ -396,6 +398,12 @@ export default function App() {
     setSmartPlaylistDialog,
   });
 
+  // Only a completed persisted pin identity may request its retained label.
+  // The marker follows the existing writer and does not store metadata.
+  const [committedTrackPinIdsKey, setCommittedTrackPinIdsKey] = useState("[]");
+  const quickplayPinLabels = useQuickplayPinLabels(startupReady && libraryPersistenceReady && page === "quickplay" && !compactMode.active,
+    homePins, collectionIndex.trackById, committedTrackPinIdsKey, musicGetPinTrackLabels);
+
   const [podcastPinFeeds, setPodcastPinFeeds] = useState<PodcastFeed[]>([]);
   const podcastPinRead = useRef(0);
   const libraryPersistenceReadyRef = useRef(false);
@@ -555,6 +563,7 @@ export default function App() {
           audioEngineRef.current?.beatCache.restore(live.source.state.id, beat);
         }
         setHomePins(pins);
+        setCommittedTrackPinIdsKey(trackPinIdsKey(pins));
         setNeedsMetadataRefresh(false);
       } catch (error) {
         if (cancelled) return;
@@ -699,7 +708,9 @@ export default function App() {
     if (!restored || !libraryPersistenceReadyRef.current) return;
     const timer = window.setTimeout(() => {
       if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
-      void trackMusicWrite(musicPersistence.current!.pins(homePins)).catch((error) => {
+      void trackMusicWrite(musicPersistence.current!.pins(homePins)).then(() => {
+        setCommittedTrackPinIdsKey(trackPinIdsKey(homePins));
+      }).catch((error) => {
         setPersistenceFailed(true);
         recordDiagnostic({ domain: "library", event: "save_home_pins", outcome: "error" });
         if (import.meta.env.DEV) console.warn("[library] save home pins failed", error);
@@ -1122,6 +1133,7 @@ export default function App() {
       trackMusicWrite(persistence.playback(playbackSnapshot())),
     ]);
     const failed = results.some(result => result.status === "rejected");
+    if (results[1].status === "fulfilled") setCommittedTrackPinIdsKey(trackPinIdsKey(homePins));
     setPersistenceFailed(failed);
     setRetryingPersistence(false);
     recordDiagnostic({ domain: "library", event: "save_retry", outcome: failed ? "error" : "ok" });
@@ -1253,6 +1265,8 @@ export default function App() {
             activity={trackActivity}
             favoriteTrackIds={favoriteTrackIds}
             homePins={homePins}
+            trackPinLabels={quickplayPinLabels.labels}
+            trackPinLabelsLoading={quickplayPinLabels.loading}
             onPlay={playTrack}
             onPlayTracks={playTracks}
             onOpenNowPlaying={openNowPlaying}
@@ -1443,6 +1457,7 @@ export default function App() {
                   setTrackActivity({});
                   setActiveTrackId(null);
                   setHomePins(current => current.filter(pin => pin.kind === "podcastFeed"));
+                  setCommittedTrackPinIdsKey("[]");
                   setPlaylists(normalizePlaylists(undefined));
                   setSelectedPlaylistId(DEFAULT_PLAYLIST_ID);
                   setScanNote("");

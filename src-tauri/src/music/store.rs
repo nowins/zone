@@ -694,6 +694,30 @@ fn list_home_pins(connection: &Connection) -> Result<Vec<HomePinRecord>, String>
   Ok(pins)
 }
 
+// Display-only projection for a saved track pin, not an available media
+// source. A missing durable track row is distinct from an unauthorized pin.
+pub(crate) fn read_pin_track_labels(state: &MusicState, track_ids: &[String]) -> Result<Vec<PinTrackLabel>, String> {
+  if track_ids.len() > 12 { return Err("固定曲目名称查询最多 12 项".into()); }
+  if track_ids.is_empty() { return Ok(vec![]); }
+  let connection = open_music_db(state)?;
+  let mut statement = connection.prepare(
+    "SELECT p.target_id,t.title,t.artist FROM music_home_pins p
+     LEFT JOIN music_tracks t ON t.id=p.target_id
+     WHERE p.kind='track' AND p.target_id=?1"
+  ).map_err(|error| format!("无法准备固定曲目名称查询：{error}"))?;
+  let mut labels = Vec::new();
+  let mut seen = HashSet::new();
+  for id in track_ids {
+    if !seen.insert(id.as_str()) { continue; }
+    if let Some(label) = statement.query_row([id], |row| Ok(PinTrackLabel {
+      id: row.get(0)?, title: row.get(1)?, artist: row.get(2)?,
+    })).optional().map_err(|error| format!("无法读取固定曲目名称：{error}"))? {
+      labels.push(label);
+    }
+  }
+  Ok(labels)
+}
+
 fn list_track_activity(
   connection: &Connection,
 ) -> Result<HashMap<String, TrackActivityRecord>, String> {
@@ -1838,6 +1862,36 @@ mod tests {
 
   fn fixture_ids(tracks:&[Track])->(String,String){
     (tracks.iter().find(|t|t.file_name=="A.wav").unwrap().id.clone(),tracks.iter().find(|t|t.file_name=="B.wav").unwrap().id.clone())
+  }
+  #[test]
+  fn pin_track_labels_use_retained_local_rows_and_require_saved_pins() {
+    let (state, _root, parent, child) = source_consistency_fixture("offline-pin-labels");
+    let scan = |folders| scan_and_store_library_controlled(&state, folders, &|| false, &|_| {}).unwrap();
+    let tracks = scan(vec![parent.clone(), child.clone()]).tracks;
+    let (a,b) = fixture_ids(&tracks);
+    let source = tracks.iter().find(|track| track.id == a).unwrap();
+    let unknown = "t-no-retained-record".to_string();
+    save_home_pins(&state, serde_json::from_value(serde_json::json!([
+      {"id":format!("track:{a}"),"kind":"track","targetId":a,"createdAt":1},
+      {"id":format!("track:{unknown}"),"kind":"track","targetId":unknown,"createdAt":2}
+    ])).unwrap()).unwrap();
+    scan(vec![child.clone()]);
+    let before = load_library_snapshot(&state).unwrap();
+    assert!(!before.tracks.iter().any(|track| track.id == a));
+    let requested = [a.clone(), b.clone(), unknown.clone(), a.clone()];
+    let expected = vec![PinTrackLabel { id:a.clone(), title:Some(source.title.clone()), artist:Some(source.artist.clone()) },
+      PinTrackLabel { id:unknown.clone(), title:None, artist:None }];
+    assert_eq!(read_pin_track_labels(&state,&requested).unwrap(), expected);
+    assert!(read_pin_track_labels(&state,&vec![a.clone();13]).is_err());
+    assert_eq!(serde_json::to_value(&load_library_snapshot(&state).unwrap()).unwrap(),serde_json::to_value(&before).unwrap());
+    // A physically missing file also retains its trusted metadata, without
+    // making the file available or creating a replacement pin identity.
+    fs::remove_file(&source.path).unwrap();
+    scan(vec![parent, child]);
+    assert!(!load_library_snapshot(&state).unwrap().tracks.iter().any(|track| track.id == a));
+    assert_eq!(read_pin_track_labels(&state,&requested).unwrap(),expected);
+    save_home_pins(&state,vec![]).unwrap();
+    assert!(read_pin_track_labels(&state,&requested).unwrap().is_empty());
   }
   #[test]
   fn source_consistency_overlapping_roots_read_once_and_restart_same_tracks() {

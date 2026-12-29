@@ -2,6 +2,7 @@ import { Channel } from "@tauri-apps/api/core";
 import { invoke } from "./viewRequests.js";
 import type {
   HomePin,
+  PinTrackLabel,
   MusicFolder,
   Playlist,
   QueueEntry,
@@ -94,6 +95,10 @@ export function musicGetLibrarySnapshot() {
   const result = openingSnapshot;
   openingSnapshot = undefined;
   return result ?? readLibrarySnapshot();
+}
+
+export function musicGetPinTrackLabels(trackIds: string[]) {
+  return invoke<PinTrackLabel[]>("music_get_pin_track_labels", { trackIds });
 }
 
 export async function musicImportLegacyPlayerState(legacy: LegacyPlayerStateV1) {

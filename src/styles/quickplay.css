@@ -253,15 +253,18 @@
   cursor: pointer;
 }
 .quick-pin-unavailable span,
-.quick-pin-unavailable strong {
+.quick-pin-unavailable strong,
+.quick-pin-unavailable small {
   min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
 }
 .quick-pin-unavailable span { color: rgba(255,255,255,0.75); font-size: var(--type-caption); }
 .quick-pin-unavailable strong { font-size: var(--type-body); font-weight: var(--weight-body); }
+.quick-pin-unavailable small { font-size: var(--type-caption); color: rgba(255,255,255,0.75); }
 .quick-pin-unavailable:disabled { opacity: 1; }
 .quick-pin-unavailable .quick-pin-unavailable-number { position: absolute; left: 6px; top: 4px; }
 .quick-pin.small .quick-pin-unavailable { padding: 3px; gap: 0; }
-.quick-pin.small .quick-pin-unavailable strong { display: none; }
+.quick-pin.small .quick-pin-unavailable strong,
+.quick-pin.small .quick-pin-unavailable small { display: none; }
 .quick-pin-unavailable:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .quick-pins-grid.editing .quick-pin { cursor: grab; }
 .quick-pins-grid.editing { touch-action: none; user-select: none; }

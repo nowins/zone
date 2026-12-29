@@ -239,6 +239,8 @@ export type HomePinKind = "track" | "album" | "artist" | "playlist" | "podcastFe
 export type HomePinSize = "small" | "medium" | "wide" | "large";
 export type HomePinTone = "cover" | "pink" | "teal" | "blue" | "orange" | "purple";
 export type HomePinCustomization = { size?: HomePinSize; live?: boolean; tone?: HomePinTone };
+/** Display-only local metadata of a saved pin; null means no retained track row. */
+export type PinTrackLabel = { id: string; title: string | null; artist: string | null };
 
 export type HomePin = {
   id: string;

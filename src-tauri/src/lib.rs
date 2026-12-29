@@ -328,6 +328,7 @@ pub fn run() {
       library::scan_library,
       library::watch_music_folders,
       music::music_get_library_snapshot,
+      music::music_get_pin_track_labels,
       music::music_allow_covers,
       audio_protocol::music_media_open,
       audio_protocol::music_media_close,

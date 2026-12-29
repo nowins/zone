@@ -40,6 +40,15 @@ pub(crate) async fn music_get_library_snapshot(
 }
 
 #[tauri::command]
+pub(crate) async fn music_get_pin_track_labels(
+  state: State<'_, MusicState>, track_ids: Vec<String>,
+) -> Result<Vec<PinTrackLabel>, String> {
+  let state = state.inner().clone();
+  tauri::async_runtime::spawn_blocking(move || read_pin_track_labels(&state, &track_ids))
+    .await.map_err(|error| format!("固定曲目名称读取任务异常结束：{error}"))?
+}
+
+#[tauri::command]
 pub(crate) async fn music_allow_covers(
   app: tauri::AppHandle, state: State<'_, MusicState>, track_ids: Vec<String>,
 ) -> Result<Vec<(String, Option<[u8; 16]>)>, String> {
