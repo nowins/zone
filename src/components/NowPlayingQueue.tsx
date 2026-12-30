@@ -59,7 +59,7 @@ export const NowPlayingQueue = memo(function NowPlayingQueue({ entries, activeEn
           <span>请选择一首歌曲</span>
         </div>
       ) : null}
-      <div className="now-panel-upcoming" role="list"
+      <div className="now-panel-upcoming" role="list" aria-label="正在播放列表"
         style={virtual ? { position: "relative", height: entries.length * stride - ROW_GAP, display: "block" } : undefined}>
         {indices.map(index => {
           const entry = entries[index];

@@ -8,6 +8,24 @@ import { hash, validateArtifact, verifyShellIsolation, writeWave } from './nativ
 
 if (process.platform !== 'win32') throw Error('Native artifact smoke requires a Windows desktop and WebView2.');
 const root = resolve(import.meta.dirname, '..');
+const realAudio = process.argv.includes('--real-audio-calibration');
+const homeLayout = process.argv.includes('--home-layout');
+const localWhisper = process.argv.includes('--local-whisper') || process.argv.includes('--local-whisper-backend');
+const musicScenarioFlags = ['--identity-confirmation','--identity-transport','--listen-evidence','--smartdj-context',
+  '--queue-intent','--queue-occurrence','--queue-occurrence-old','--asset-lifecycle','--incomplete-audio','--search-journey','--quickplay-offline-journey'];
+// Calibration deliberately plays only generated synthetic fixtures and captures
+// only this isolated executable/its verified WebView tree. No ordinary smoke,
+// CI, or other journey may trigger this path.
+if (realAudio && (process.env.ZONE_REAL_AUDIO_APPROVED !== 'isolated-synthetic-only' ||
+  !process.argv.includes('--manifest') || !process.argv.includes('--report') ||
+  [...musicScenarioFlags,'--home-layout','--local-whisper','--local-whisper-backend','--resources','--faults',
+    '--handoff','--journey','--baselines','--mosaic'].some(flag=>process.argv.includes(flag))))
+  throw Error('Audio calibration requires separate authorization, explicit artifact/report, and no other scenario.');
+if (homeLayout && [...musicScenarioFlags,'--local-whisper','--local-whisper-backend','--resources','--faults','--handoff',
+  '--journey','--baselines','--mosaic'].some(flag=>process.argv.includes(flag))) throw Error('Home layout uses an independent generated media fixture.');
+if (localWhisper && (musicScenarioFlags.some(flag=>process.argv.includes(flag)) ||
+  (process.argv.includes('--local-whisper') && process.argv.includes('--local-whisper-backend'))))
+  throw Error('Local Whisper uses an independent synthetic podcast fixture.');
 const assetLifecycle = process.argv.includes('--asset-lifecycle');
 const queueOccurrenceOld = process.argv.includes('--queue-occurrence-old');
 const queueOccurrence = queueOccurrenceOld || process.argv.includes('--queue-occurrence');
@@ -41,7 +59,7 @@ const suppliedManifest = argument('manifest', undefined);
 const manifestPath = suppliedManifest ?? JSON.parse(await readFile(join(root, '.tmp/ci-native/latest.json'), 'utf8')).manifest;
 const { manifest, executable } = await validateArtifact(resolve(manifestPath));
 const report = resolve(argument('report', join(dirname(dirname(executable)), 'smoke')));
-if ((assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney) && existsSync(report)) throw Error('This scenario requires a fresh report directory.');
+if ((assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney || realAudio) && existsSync(report)) throw Error('This scenario requires a fresh report directory.');
 await mkdir(report, { recursive: true });
 const driverPath = resolve(argument('driver', join(root, '.tmp/ci-tools/msedgedriver.exe')));
 if (!existsSync(driverPath)) throw Error('Run scripts/ci/setup-webdriver.ps1 first.');
@@ -73,11 +91,12 @@ if (quickplayOfflineJourney) {
   assert.equal(dirname(from),primary);
   await rename(from,to); searchFixture.paths[searchFixture.paths.length-1]=to;
 }
-const paths = searchFixture ? searchFixture.paths : identityConfirmation ? ['Accept new.m4a','Confirm same.m4a'].map(name=>join(media,name)) : identityTransport ? ['Native','Compatible','Successor'].map(name => join(media, name + '.wav')) : listenEvidence ? ['Long','Short','Successor'].map(name => join(media, name + '.wav')) : (queueIntent || smartDjContext) ? [...'ABCDEFGH'].map(name => join(media, name + '.wav')) : [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
+const realAudioFixture = realAudio ? await (await import('./native/audio/real-audio.mjs')).makeRealAudioFixture(report) : null;
+const paths = realAudioFixture ? realAudioFixture.paths : searchFixture ? searchFixture.paths : identityConfirmation ? ['Accept new.m4a','Confirm same.m4a'].map(name=>join(media,name)) : identityTransport ? ['Native','Compatible','Successor'].map(name => join(media, name + '.wav')) : listenEvidence ? ['Long','Short','Successor'].map(name => join(media, name + '.wav')) : (queueIntent || smartDjContext) ? [...'ABCDEFGH'].map(name => join(media, name + '.wav')) : [join(media, 'CI Sample One.wav'), join(assetLifecycle ? child : media, 'CI Sample Two.wav')];
 const fixtureWriter = identityConfirmation ? async path=>{
   const bytes=await readFile(join(root,'tests/fixtures/track-identity/Encoded.m4a'));await writeFile(path,bytes);return hash(bytes);
 } : smartDjContext ? (await import('./native/musicSmartDjContext.mjs')).writeSmartDjWave : writeWave;
-const originalHashes = searchFixture ? searchFixture.originalHashes : await Promise.all(paths.map((path, i) => fixtureWriter(path, identityTransport ? { seconds: [85, 85, 8][i], channels: i === 1 ? 4 : 1 } : listenEvidence ? { seconds: [85, 5, 8][i] } : (assetLifecycle || queueIntent || smartDjContext) ? { seconds: 30 + i } : {})));
+const originalHashes = realAudioFixture ? realAudioFixture.originalHashes : searchFixture ? searchFixture.originalHashes : await Promise.all(paths.map((path, i) => fixtureWriter(path, identityTransport ? { seconds: [85, 85, 8][i], channels: i === 1 ? 4 : 1 } : listenEvidence ? { seconds: [85, 5, 8][i] } : (assetLifecycle || queueIntent || smartDjContext) ? { seconds: 30 + i } : {})));
 const server = createServer();
 await new Promise(yes => server.listen(0, '127.0.0.1', yes));
 const port = server.address().port;
@@ -93,7 +112,7 @@ driver.on('error', error => { driverError = error; });
 let session;
 let mayOwnAssetProcess = false;
 const steps = [];
-const assetDeadline = (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney) ? Date.now() + 12 * 60_000 : Infinity;
+const assetDeadline = (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney || homeLayout || localWhisper || realAudio) ? Date.now() + 12 * 60_000 : Infinity;
 const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.executableSha256, identifier: manifest.identifier,
   startedAt: new Date().toISOString(), ok: false, steps,
   coverage: { core: false, sqliteLock: false, unavailableSource: false, shellIsolation: false },
@@ -102,7 +121,7 @@ const outcome = { sourceSha: manifest.sourceSha, executableSha256: manifest.exec
 async function record(name, details = {}) { steps.push({ name, at: new Date().toISOString(), ...details }); console.log(name); }
 async function request(method, path, body, timeout = 90000) {
   if (driverError) throw driverError;
-  if (method !== 'DELETE' && (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney)) {
+  if (method !== 'DELETE' && (assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney || homeLayout || localWhisper || realAudio)) {
     const remaining = assetDeadline - Date.now();
     if (remaining <= 0) throw Error('Isolated native scenario exceeded its 12-minute deadline.');
     timeout = Math.min(timeout, remaining);
@@ -181,9 +200,10 @@ async function assertOfflineFixture() {
 }
 async function launch() {
   const created = await request('POST', '/session', { capabilities: { alwaysMatch: { browserName: 'webview2',
-    'ms:edgeOptions': { binary: executable, webviewOptions: { userDataFolder: join(report, 'webview-profile') } } } } });
+    'ms:edgeOptions': { binary: executable, ...(realAudio ? { excludeSwitches:['enable-logging'] } : {}), webviewOptions: { userDataFolder: join(report, 'webview-profile') } } } } });
   session = created.sessionId;
   outcome.capabilities = created.capabilities;
+  if (realAudio) outcome.realAudioBrowserLaunch={excludeSwitches:['enable-logging'],webviewProfile:join(report,'webview-profile')};
   await command('POST', '/timeouts', { implicit: 0, script: 60000, pageLoad: 60000 });
   await until(() => script(() => Boolean(document.querySelector('.quickplay')) && !document.querySelector('.startup-loading')), 'Real application ready');
   assert.equal(await script(() => typeof window.__TAURI_INTERNALS__.invoke), 'function');
@@ -211,12 +231,26 @@ async function closeNormally() {
 try {
   assert.equal(ownedProcesses().length, 0, 'Refuse an already running artifact.');
   await until(() => request('GET', '/status', undefined, 3000), 'WebDriver ready', 15000);
-  mayOwnAssetProcess = assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney; // Only after we proved the executable was not running.
+  mayOwnAssetProcess = assetLifecycle || queueIntent || listenEvidence || smartDjContext || identityTransport || identityConfirmation || taggedJourney || homeLayout || localWhisper || realAudio; // Only after we proved the executable was not running.
   await launch();
   await record('This build launched with an empty isolated library');
   assert.equal((await invoke('music_get_library_snapshot')).tracks.length, 0);
   await screenshot('01-empty');
-  if (quickplayOfflineJourney) {
+  if (realAudio) {
+    const {checkRealAudio}=await import('./native/audio/real-audio.mjs');
+    outcome.realAudioCalibration=await checkRealAudio({report,dataDirectory,media,fixture:realAudioFixture,
+      manifestPath:resolve(manifestPath),script,asynchronous,invoke,click,launch,closeNormally,assertOfflineFixture,until,ownedProcesses});
+    await closeNormally();
+    for(let i=0;i<paths.length;i++) assert.equal(hash(await readFile(paths[i])),originalHashes[i],'Original synthetic audio fixtures unchanged');
+    outcome.coverage.realAudioCalibration=outcome.realAudioCalibration.ok;
+    assert.ok(outcome.realAudioCalibration.ok,'Audio calibration not verified; see real-audio.json and raw evidence');
+    await record('Synthetic actual digital audio calibration observed; no product fidelity thresholds assigned');
+  } else if (homeLayout) {
+    const { testHomeLayout } = await import('./native/homeLayout.mjs');
+    await testHomeLayout({root,report,dataDirectory,manifest,executable,media,paths,invoke,script,command,click,clickText,until,screenshot,ownedProcesses,record});
+    await closeNormally();
+    outcome.coverage.homeLayout = true;
+  } else if (quickplayOfflineJourney) {
     const {checkQuickplayOfflinePins}=await import('./native/quickplayOfflinePins.mjs');
     outcome.quickplayOfflineJourney=await checkQuickplayOfflinePins({report,dataDirectory,fixture:searchFixture,
       invoke,asynchronous,command,script,click,clickText,until,screenshot,launch,closeNormally,ownedProcesses,executable,manifest});
@@ -296,6 +330,7 @@ try {
     });
     await writeFile(join(media, 'cover.png'), Buffer.from(artwork, 'base64'));
   }
+
   const scan = await asynchronous(async folder => {
     const api = window.__TAURI_INTERNALS__;
     const progress = api.transformCallback(() => {});
@@ -398,6 +433,22 @@ try {
     outcome.coverage.unavailableSource = true;
     await screenshot('05-recovered');
     await record('Unavailable-source scan rejected and retained the real library and playlists');
+  }
+  if (localWhisper) {
+    const {testLocalWhisperClient} = await import('./native/localWhisperClient.mjs');
+    const restartAfterCrash = async () => {
+      const pids = ownedProcesses(); assert.equal(pids.length, 1);
+      const stopped = spawnSync('taskkill.exe', ['/PID', String(pids[0]), '/F'], {windowsHide:true,encoding:'utf8',timeout:15000});
+      assert.equal(stopped.status, 0, stopped.stderr);
+      await until(() => ownedProcesses().length === 0, 'Exact owned CI application forcibly exited');
+      await request('DELETE', `/session/${session}`).catch(() => {}); session = undefined;
+      await launch();
+    };
+    const backendOnly = process.argv.includes('--local-whisper-backend');
+    await testLocalWhisperClient({root,report,dataDirectory,manifest,executable,invoke,script,command,click,clickText,until,screenshot,ownedProcesses,restartAfterCrash,record,backendOnly});
+    outcome.coverage.localWhisper = true;
+    outcome.coverage.localWhisperNativeSmallWindow = !backendOnly;
+    if (backendOnly) outcome.boundaries.push('BackendOnly covers a real 1180x760 viewport and explicitly emulated 920x620; native resizing requires the full local transcription mode.');
   }
   await closeNormally();
   await launch();

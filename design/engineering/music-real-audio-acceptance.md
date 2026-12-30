@@ -6,7 +6,7 @@
 
 - 沿用 [原生播放与视觉边界](playback-visuals.md)。`src-tauri/playback` 是与 Tauri 解耦的播放核心；`decode.rs` 与 `tests.rs` 已有 PCM 样本、解码格式、MP4 编辑及定位测试；`windows.rs`、`player.rs` 和 `timing.rs` 管理 WASAPI 共享模式设备输出、通知和播放时钟。现有硬件专项测试不能替代独立采样。
 - 复用 `tests/run-native-artifact.mjs`、隔离 CI 身份/数据库、发布包 SHA256、测试进程身份校验、资源限制、实际用户入口和截图。音频测试工具独立于产品 Rust/Tauri，不把采集接口、业务 IPC 或新的播放框架放入正式产品。
-- Windows 优先使用微软官方 [Application Loopback](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) 的 [源码样例](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/ApplicationLoopback)（采用时固定源版本并保留许可证）。该 API 支持从指定进程树捕获音频，不依赖指定端点，要求 Windows build 20348 或更高。WT01 实际核对：OS build 26200、SDK 26100/28000、`audioclientactivationparams.h`、MSVC 14.52.37025 均存在；FFmpeg 8.1.1、FFprobe、Python NumPy/SciPy/soundfile 可用。独立 QA 工具已完成进程级实际 float32 捕获，但工具改动暂未进入正式产品分支。
+- Windows 优先使用微软官方 [Application Loopback](https://learn.microsoft.com/en-us/samples/microsoft/windows-classic-samples/applicationloopbackaudio-sample/) 的 [源码样例](https://github.com/microsoft/Windows-classic-samples/tree/main/Samples/ApplicationLoopback)（采用时固定源版本并保留许可证）。该 API 支持从指定进程树捕获音频，不依赖指定端点，要求 Windows build 20348 或更高。WT01 实际核对：OS build 26200、SDK 26100/28000、`audioclientactivationparams.h`、MSVC 14.52.37025 均存在；FFmpeg 8.1.1、FFprobe、Python NumPy/SciPy/soundfile 可用。独立 QA 工具已完成进程级实际 float32 捕获；主分支整合候选将工具保留在 `tests/native/audio/` 测试目录，生产播放核心无采集入口。
 - 不采用全系统回环、DirectShow 系统混音、Stereo Mix 或麦克风。FFmpeg 当前系统设备列表不能提供明确的目标进程隔离采集，因此 FFmpeg 仅用于测试夹具和独立解码参照。
 
 ## 安全与采集边界
@@ -36,7 +36,7 @@
 
 后续批次在外部独立合成声源的 Windows PowerShell 夹具处失败（`Get-FileHash` 不可用）；最小 .NET SHA256 只读加载修复已离线正反验证，但最后一次实机在 native-1 未生成完整采集及归属结束凭证前 WT01 执行器断连。恢复后确认本次自有进程均退出，正式 Shell 保护项与启动前一致；不能声称断连批次的自身最终门禁通过。外源隔离对照、兼容 HTML 四声道、全程连续性/控制边界爆音和绝对延迟、不同编解码、设备切换/蓝牙/睡眠、长时及物理输出均未完成验收。未有足够证据认定相应产品缺陷。
 
-原始证据：上述目录位于 `D:/Projects/zone-real-audio-qa/.tmp/real-audio/`，含 `native-0.pcm`、逐包 CSV、实际操作 timeline、owner 凭证、`real-audio.json` 严格结果与单独的内窗诊断。交接与原始哈希清单见同一根下 `phase3-handoff-20261230-031833-307.md`、`phase3-final-checkpoint-20261230-0331.md` 及最后报告中的 `after-reconnect-evidence-sha.json`。独立 QA 补丁不合入正式分支。后续需另约短时受控连续源与独立内容边界计量；不因采集工具尚未成熟阻塞不依赖音频设备的产品改进。
+原始证据：上述目录位于 `D:/Projects/zone-real-audio-qa/.tmp/real-audio/`，含 `native-0.pcm`、逐包 CSV、实际操作 timeline、owner 凭证、`real-audio.json` 严格结果与单独的内窗诊断。交接与原始哈希清单见同一根下 `phase3-handoff-20261230-031833-307.md`、`phase3-final-checkpoint-20261230-0331.md` 及最后报告中的 `after-reconnect-evidence-sha.json`。原独立 QA 工作区已保存 `78550ed`。主分支整合候选保留其工具与离线反例，入口 `node tests/run-native-artifact.mjs --real-audio-calibration --manifest <隔离CI清单> --report <新报告目录>` 必须另外设置 `ZONE_REAL_AUDIO_APPROVED=isolated-synthetic-only`；仅为授权后的独立合成信号测量，不加入默认 CI，不改变系统音量或采集其他进程。离线复验与真实硬件验收分开。后续需另约短时受控连续源与独立内容边界计量；不因采集工具尚未成熟阻塞不依赖音频设备的产品改进。
 
 ## 实施与验收矩阵
 

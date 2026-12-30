@@ -9,6 +9,7 @@ const animationCss = readFileSync("src/styles/animations-responsive.css", "utf8"
 const motionCss = readFileSync("src/styles/motion.css", "utf8");
 const baseCss = readFileSync("src/styles/base.css", "utf8");
 const nowPlayingView = readFileSync("src/views/NowPlayingView.tsx", "utf8");
+const nowPlayingQueue = readFileSync("src/components/NowPlayingQueue.tsx", "utf8");
 const playerBarView = readFileSync("src/components/PlayerBar.tsx", "utf8");
 const playbackProgressView = readFileSync("src/components/PlaybackProgress.tsx", "utf8");
 const mosaicCanvasSource = readFileSync("src/components/NowPlayingMosaicCanvas.tsx", "utf8");
@@ -176,10 +177,9 @@ test("queue and shared bottom controls follow the compact Zune layout", () => {
   assert.ok(playbackProgressView.includes("zune-progress-time-start"));
   assert.ok(playbackProgressView.includes("zune-progress-time-end"));
   assert.ok(!nowPlayingView.includes("queueAfterCurrent("), "changing songs must not rotate the displayed queue");
-  const queue = readFileSync("src/components/NowPlayingQueue.tsx", "utf8");
   assert.ok(nowPlayingView.includes("<NowPlayingQueue entries={queue}"));
-  assert.ok(queue.includes('aria-current={current ?'));
-  assert.ok(queue.includes("useCollectionRows("));
+  assert.ok(nowPlayingQueue.includes('aria-current={current ?'));
+  assert.ok(nowPlayingQueue.includes("useCollectionRows("));
   assert.ok(!nowPlayingView.includes("displayedQueue.map("));
   assert.ok(nowPlayingView.includes("const [queueVisible, setQueueVisible] = useState(initialSurface?.queueVisible ?? true)"),
     "a fresh queue must start expanded and a resumed queue must preserve its previous visibility");

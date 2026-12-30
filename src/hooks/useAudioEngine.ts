@@ -63,6 +63,7 @@ export function useAudioEngine({
   const reducedMotion = useReducedMotion();
   const audible = isPlaying && volume > 0;
   const audioContextRef = useRef<AudioContext | null>(null);
+  const audioResumeRef = useRef<Promise<void> | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const audioSourceRef = useRef<MediaElementAudioSourceNode | null>(null);
   const outputGainRef = useRef<GainNode | null>(null);
@@ -85,7 +86,10 @@ export function useAudioEngine({
   enhancementOptionsRef.current = { source: activePlaybackSourceKey, podcast: activePlayback?.kind === "podcast", rate: podcastAudio?.rate ?? 1, normalize: podcastAudio?.normalize ?? false, trim: podcastAudio?.trim ?? false, volume };
   const enhancementErrorRef = useRef(onEnhancementError); enhancementErrorRef.current = onEnhancementError;
   useEffect(() => {
-    if (enhancementOptionsRef.current.podcast && (podcastAudio?.normalize || podcastAudio?.trim)) ensureAudioGraph();
+    if (enhancementOptionsRef.current.podcast && (podcastAudio?.normalize || podcastAudio?.trim)) {
+      ensureAudioGraph();
+      if (audioRef.current && !audioRef.current.paused) void resumeAudioGraph();
+    }
     enhancementRef.current?.update(enhancementOptionsRef.current);
   }, [activePlaybackSourceKey, activePlayback?.kind, podcastAudio?.rate, podcastAudio?.normalize, podcastAudio?.trim, volume]);
   useEffect(() => () => { enhancementRef.current?.dispose(); enhancementRef.current = null; }, []);
@@ -112,6 +116,26 @@ export function useAudioEngine({
       if (!nativeRef.current && !audioRef.current?.paused) return context.resume();
     }).catch(() => {});
   }, [activePlaybackSourceKey, nativeRef]);
+
+  useEffect(() => {
+    if (!isPlaying || activePlayback?.kind !== "music") return;
+    const returned = () => {
+      // Resume only an existing music graph. Media play and podcast sleep intent
+      // remain owned by transport; focus must never call audio.play().
+      if (!nativeRef?.current && isDocumentVisible() && audioRef.current && !audioRef.current.paused
+        && audioContextRef.current?.state === "suspended") void resumeAudioGraph();
+    };
+    window.addEventListener("focus", returned);
+    window.addEventListener("pageshow", returned);
+    document.addEventListener("visibilitychange", returned);
+    document.addEventListener(WINDOW_VISIBILITY_EVENT, returned);
+    return () => {
+      window.removeEventListener("focus", returned);
+      window.removeEventListener("pageshow", returned);
+      document.removeEventListener("visibilitychange", returned);
+      document.removeEventListener(WINDOW_VISIBILITY_EVENT, returned);
+    };
+  }, [activePlayback?.kind, isPlaying, audioRef, nativeRef]);
 
   useEffect(() => {
     let stopNative: (() => void) | undefined;
@@ -196,9 +220,6 @@ export function useAudioEngine({
         enhancementRef.current.update(enhancementOptionsRef.current);
       }
 
-      if (audioContextRef.current.state === "suspended") {
-        void audioContextRef.current.resume();
-      }
     } catch (error) {
       console.warn("Audio visualizer disabled", error);
       visualizerUnavailableRef.current = true;
@@ -206,12 +227,28 @@ export function useAudioEngine({
   }
 
   async function resumeAudioGraph() {
-    if (!audioRef.current || visualizerUnavailableRef.current) return;
+    if (nativeRef?.current || !audioRef.current || visualizerUnavailableRef.current) return;
 
     ensureAudioGraph();
-    if (audioContextRef.current?.state === "suspended") {
-      await audioContextRef.current.resume().catch(() => undefined);
-    }
+    if (audioResumeRef.current) return audioResumeRef.current;
+    const context = audioContextRef.current;
+    if (context?.state !== "suspended") return;
+    const pending = Promise.resolve().then(async () => {
+      if (nativeRef?.current) return;
+      await context.resume();
+      // Ownership can switch while the browser's resume promise is pending.
+      // Do not leave a second device running after native music takes over.
+      if (nativeRef?.current && audioContextRef.current?.state === "running" && context.suspend) {
+        await context.suspend();
+        if (!nativeRef.current && !audioRef.current?.paused) await context.resume();
+      }
+    }).catch(() => {
+      recordDiagnostic({ domain: enhancementOptionsRef.current.podcast ? "podcast" : "music", event: "audio_graph_resume", outcome: "error" });
+    }).finally(() => {
+      if (audioResumeRef.current === pending) audioResumeRef.current = null;
+    });
+    audioResumeRef.current = pending;
+    return pending;
   }
 
   function cancelBeatAnalysis() {

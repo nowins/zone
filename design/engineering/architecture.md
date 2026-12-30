@@ -16,12 +16,14 @@
 
 ### App 与组合 hook
 
+- 本地播客转写：`src-tauri/src/podcast/local_config.rs` 管理本机方式/多语言模型、固定来源与导入校验；`local_transcript.rs` 复用 PCM 解码及既有字幕事务，管理进度、取消和临时文件；`local_process.rs` 管理 Windows Job、内存/进程限制与退出。`native/whisper/` 是调用固定 whisper.cpp API 的真实 CPU 伴随程序，源码与打包入口见 [安装与发布](../../packaging/README.md#本地转写引擎)。前端沿用 `CloudTranscriptAction` 共用确认和字幕阅读，`LocalTranscriptionSettings` 接入全局播客设置；中文翻译仍为明确确认的云端流程。
+
 - `src/App.tsx`：应用组合根。主音频、触控事件和浮层留在稳定根下，浏览与正在播放的可视外壳按模式切换 React key；整个外壳的退场接管及工作区重绑定见[动效系统](../motion-system.md)。`useSurfaceTheme` 在恢复完成后为 quickplay、收藏、播客和设置选择浅色，启动、正在播放和小屏选择深色；文档根与 shell 同步主题，使 body portal 浮层继承相同配色。配色令牌见组件规范。持有播客和兼容路径唯一的 `<audio ref={audioRef}>` 与跨 hook 共享状态（queue/activeTrackId/playHistory、浮层与 actionNotice、playbackSessionRef 及三个 late-bound ref），按依赖调用 `useNavigation` → `useMusicLibrary` → `useMetadataEnrichment` → `usePodcastPlayback` → `usePlaybackControls` → `useAudioEngine` → `usePlaylists`，selectedPlaylistId 由导航 hook 唯一持有并传回 App 持久化；负责音乐数据库快照恢复/写回、旧 localStorage 迁移、卸载清理、`useSystemMedia` 接线与全部 JSX。共享 ref/state 只在 App 层或拥有它的 hook 创建一次，经参数传递；hook 间反向调用经渲染期赋值的 late-bound ref 保持单向传参（播客 → `playbackControlsRef` 的 arm/seek/toggle/intent；播放控制 → `audioEngineRef`；`openNowPlaying` 的媒体目标）。
 - `src/app/podcastPlaybackSettings.ts`：播客倍速/活动单集/自动续播偏好（`zone-podcast-playback-v1`）的常量、类型与 read/patch 纯函数，附 `webkitAudioContext` 全局声明。
 - `src/hooks/`（应用组合 hook，由 App 按上述顺序调用）：
   - `useNavigation.ts`：顶层 page、`requestNavigation` 页面过渡、对象入口及来源返回、搜索／历史快捷键、`openNowPlaying`；内部调用 `useCollectionNavigation`。从 quickplay 打开播放页或详情时，按全景分组标识记录横向锚点与组内纵向位置。返回时在布局阶段恢复，键盘焦点单独回到原触发控件。托盘释放播放页时一并携带来源位置，不序列化 DOM。
   - `useCollectionNavigation.ts`：唯一收藏浏览状态（分类、实体、搜索、标签、selectedPlaylistId、连续浏览选择、专辑／歌曲排序与各播放列表浏览排序），有界前进／返回历史以及 DOM 滚动锚点、选中行和焦点恢复；新 revision 提交前由动效内核保存有限退场画面；纯历史转换在 `utils/collectionNavigation.ts`，不依赖播放状态。索引内选择与排序只 patch 当前条目，不增加返回步骤。
-  - `useCollectionRows.ts` / `useCollectionItemWindow.ts`：收藏长索引的可见范围渲染、完整数据的键盘定位及历史焦点恢复。歌曲用固定行高留白，名称和封面保留等高锚点并共用区域内的可见性观察器；不改变排序、队列或普通播放列表改序的数据来源。
+  - `useCollectionRows.ts` / `useCollectionItemWindow.ts`：收藏长索引的可见范围渲染、完整数据的键盘定位及历史焦点恢复。歌曲用固定行高留白，名称和封面保留等高锚点并共用区域内的可见性观察器；不改变排序、队列或普通播放列表改序的数据来源。`useCollectionRows` 也供正在播放长队列复用，可配置测量行选择器与间隙，并区分只滚动定位和带焦点定位。
   - `useCollectionPivot.ts`：收藏分类、详情及返回的方向接线；内部入场与 `useCollectionPanelMotion` 均复用 `useBrowseEntrance.ts`。共享浏览控制器 `motion/browseTransition.ts` 用 `BROWSE_MOTION` 管理收藏、播客及 quickplay 内容的入退场、快速反向及输入接管，分类／搜索保持原位，quickplay 的大字与视差层不继承页面位移。`SurfaceTransition` 与内部 hook 共用异步标题暂隐及首批真实数据入场规则。
   - `useWheelScroll.ts`：收藏与首页内部纵向列表的粗步进滚轮接续，底层 `motion/wheelScroll.ts` 共用动画器与 `snappy` 弹簧；细小连续输入、原生定位和 reduced-motion 保留直接响应。
   - `useMusicLibrary.ts`：folders/tracks/scan/trackActivity 状态、元数据重扫、trackActivity 迁移、只读 `collectionIndex`（albums/artists 等关系集中在 `utils/collectionEntities.ts`）、addFolder/rescan 与 `useLibraryWatcher` 接线。

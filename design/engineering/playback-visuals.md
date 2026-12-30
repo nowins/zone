@@ -11,6 +11,8 @@
 - Rust 后台线程负责启动补偿和扫描后的特征任务。普通播放不向 WebView 传送整库向量。`usePlaybackControls` 在用户启动 SmartDJ 或恢复有效会话时读取向量，读取失败时保留元数据推荐。新播放意图或停止会话使旧读取失效。补队列复用单次评分，逐轮重算近期约束和惩罚，保留完整候选与中文并列排序。
 - `usePodcastPlayback.ts` 通过 `podcastTransport.ts` 暴露产品状态与语义方法。播客自然结束委托 `handleEpisodeEnded`，待播消费以对应音源实际开始为准；守卫统一复用 `src/utils/playbackTransport.ts`。
 - Web Audio 图由 `useAudioEngine.ts` 持有，通过 `AudioEngineHandle` 接入播放控制。跨 hook 共享 ref/state 只创建一次，沿 App 的单向传参和 late-bound ref 接线；修改组合关系先读 [架构地图](architecture.md)。
+- 音乐仍在播放且主音频未暂停时，窗口焦点、页面恢复和可见性恢复会尝试恢复已挂起的现有 AudioContext；原生窗口可见性异步回读后也触发检查，避免 focus 先于原生状态更新时遗漏恢复。不调用 `audio.play()`，不重建媒体源，减少动态效果和小屏不阻断此恢复。播客继续由自己的恢复门闩先核对睡眠截止时间。并发图恢复合并为一次，失败记录结构化诊断并允许后续重试，不产生未处理的 Promise 拒绝。确定性测试见 `tests/audioEngineRecovery.test.mjs`；这不代表真实设备拔插或 Windows 休眠已经验收。
+- 托盘 transport 事件随 App 挂载订阅一次，通过 `useEvent` 读取最新音乐／播客动作和进度；不随播放时钟反复注销和订阅。卸载或订阅尚未完成时仍清理对应监听，隐藏窗口不丢失托盘控制。
 
 ## 可复用播放核心
 
