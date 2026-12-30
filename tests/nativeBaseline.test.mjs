@@ -74,14 +74,16 @@ test('runner image revision drift is comparable only with identical recorded sce
   const reference = JSON.parse(await readFile('tests/baselines/approved/result.json', 'utf8'));
   const approval = JSON.parse(await readFile('tests/baselines/approved/reference.json', 'utf8'));
   const candidate = structuredClone(reference);
-  assert.equal(reference.compatibility.renderer.imageVersion, '20261012.333.1');
-  // Run 40633818188: the only compatibility difference; both PNG hashes match.
-  candidate.compatibility.renderer.imageVersion = '20261022.344.1';
+  const referenceRevision = reference.compatibility.renderer.imageVersion;
+  assert.ok(typeof referenceRevision === 'string' && referenceRevision.length > 0);
+  // Reproduce runner revision drift against whichever reference is currently approved.
+  const candidateRevision = referenceRevision + '.updated';
+  candidate.compatibility.renderer.imageVersion = candidateRevision;
   const before = canonical({ candidate, reference, approval });
   const decision = reviewDecision(candidate, reference, approval);
   assert.equal(decision.status, 'comparable');
   assert.deepEqual(decision.compatibilityNotes, [{ field: 'renderer.imageVersion',
-    reference: '20261012.333.1', candidate: '20261022.344.1',
+    reference: referenceRevision, candidate: candidateRevision,
     reason: 'Runner image revision differs, but every scene has identical PNG hashes and viewport geometry; PNG bytes must still be verified.' }]);
   assert.equal(reviewDecision(reference, candidate, approval).status, 'comparable');
   const changes = [
