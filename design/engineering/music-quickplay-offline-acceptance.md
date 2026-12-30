@@ -33,4 +33,3 @@
 - 复验入口：`node tests/run-native-artifact.mjs --quickplay-offline-journey --search-fixture <独立fixture.json> --manifest <独立CI build-info.json> --driver <msedgedriver.exe> --report <新的报告目录>`。必须为实际 Windows Release、唯一 CI profile，不能复用真实用户数据和启动未知 EXE。
 
 边界：已验证停用音乐来源、真实持久化与冷重启及恢复；运行中外接设备拔插、第三方在线提供者、完整播客音频、全量大库延迟和严格数字音频输出仍不在本次结论内。Phase 3 未通过的严格全程音频验收保持原状态。
-
