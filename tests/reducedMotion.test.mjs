@@ -12,7 +12,7 @@ const appSource = [
   "src/hooks/useAudioEngine.ts",
   "src/hooks/usePlaylists.ts",
   "src/App.tsx",
-].map((path) => readFileSync(path, "utf8")).join("\n");
+].map((path) => readFileSync(path, "utf8").replace(/\r\n/g, "\n")).join("\n");
 const presenceSource = readFileSync("src/motion/presence.tsx", "utf8");
 
 // Reduced-motion exits must not leave a dead pause: CSS plays an 80ms
