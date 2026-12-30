@@ -1,5 +1,6 @@
 import { clamp, lerp, smoothstep } from "../motion/math.js";
 import { NOW_PLAYING_MOTION } from "../motion/tokens.js";
+import type { CollectionIndex } from "./collectionEntities.js";
 import type { Track } from "../types";
 
 export const MAX_NOW_PLAYING_ARTIST_PHOTOS = 4;
@@ -8,13 +9,14 @@ export function nowPlayingArtistIdentity(track: Track | null) {
   return (track?.album_artist ?? track?.artist)?.trim().toLocaleLowerCase() || null;
 }
 
-export function selectNowPlayingArtistPhotos(tracks: Track[], active: Track | null) {
+export function selectNowPlayingArtistPhotos(tracks: Track[], active: Track | null, index?: CollectionIndex) {
   const artist = nowPlayingArtistIdentity(active);
   if (!artist) return [];
   const paths = new Set<string>();
   // Library order owns the pool rather than the currently playing song.
   // Same-artist skips therefore keep the same scene and decoded photographs.
-  for (const track of [...tracks, ...(active ? [active] : [])]) {
+  const photos = index?.tracks === tracks ? index.artwork.photoTracks.get(artist) ?? [] : tracks;
+  for (const track of [...photos, ...(active ? [active] : [])]) {
     if (nowPlayingArtistIdentity(track) !== artist) continue;
     for (const path of [track.artist_image_path, ...(track.artist_images?.map(image => image.path) ?? [])]) {
       const clean = path?.trim();

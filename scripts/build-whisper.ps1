@@ -1,4 +1,4 @@
-﻿param([switch]$DownloadSource, [string]$Archive)
+param([switch]$DownloadSource, [string]$Archive, [ValidateRange(1, 32)][int]$Parallel = 4)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $pin = Get-Content -Raw -LiteralPath (Join-Path $root 'packaging/whisper-source.json') | ConvertFrom-Json
@@ -23,7 +23,7 @@ if (-not (Test-Path -LiteralPath $cmake)) { throw '需要已安装的 Visual Stu
 $build = Join-Path $work 'build'
 & $cmake -S (Join-Path $root 'native/whisper') -B $build -A x64 "-DWHISPER_SOURCE=$source"
 if ($LASTEXITCODE -ne 0) { throw 'whisper.cpp 配置失败。' }
-& $cmake --build $build --config Release --target zone-whisper --parallel 4
+& $cmake --build $build --config Release --target zone-whisper --parallel $Parallel
 if ($LASTEXITCODE -ne 0) { throw 'whisper.cpp 构建失败。' }
 $destination = Join-Path $root 'src-tauri/binaries/whisper'
 New-Item -ItemType Directory -Force $destination | Out-Null

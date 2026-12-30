@@ -9,6 +9,11 @@ export type CollectionSurface = {
   scrolls: Record<string, CollectionScrollPosition>;
   selections: Record<string, string>;
 };
+export type QuickplayScroll = {
+  left: number;
+  anchor?: { section: string; offset: number };
+  tops: Record<string, number>;
+};
 export type CollectionLocation = {
   entity: CollectionEntityRef | null;
   view: ViewMode;
@@ -19,7 +24,7 @@ export type CollectionLocation = {
   playlistId: string;
   surface: CollectionSurface;
   browser: CollectionBrowserState;
-  origin?: { page: Exclude<AppPage, "collection">; focus?: string; scrolls?: { top: number; left: number }[] };
+  origin?: { page: Exclude<AppPage, "collection">; focus?: string; scrolls?: QuickplayScroll };
 };
 export const COLLECTION_CATEGORY_ORDER: readonly ViewMode[] = ["artists", "genres", "albums", "songs", "playlists"];
 export const COLLECTION_ARTIST_TAB_ORDER = ["overview", "albums", "songs"] as const;

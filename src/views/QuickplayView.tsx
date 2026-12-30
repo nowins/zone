@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import { useMemo, useRef } from "react";
+import { usePlaybackPosition, type PlaybackPosition } from "../hooks/usePlaybackPosition";
 import type { MouseEvent } from "react";
 import { ChevronLeft, ChevronRight, Play } from "lucide-react";
 import { Button } from "../components/Button";
@@ -22,6 +23,7 @@ import type {
   ArtistGroup,
   ContextPayload,
   HomePin,
+  PinTrackLabel,
   HomePinSize,
   HomePinCustomization,
   Playlist,
@@ -31,9 +33,41 @@ import type {
   ViewMode,
 } from "../types";
 
+const EMPTY_PIN_LABELS: ReadonlyMap<string, PinTrackLabel> = new Map();
+
+function unavailablePin(pin: HomePin, labels: ReadonlyMap<string, PinTrackLabel>, loading: boolean): ResolvedPin {
+  // Older pins persist identity and appearance, not the old display name.
+  // Album keys contain a separator; show its two parts instead of inventing
+  // metadata for an entity that isn't in the current library.
+  const record = pin.kind === "track" ? labels.get(pin.targetId) : undefined;
+  const recorded = record && (record.title !== null || record.artist !== null);
+  const title = pin.kind !== "track" ? pin.targetId.replace(/\u0000/g, " · ")
+    : recorded ? record.title?.trim() || "未命名歌曲" : record ? "未知歌曲" : "歌曲";
+  const subtitle = pin.kind !== "track" ? "" : recorded ? record.artist?.trim() || ""
+    : record ? "无保留的曲目记录" : loading ? "正在读取名称" : "名称暂未读取";
+  return {
+    pin, title, subtitle,
+    tracks: [], artPaths: [], payload: null, size: homePinSize(pin),
+    isSmart: false, liveLine: "", unavailable: true,
+  };
+}
+
+function ResumeProgress({ position, duration }: { position: number | PlaybackPosition; duration: number }) {
+  const value = usePlaybackPosition(position);
+  const progress = Number.isFinite(value) ? Math.max(0, Math.min(value, duration)) : 0;
+  return (
+    <div className="quick-resume-progress"
+      role="progressbar" aria-label="当前歌曲播放进度" aria-valuemin={0} aria-valuemax={duration} aria-valuenow={progress}
+      aria-valuetext={`${formatTime(progress)} / ${formatTime(duration)}`}>
+      <span className="quick-resume-track" aria-hidden="true"><span style={{ width: `${progress / duration * 100}%` }} /></span>
+      <span className="quick-resume-time" aria-hidden="true">{formatTime(progress)} <span>/ {formatTime(duration)}</span></span>
+    </div>
+  );
+}
 
 export function QuickplayView({
   animateEntrance = true,
+  showBackdrop,
   tracks,
   albums,
   artists,
@@ -45,6 +79,8 @@ export function QuickplayView({
   activity,
   favoriteTrackIds,
   homePins,
+  trackPinLabels = EMPTY_PIN_LABELS,
+  trackPinLabelsLoading = false,
   onPlay,
   onPlayTracks,
   onResumePlayback,
@@ -54,25 +90,27 @@ export function QuickplayView({
   onShiftPin,
   onResizePin,
   onCustomizePin,
-  onTogglePin,
+  onRemovePin,
   onContextMenu,
   podcastActive = false,
   podcastFeeds = [],
   onOpenPodcastFeed,
-  onTogglePodcastPin,
 }: {
   animateEntrance?: boolean;
+  showBackdrop: boolean;
   tracks: Track[];
   albums: AlbumGroup[];
   artists: ArtistGroup[];
   playlists: Playlist[];
   activeTrack: Track | null;
-  progress?: number;
+  progress?: number | PlaybackPosition;
   duration?: number;
   historyIds: string[];
   activity: TrackActivityMap;
   favoriteTrackIds: ReadonlySet<string>;
   homePins: HomePin[];
+  trackPinLabels?: ReadonlyMap<string, PinTrackLabel>;
+  trackPinLabelsLoading?: boolean;
   onPlay: (track: Track, sourceTracks?: Track[]) => void;
   onPlayTracks: (tracks: Track[]) => void;
   onResumePlayback: () => void;
@@ -82,14 +120,14 @@ export function QuickplayView({
   onShiftPin: (pinId: string, direction: -1 | 1) => void;
   onResizePin: (pinId: string, size: HomePinSize) => void;
   onCustomizePin: (pinId: string, patch: HomePinCustomization) => void;
-  onTogglePin: (payload: ContextPayload) => void;
+  onRemovePin: (pinId: string, title: string) => void;
   onContextMenu: (event: MouseEvent, payload: ContextPayload) => void;
   podcastActive?: boolean;
   podcastFeeds?: PodcastFeed[];
   onOpenPodcastFeed?: (feedId: string) => void;
-  onTogglePodcastPin?: (feedId: string) => void;
 }) {
   const reducedMotion = useReducedMotion();
+  const continueCover = useRef<HTMLButtonElement>(null);
   // A podcast owns the shared audio element. Continue must not treat the
   // leftover music track as a live session, or resume would restart the show.
   const musicActiveTrack = podcastActive ? null : activeTrack;
@@ -110,7 +148,6 @@ export function QuickplayView({
   const continueTitle = continueTrack?.title ?? continueItem?.title ?? "";
   const continueSubtitle = continueTrack?.artist ?? continueItem?.subtitle ?? "";
   const continueDuration = continueTrack ? (duration > 0 ? duration : continueTrack.duration_seconds ?? 0) : 0;
-  const continueProgress = Number.isFinite(progress) ? Math.max(0, Math.min(progress, continueDuration)) : 0;
   const recentAlbums = useMemo(() => {
     const items = autoBlocks.find((block) => block.id === "recentAdded")?.items ?? [];
     return items.flatMap((item) => {
@@ -160,7 +197,7 @@ export function QuickplayView({
     return homePins.flatMap<ResolvedPin>((pin) => {
       if (pin.kind === "track") {
         const track = trackMap.get(pin.targetId);
-        if (!track) return [];
+        if (!track) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
         const payload: ContextPayload = {
           kind: "track",
           title: track.title,
@@ -183,7 +220,7 @@ export function QuickplayView({
 
       if (pin.kind === "album") {
         const album = albumMap.get(pin.targetId);
-        if (!album) return [];
+        if (!album) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
         const payload: ContextPayload = {
           kind: "album",
           title: album.album,
@@ -206,7 +243,7 @@ export function QuickplayView({
 
       if (pin.kind === "artist") {
         const artist = artistMap.get(pin.targetId);
-        if (!artist) return [];
+        if (!artist) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
         const payload: ContextPayload = {
           kind: "artist",
           title: artist.artist,
@@ -228,7 +265,7 @@ export function QuickplayView({
 
       if (pin.kind === "podcastFeed") {
         const feed = podcastFeedMap.get(pin.targetId);
-        if (!feed) return [];
+        if (!feed) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
         const updatedDays = feed.latestEpisodeAt
           ? Math.floor((Date.now() - feed.latestEpisodeAt) / 86_400_000)
           : null;
@@ -260,7 +297,7 @@ export function QuickplayView({
       }
 
       const playlist = playlistMap.get(pin.targetId);
-      if (!playlist) return [];
+      if (!playlist) return [unavailablePin(pin, trackPinLabels, trackPinLabelsLoading)];
       const result = resolvePlaylistTracks(playlist, tracks, { favoriteTrackIds, activity });
       const smart = isSmartPlaylist(playlist);
       const payload: ContextPayload = {
@@ -287,7 +324,7 @@ export function QuickplayView({
         liveLine: liveLineFor(result.tracks, result.tracks.length, "歌单"),
       }];
     });
-  }, [activity, albums, artists, favoriteTrackIds, homePins, playlists, podcastFeeds, tracks]);
+  }, [activity, albums, artists, favoriteTrackIds, homePins, playlists, podcastFeeds, tracks, trackPinLabels, trackPinLabelsLoading]);
   const empty = tracks.length === 0 && homePins.length === 0;
   const sections = useMemo(() => [
     "pins",
@@ -323,12 +360,12 @@ export function QuickplayView({
   // Cover and caption share one action: resume the live music session, or
   // start the fallback album. Never restart an album just because the
   // current track happens to be its first song.
-  function handleContinueActivate(event?: MouseEvent<HTMLButtonElement>) {
+  function handleContinueActivate() {
     if (!continueItem) return;
     if (continueTrack) {
       onResumePlayback();
-      if (!reducedMotion && continueTrack.cover_path && event) {
-        const cover = event.currentTarget.querySelector<HTMLElement>(".cover");
+      if (!reducedMotion && continueTrack.cover_path) {
+        const cover = continueCover.current?.querySelector<HTMLElement>(".cover");
         if (cover) registerCoverFlipSource(`cover:${continueTrack.id}`, cover);
       }
       onOpenNowPlaying();
@@ -345,8 +382,10 @@ export function QuickplayView({
       const rect = event.target.getBoundingClientRect();
       event.target.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: rect.left + 12, clientY: rect.bottom }));
     }}>
-      <div className="quickplay-backdrop" ref={panorama.backdropRef} aria-hidden="true" />
-      <div className="quickplay-ghost" ref={panorama.titleRef} aria-hidden="true">quickplay</div>
+      {showBackdrop && <div className="quickplay-backdrop" ref={panorama.backdropRef} aria-hidden="true" />}
+      <div className="quickplay-ghost" ref={panorama.titleRef} aria-hidden="true">
+        <span>qu</span><span>ick</span><span>pl</span><span>ay</span>
+      </div>
       {empty ? (
         <div className="quickplay-empty-content">
           <button onClick={() => onOpenCollection("albums")}>打开收藏并添加音乐</button>
@@ -369,14 +408,12 @@ export function QuickplayView({
           onShiftPin={onShiftPin}
           onResizePin={onResizePin}
           onCustomizePin={onCustomizePin}
-          onUnpin={(item) => {
-            if (item.podcastFeed) onTogglePodcastPin?.(item.pin.targetId);
-            else if (item.payload) onTogglePin(item.payload);
-          }}
+          onUnpin={(item) => onRemovePin(item.pin.id, item.title)}
           onContextMenu={(event, item) => {
             if (item.payload) onContextMenu(event, item.payload);
           }}
           onActivate={(item) => {
+            if (item.unavailable) return;
             if (item.podcastFeed) onOpenPodcastFeed?.(item.pin.targetId);
             else if (item.pin.kind === "track") {
               const track = item.tracks[0];
@@ -397,6 +434,7 @@ export function QuickplayView({
                 }}
               >
               <button
+                ref={continueCover}
                 className="quick-cover-button"
                 data-collection-focus="quick-continue"
                 onClick={handleContinueActivate}
@@ -409,16 +447,12 @@ export function QuickplayView({
                 />
                 <span className="quick-play-cue"><Play size={25} fill="currentColor" /></span>
               </button>
-              <button className="quick-caption" data-collection-focus="quick-continue-caption" title={`${continueTitle}\n${continueSubtitle}`} onClick={() => handleContinueActivate()}>
+              <button className="quick-caption" data-collection-focus="quick-continue-caption" title={`${continueTitle}\n${continueSubtitle}`} onClick={handleContinueActivate}>
                 <strong>{continueTitle}</strong>
                 <span>{continueSubtitle}</span>
               </button>
-              {continueTrack && Number.isFinite(continueDuration) && continueDuration > 0 && <div className="quick-resume-progress"
-                role="progressbar" aria-label="当前歌曲播放进度" aria-valuemin={0} aria-valuemax={continueDuration} aria-valuenow={continueProgress}
-                aria-valuetext={`${formatTime(continueProgress)} / ${formatTime(continueDuration)}`}>
-                <span className="quick-resume-track" aria-hidden="true"><span style={{ width: `${continueProgress / continueDuration * 100}%` }} /></span>
-                <span className="quick-resume-time" aria-hidden="true">{formatTime(continueProgress)} <span>/ {formatTime(continueDuration)}</span></span>
-              </div>}
+              {continueTrack && Number.isFinite(continueDuration) && continueDuration > 0
+                && <ResumeProgress position={progress} duration={continueDuration} />}
               </div>
             </div>
         </article>

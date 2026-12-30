@@ -7,6 +7,7 @@ use std::ffi::c_void;
 use std::mem::size_of_val;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use tauri::Emitter;
 use windows::core::{HSTRING, Result as WindowsResult};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -19,7 +20,7 @@ use windows::Win32::UI::Shell::{
     THBN_CLICKED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    HICON, WM_COMMAND, WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY,
+    HICON, WM_COMMAND, WM_DWMSENDICONICTHUMBNAIL, WM_NCDESTROY, WM_SHOWWINDOW,
 };
 
 pub(super) fn configure_custom_thumbnail(hwnd: HWND) {
@@ -43,6 +44,7 @@ pub(super) fn configure_custom_thumbnail(hwnd: HWND) {
 pub(super) fn schedule_taskbar_refresh(hwnd: isize, data: Arc<TaskbarData>, preview_changed: bool) {
     let app = data.app.clone();
     let _ = app.run_on_main_thread(move || unsafe {
+        if !data.attached.load(Ordering::Acquire) { return; }
         let hwnd = HWND(hwnd as *mut c_void);
         refresh_taskbar(hwnd, &data, false);
         if preview_changed {
@@ -93,27 +95,27 @@ fn taskbar_buttons(data: &TaskbarData) -> [THUMBBUTTON; 4] {
     [
         taskbar_button(
             TASKBAR_PREVIOUS_ID,
-            data.previous_icon,
+            data.previous_icon.0,
             "上一首",
             previous_enabled,
         ),
         taskbar_button(
             TASKBAR_PLAY_PAUSE_ID,
             if is_playing {
-                data.pause_icon
+                data.pause_icon.0
             } else {
-                data.play_icon
+                data.play_icon.0
             },
             if is_playing { "暂停" } else { "播放" },
             has_track,
         ),
-        taskbar_button(TASKBAR_NEXT_ID, data.next_icon, "下一首", next_enabled),
+        taskbar_button(TASKBAR_NEXT_ID, data.next_icon.0, "下一首", next_enabled),
         taskbar_button(
             TASKBAR_FAVORITE_ID,
             if is_favorite {
-                data.favorite_filled_icon
+                data.favorite_filled_icon.0
             } else {
-                data.favorite_icon
+                data.favorite_icon.0
             },
             if is_favorite {
                 "取消喜欢"
@@ -157,6 +159,9 @@ pub(super) unsafe extern "system" fn taskbar_subclass_proc(
     if message == data.taskbar_created_message {
         data.added.store(false, Ordering::Relaxed);
         unsafe { refresh_taskbar(hwnd, data, true) };
+    } else if message == WM_SHOWWINDOW {
+        // Showing or hiding an unfocused WebView need not cause a focus event.
+        let _ = data.app.emit("zone://window-show-changed", ());
     } else if message == WM_DWMSENDICONICTHUMBNAIL {
         let raw_size = lparam.0 as usize;
         let max_width = ((raw_size >> 16) & 0xffff) as u32;
@@ -185,6 +190,7 @@ pub(super) unsafe extern "system" fn taskbar_subclass_proc(
             return LRESULT(0);
         }
     } else if message == WM_NCDESTROY {
+        data.attached.store(false, Ordering::Release);
         unsafe {
             let _ =
                 RemoveWindowSubclass(hwnd, Some(taskbar_subclass_proc), TASKBAR_SUBCLASS_ID);

@@ -39,7 +39,7 @@ function Harness() {
     playlistDialog: dialog, setPlaylistDialog: setDialog, smartPlaylistDialog: smartDialog, setSmartPlaylistDialog: setSmartDialog });
   React.useEffect(() => { playlistApi.setPlaylists(initialPlaylists); api.navigateCollection("playlists"); }, []);
   return api.page === "collection" ? h(CollectionView, {
-    navigation: api.collection, view: api.view, index, queueIds: ["b", "a"], activeTrackId: "b",
+    navigation: api.collection, view: api.view, index, queueEntries: ["b", "a"].map((trackId,index)=>({entryId:trackId+"-"+index,trackId})), activeTrackId: "b", activeQueueEntryId:"b-0",
     onOpen: api.openCollectionEntity, onTravel: api.travelCollection, searchInputRef: api.searchInputRef,
     onQuery: api.setCollectionSearchQuery, onClearSearch: api.clearCollectionSearch, onAddFolder: nothing, isScanning: false, scanNote: "",
     onPlay: (...args) => played.push(args), onPlayTracks: items => played.push(items), onContextMenu: (_, payload) => contexts.push(payload),
@@ -188,7 +188,7 @@ test("playlist keyboard choices and column sorting preserve stored positions, de
   assert.deepEqual([...document.querySelectorAll(".collection-track-row")].map(row => row.dataset.collectionAnchor), original);
   await key(indexButton(), "Home");
   assert.equal(api.selectedPlaylistId, "now");
-  assert.deepEqual([...document.querySelectorAll(".collection-track-row")].map(row => row.dataset.collectionAnchor), ["b", "a"]);
+  assert.deepEqual([...document.querySelectorAll(".collection-track-row")].map(row => row.dataset.collectionAnchor), ["b-0", "a-1"]);
   await key(indexButton(), "ArrowDown");
   assert.equal(api.selectedPlaylistId, "favorites");
   assert.deepEqual(played, []);

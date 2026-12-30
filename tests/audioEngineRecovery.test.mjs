@@ -27,9 +27,11 @@ async function fixture() {
     createMediaElementSource() { sources++;return node(); }
     createGain() { return node(); }
     resume() { this.calls++;return resume ? resume() : Promise.resolve().then(() => { this.state = "running"; }); }
+    suspend() { this.state = "suspended"; return Promise.resolve(); }
   };
   const audio = { paused: false, currentTime: 42, volume: .5 };
-  let props = { audioRef: { current: audio }, volume: .5, progress: 42, isPlaying: true,
+  const nativeRef = { current: null };
+  let props = { audioRef: { current: audio }, nativeRef, volume: .5, progress: 42, isPlaying: true,
     activePlayback: source, activePlaybackSourceKey: "music:one", activeTrackId: "one", visualizerVisible: false };
   const root = createRoot(document.getElementById("root"));
   let mounted = true;
@@ -37,7 +39,7 @@ async function fixture() {
   function Harness() { engine = useAudioEngine(props);return null; }
   const render = () => act(async () => root.render(React.createElement(React.StrictMode, null, React.createElement(Harness))));
   await render();await engine.resumeAudioGraph();
-  return { audio, get engine() { return engine; }, get context() { return context; }, get sources() { return sources; }, get contexts() { return contexts; },
+  return { audio, nativeRef, get engine() { return engine; }, get context() { return context; }, get sources() { return sources; }, get contexts() { return contexts; },
     set resume(value) { resume = value; },
     render: async changes => { props = { ...props, ...changes };await render(); },
     returned: async type => act(async () => (type === "visibilitychange" || type === "zone-window-visibility" ? document : window).dispatchEvent(new window.Event(type))),
@@ -115,5 +117,33 @@ test("paused media, podcast sleep ownership and hidden pages cannot trigger musi
     Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
     await h.returned("focus");
     assert.equal(h.context.calls, 0);
+  } finally { await h.close(); }
+});
+
+test("music recovery must not resume the compatibility device during native ownership or a pending handoff", async () => {
+  const h = await fixture();
+  try {
+    h.context.state = "suspended";
+    h.nativeRef.current = {};
+    await h.returned("focus");
+    await h.returned("zone-window-visibility");
+    await h.engine.resumeAudioGraph();
+    assert.equal(h.context.calls, 0, "native playback owns audio output");
+    assert.equal(h.context.state, "suspended");
+    h.nativeRef.current = null;
+    let finish;
+    h.resume = () => new Promise(resolve => { finish = () => { h.context.state = "running"; resolve(); }; });
+    const pending = h.engine.resumeAudioGraph();
+    await Promise.resolve();
+    assert.equal(h.context.calls, 1);
+    h.nativeRef.current = {};
+    finish();
+    await pending;
+    assert.equal(h.context.state, "suspended", "late WebAudio resume is suspended again after native takeover");
+    h.nativeRef.current = null;
+    h.resume = undefined;
+    await h.returned("focus");
+    assert.equal(h.context.calls, 2);
+    assert.equal(h.context.state, "running", "compatible playback can recover again after native ownership ends");
   } finally { await h.close(); }
 });

@@ -14,7 +14,7 @@ export function CollectionTrackList({
   tracks, activeTrackId, onPlay, onContextMenu, favoriteTrackIds, onToggleFavorite,
   compact = false, label = "歌曲", emptyText = "暂无歌曲", listKey = label, playbackTracks,
   onReorder, scrollable = true, sort, onSortChange, showGenre = false, windowed = false,
-  orderKey, numberMode = "position", trackPositions,
+  orderKey, numberMode = "position", trackPositions, rowIds, activeRowId,
 }: {
   tracks: Track[];
   activeTrackId: string | null;
@@ -36,6 +36,8 @@ export function CollectionTrackList({
   orderKey?: string;
   numberMode?: "position" | "album";
   trackPositions?: ReadonlyMap<string, number>;
+  rowIds?: string[];
+  activeRowId?: string | null;
 }) {
   const context = useCollectionContext();
   const [selectedId, setSelectedId] = useState<string | null>(() => context?.navigation.location.surface.selections[listKey] || null);
@@ -105,22 +107,24 @@ export function CollectionTrackList({
       : event.key === "End" ? tracks.length - 1 : null;
     if (next === null) return;
     event.preventDefault();
-    setSelectedId(tracks[next].id);
-    rows.reveal(next, `track:${listKey}:${tracks[next].id}`);
+    const rowId = rowIds?.[next] ?? tracks[next].id;
+    setSelectedId(rowId);
+    rows.reveal(next, `track:${listKey}:${rowId}`);
   }
 
   const trackRows = tracks.length === 0 ? <p className="collection-empty">{emptyText}</p> : tracks.slice(rows.start, rows.end).map((track, offset) => {
     const index = rows.start + offset;
-    const playing = track.id === activeTrackId;
+    const rowId = rowIds?.[index] ?? track.id;
+    const playing = rowIds ? rowId === activeRowId : track.id === activeTrackId;
     const favorite = favoriteTrackIds?.has(track.id) ?? false;
     const duration = track.duration_seconds;
     const number = numberMode === "album" ? Number.isInteger(track.track_number) && (track.track_number ?? -1) >= 0 ? track.track_number : null
-      : (trackPositions?.get(track.id) ?? index) + 1;
+      : (trackPositions?.get(rowId) ?? index) + 1;
     const artist = context?.index.artistsByName.get(track.artist);
     const album = context?.index.albumByTrackId.get(track.id);
     return (
-      <div key={track.id} role="listitem" aria-posinset={index + 1} aria-setsize={tracks.length} data-collection-anchor={track.id} data-touch-menu
-        className={`collection-track-row${selectedId === track.id ? " selected" : ""}${playing ? " playing" : ""}`}
+      <div key={rowId} data-queue-entry-id={rowIds ? rowId : undefined} role="listitem" aria-posinset={index + 1} aria-setsize={tracks.length} data-collection-anchor={rowId} data-touch-menu
+        className={`collection-track-row${selectedId === rowId ? " selected" : ""}${playing ? " playing" : ""}`}
         onContextMenu={(event) => {
           if (touchTap.current) touchTap.current.valid = false;
           onContextMenu(event, track);
@@ -132,13 +136,13 @@ export function CollectionTrackList({
             suppressClick.current = false;
             lastTouchPlayback.current = null;
             touchTap.current = event.pointerType === "touch" && event.isPrimary && event.button === 0
-              ? { id: event.pointerId, trackId: track.id, x: event.clientX, y: event.clientY, valid: true, released: false } : null;
+              ? { id: event.pointerId, trackId: rowId, x: event.clientX, y: event.clientY, valid: true, released: false } : null;
             if (onReorder && event.button === 0 && event.pointerType !== "touch") pendingDrag.current = {
               id: track.id, row: event.currentTarget.parentElement!, pointerId: event.pointerId, x: event.clientX, y: event.clientY,
             };
           }}
-          data-collection-focus={`track:${listKey}:${track.id}`}
-          aria-pressed={selectedId === track.id}
+          data-collection-focus={`track:${listKey}:${rowId}`}
+          aria-pressed={selectedId === rowId}
           aria-current={playing ? "true" : undefined}
           title={`${track.title} · ${track.artist} · ${track.album}`}
           onClick={(event) => {
@@ -146,17 +150,17 @@ export function CollectionTrackList({
             suppressClick.current = false;
             const tap = touchTap.current;
             touchTap.current = null;
-            if (tap && (!tap.valid || !tap.released || tap.trackId !== track.id)) return;
-            setSelectedId(track.id);
+            if (tap && (!tap.valid || !tap.released || tap.trackId !== rowId)) return;
+            setSelectedId(rowId);
             if (tap) {
-              lastTouchPlayback.current = track.id;
+              lastTouchPlayback.current = rowId;
               onPlay(track, playbackTracks || tracks);
               return;
             }
             // Native keyboard/assistive activation emits a click with detail 0.
             if (event.detail === 0) onPlay(track, playbackTracks || tracks);
           }}
-          onDoubleClick={() => { if (lastTouchPlayback.current !== track.id) onPlay(track, playbackTracks || tracks); }}
+          onDoubleClick={() => { if (lastTouchPlayback.current !== rowId) onPlay(track, playbackTracks || tracks); }}
           onKeyDown={(event) => navigate(event, index)}>
           <span className="collection-track-number" aria-label={playing ? "当前曲目" : undefined}>
             {playing && numberMode !== "album" && !trackPositions ? <Play size={11} fill="currentColor" /> : number === null ? "—" : String(number).padStart(2, "0")}
@@ -165,23 +169,23 @@ export function CollectionTrackList({
         </button>
         {!compact && <>
           <span className="collection-track-artist" title={track.artist}>{artist ? <CollectionLink entity={artistReference(artist)}
-            focusKey={`artist:${listKey}:${track.id}`}>{track.artist}</CollectionLink> : track.artist}</span>
+            focusKey={`artist:${listKey}:${rowId}`}>{track.artist}</CollectionLink> : track.artist}</span>
           <span className="collection-track-album" title={track.album}>{album ? <CollectionLink entity={albumReference(album)}
-            focusKey={`album:${listKey}:${track.id}`}>{track.album}</CollectionLink> : track.album}</span>
+            focusKey={`album:${listKey}:${rowId}`}>{track.album}</CollectionLink> : track.album}</span>
           {showGenre && <span className="collection-track-genre" title={collectionGenreNames(track).join(" / ") || "未知流派"}>
             {collectionGenreNames(track).join(" / ") || "未知流派"}
           </span>}
         </>}
         <span className="collection-track-duration">{duration && Number.isFinite(duration) && duration > 0 ? formatTime(duration) : "—"}</span>
         <div className="collection-track-actions">{context && <button type="button" className="collection-track-info" aria-label={`查看歌曲 ${track.title}`}
-          data-collection-focus={`info:${listKey}:${track.id}`} onClick={() => context.open({ kind: "track", id: track.id })}>
+          data-collection-focus={`info:${listKey}:${rowId}`} onClick={() => context.open({ kind: "track", id: track.id })}>
           <Info size={15} />
         </button>}
         {onToggleFavorite && <button type="button"
           className={`collection-track-favorite${favorite ? " active" : ""}`}
           aria-label={`${favorite ? "取消喜欢" : "喜欢"} ${track.title}`}
           aria-pressed={favorite}
-          data-collection-focus={`favorite:${listKey}:${track.id}`}
+          data-collection-focus={`favorite:${listKey}:${rowId}`}
           onClick={() => onToggleFavorite(track)}>
           <Heart size={15} fill={favorite ? "currentColor" : "none"} />
         </button>}</div>

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { NOW_PLAYING_MOTION } from "../motion/tokens";
 import { useReducedMotion } from "../motion/useReducedMotion";
+import type { CollectionIndex } from "../utils/collectionEntities";
 import type { Track } from "../types";
 import {
   advanceArtistPhotoOpacity,
@@ -18,6 +19,7 @@ import {
 import { isDocumentVisible, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 import { createIrisGpuRenderer, irisMediaImageSize, type IrisMediaImage, type IrisGpuRenderer, type IrisQuad, type IrisProjectedVertex } from "../utils/irisGpuRenderer";
 import { advanceMosaicLightClips, advanceMosaicPalette, createMosaicPaletteClock, type MosaicPaletteClock, type MosaicLightClips, type MosaicLightClip } from "../utils/mosaicPalette";
+import { retireAfterDeparture } from "../motion/surfaceSnapshot";
 import { advanceArtistTypography, artistTypographyLayers, artistTypographyModel, createArtistTypographyClock,
   type ArtistTypographyClock, type ArtistTypographyKind } from "../utils/artistTypography";
 import { artistTypographyQuads, createArtistTypographyAtlas, drawArtistTypography, type ArtistTypographyAtlas } from "../utils/artistTypographyAtlas";
@@ -25,7 +27,8 @@ import type { IrisTypography } from "../utils/irisGpuRenderer";
 
 const MAX_DECODED_PHOTO_EDGE = 1600;
 
-export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqueChange }: {
+export function NowPlayingArtistCanvas({ tracks, activeTrack, collectionIndex, isPlaying, onOpaqueChange }: {
+  collectionIndex?: CollectionIndex;
   tracks: Track[];
   activeTrack: Track | null;
   isPlaying: boolean;
@@ -34,7 +37,7 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqu
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const reduced = useReducedMotion();
   const artist = nowPlayingArtistIdentity(activeTrack);
-  const paths = useMemo(() => selectNowPlayingArtistPhotos(tracks, activeTrack), [tracks, activeTrack]);
+  const paths = useMemo(() => selectNowPlayingArtistPhotos(tracks, activeTrack, collectionIndex), [tracks, activeTrack, collectionIndex]);
   const poolKey = paths.join("\0");
   const artistRef = useRef<string | null>(null);
   const sceneRef = useRef(createArtistPhotoScene());
@@ -108,7 +111,7 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqu
     const wantedPaths = paths;
     if (wantedPaths.length < 2) {
       decodingRef.current = false;
-      retireScene();
+      if (!changedArtist) retireScene();
       invalidateRef.current();
       return () => controller.abort();
     }
@@ -145,8 +148,19 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqu
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    const context = canvas?.getContext("2d");
-    if (!canvas || !context) return;
+    if (!canvas) return;
+    let surface: CanvasRenderingContext2D | null = null;
+    const release = () => {
+      if (canvas.width || canvas.height) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      surface = null;
+      fallbackSurfaceRef.current = null;
+      retiredRef.current = null;
+      canvas.style.opacity = "0";
+      notifyOpaque(false);
+    };
     let request: number | null = null;
     let lastTime: number | null = null;
     let resolutionQuery: MediaQueryList | null = null;
@@ -164,13 +178,29 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqu
         paletteClockRef.current!.target, delta, playing, motionReduced);
       setArtistPhotoOpacityTarget(opacityRef.current, scene.current ? 1 : 0);
       advanceArtistPhotoOpacity(opacityRef.current, delta, motionReduced);
+      const current = scene.current ? imagesRef.current.get(scene.current) : null;
+      const sceneRunning = playing && !motionReduced && (Boolean(scene.current)
+        || ((decodingRef.current || scene.paths.length >= 2) && scene.waitMs < NOW_PLAYING_MOTION.artistGridDelay));
+      // Preserve the scene clock and retired pixels, but don't allocate a
+      // full-resolution surface until there is a frame to composite.
+      if (!current && !(retiredRef.current && opacityRef.current.value > 0)) {
+        release();
+        if (!decodingRef.current && scene.paths.length < 2) imagesRef.current.clear();
+        if (sceneRunning) request = window.requestAnimationFrame(draw);
+        else lastTime = null;
+        return;
+      }
       const { width, height, dpr, dpiScale } = sizeRef.current;
+      const pixelWidth = Math.floor(width * dpr), pixelHeight = Math.floor(height * dpr);
+      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
+      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
+      const context = surface ??= canvas.getContext("2d");
+      if (!context) { lastTime = null; notifyOpaque(false); return; }
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
       context.clearRect(0, 0, width, height);
       context.imageSmoothingEnabled = true;
       context.imageSmoothingQuality = "high";
       context.globalAlpha = 1;
-      const current = scene.current ? imagesRef.current.get(scene.current) : null;
       let textRunning = false;
       const typography = (lighting: MosaicLightClip | null, outgoing = false): IrisTypography[] => {
         if (!lighting) return [];
@@ -200,7 +230,7 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqu
         const currentText = typography(lightClipsRef.current.current);
         if (!rendererAttemptedRef.current) {
           rendererAttemptedRef.current = true;
-          try { rendererRef.current = createIrisGpuRenderer(canvas.ownerDocument); }
+          try { rendererRef.current = createIrisGpuRenderer(canvas.ownerDocument, undefined, "artist"); }
           catch { rendererRef.current = null; }
         }
         const renderer = rendererRef.current;
@@ -257,8 +287,6 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqu
       for (const path of imagesRef.current.keys()) {
         if (!scene.paths.includes(path) && path !== scene.current && path !== scene.previous) imagesRef.current.delete(path);
       }
-      const sceneRunning = playing && !motionReduced && (Boolean(scene.current)
-        || ((decodingRef.current || scene.paths.length >= 2) && scene.waitMs < NOW_PLAYING_MOTION.artistGridDelay));
       if (sceneRunning || scene.previous || textRunning || opacityRef.current.value !== opacityRef.current.target) {
         request = window.requestAnimationFrame(draw);
       } else lastTime = null;
@@ -286,9 +314,6 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqu
       const dpr = Math.min(dpiScale, 2);
       if (sizeRef.current.width === width && sizeRef.current.height === height && sizeRef.current.dpiScale === dpiScale) return;
       sizeRef.current = { width, height, dpr, dpiScale };
-      const pixelWidth = Math.floor(width * dpr), pixelHeight = Math.floor(height * dpr);
-      if (canvas.width !== pixelWidth) canvas.width = pixelWidth;
-      if (canvas.height !== pixelHeight) canvas.height = pixelHeight;
       // A geometry notification is also a bounded opportunity to recover a
       // lost GPU context. Failed frames otherwise sleep with the Canvas fallback.
       if (!rendererRef.current?.available) rendererAttemptedRef.current = false;
@@ -315,12 +340,11 @@ export function NowPlayingArtistCanvas({ tracks, activeTrack, isPlaying, onOpaqu
       resetRenderer();
       atlasRef.current.clear();
       typographyRef.current = new WeakMap();
-      fallbackSurfaceRef.current = null;
-      notifyOpaque(false);
+      retireAfterDeparture(canvas, release);
     };
   }, []);
 
-  return <canvas ref={canvasRef} className="now-artist-canvas is-fallback" aria-hidden="true" />;
+  return <canvas ref={canvasRef} width={0} height={0} className="now-artist-canvas is-fallback" aria-hidden="true" />;
 }
 
 function artistPhotoVertices(image: IrisMediaImage, motion: ArtistPhotoMotion, elapsedMs: number,

@@ -13,7 +13,7 @@ import type { CollectionIndex } from "../utils/collectionEntities";
 import { formatTime } from "../utils/music";
 import { podcastArtworkSrc } from "../utils/podcastArtwork";
 import { resolvePlaylistTracks } from "../utils/smartPlaylist";
-import type { AppPage, Playlist, PodcastPlayback, PodcastPlaybackStatus, PodcastQueueItem, RepeatMode, Track, TrackActivityMap } from "../types";
+import type { AppPage, Playlist, PodcastPlayback, PodcastPlaybackStatus, PodcastQueueItem, QueueEntry, RepeatMode, Track, TrackActivityMap } from "../types";
 
 type Screen = "now" | "music" | "queue";
 type Category = "albums" | "artists" | "tracks" | "playlists";
@@ -27,7 +27,8 @@ type Props = {
   activity: TrackActivityMap;
   favoriteTrackIds: ReadonlySet<string>;
   track: Track | null;
-  queueIds: string[];
+  queueEntries: QueueEntry[];
+  activeQueueEntryId: string | null;
   episode: PodcastPlayback | null;
   podcastQueue: PodcastQueueItem[];
   podcastStatus: PodcastPlaybackStatus;
@@ -41,6 +42,7 @@ type Props = {
   shuffle: boolean;
   repeat: RepeatMode;
   onPlay: (track: Track, tracks?: Track[]) => void;
+  onPlayQueueTrack: (entry: QueueEntry) => void;
   onPlayTracks: (tracks: Track[]) => void;
   onToggleFavorite: (track: Track) => void;
   onPlayPause: () => void;
@@ -85,7 +87,8 @@ export function CompactPlayerView(props: Props) {
     id: playlist.id, title: playlist.name,
     tracks: resolvePlaylistTracks(playlist, index.tracks, { favoriteTrackIds, activity }).tracks,
   })), [playlists, index, favoriteTrackIds, activity]);
-  const queueTracks = useMemo(() => props.queueIds.flatMap(id => index.trackById.get(id) ?? []), [props.queueIds, index]);
+  const queueEntries = useMemo(() => props.queueEntries.filter(entry => index.trackById.has(entry.trackId)), [props.queueEntries, index]);
+  const queueTracks = useMemo(() => queueEntries.map(entry => index.trackById.get(entry.trackId)!), [queueEntries, index]);
   const groups = useMemo(() => category === "albums" ? index.albums.map(album => ({ id: album.key, title: album.album, subtitle: album.artist, tracks: album.tracks, art: album.coverPath }))
     : category === "artists" ? index.artists.map(artist => ({ id: artist.artist, title: artist.artist, subtitle: `${artist.albums.length} 张专辑`, tracks: artist.tracks, art: artist.imagePath || artist.tracks.find(item => item.cover_path)?.cover_path }))
     : playlistEntries.map(playlist => ({ ...playlist, subtitle: `${playlist.tracks.length} 首歌曲`, art: playlist.tracks.find(item => item.cover_path)?.cover_path })), [category, index, playlistEntries]);
@@ -205,18 +208,21 @@ export function CompactPlayerView(props: Props) {
   function play(item: Track, source: Track[]) {
     props.onPlay(item, source);
   }
-  function trackRows(items: Track[], source = items) {
-    return <div className="compact-track-list">{items.map((item, i) => <div className="compact-track-row" key={item.id}>
-      <Button variant="ghost" className="compact-track" disabled={!ready} onClick={() => play(item, source)}
-        title={`${item.title} · ${item.artist}`} aria-current={!episode && item.id === track?.id ? "true" : undefined}>
-        <span className="compact-track-number">{!episode && item.id === track?.id ? <Play size={12} fill="currentColor" /> : i + 1}</span>
+  function trackRows(items: Track[], source = items, entries?: QueueEntry[]) {
+    return <div className="compact-track-list">{items.map((item, i) => {
+      const entry = entries?.[i];
+      const current = !episode && (entry ? entry.entryId === props.activeQueueEntryId : item.id === track?.id);
+      return <div className="compact-track-row" key={entry?.entryId ?? item.id} data-queue-entry-id={entry?.entryId}>
+      <Button variant="ghost" className="compact-track" disabled={!ready} onClick={() => entry ? props.onPlayQueueTrack(entry) : play(item, source)}
+        title={`${item.title} · ${item.artist}`} aria-current={current ? "true" : undefined}>
+        <span className="compact-track-number">{current ? <Play size={12} fill="currentColor" /> : i + 1}</span>
         <span className="compact-row-copy"><strong>{item.title}</strong><small>{item.artist}</small></span>
         <span className="compact-track-time">{item.duration_seconds ? formatTime(item.duration_seconds) : ""}</span>
       </Button>
       <Button variant="ghost" className="compact-favorite" title={favoriteTrackIds.has(item.id) ? "取消收藏" : "收藏"}
         aria-label={`${favoriteTrackIds.has(item.id) ? "取消收藏" : "收藏"}：${item.title}`} aria-pressed={favoriteTrackIds.has(item.id)}
         onClick={() => props.onToggleFavorite(item)}><Heart size={14} fill={favoriteTrackIds.has(item.id) ? "currentColor" : "none"} /></Button>
-    </div>)}</div>;
+    </div>})}</div>;
   }
 
   return <main className={`compact-player${focusedNow ? " is-focused" : ""}`} aria-label="小屏播放器">
@@ -281,7 +287,7 @@ export function CompactPlayerView(props: Props) {
           {podcastQueue.filter(item => item.episode.id !== episode.episodeId).map(({ episode: item }) => <Button variant="ghost" className="compact-episode" key={item.id}
             onClick={() => props.onPlayEpisode(item.id)}><span className="compact-row-copy"><strong>{item.title}</strong><small>{item.feedTitle}</small></span></Button>)}
           {!podcastQueue.some(item => item.episode.id !== episode.episodeId) ? <p className="compact-empty-label">没有待播单集</p> : null}
-        </> : <>{trackRows(queueTracks, queueTracks)}{!queueTracks.length ? <p className="compact-empty-label">队列为空</p> : null}
+        </> : <>{trackRows(queueTracks, queueTracks, queueEntries)}{!queueTracks.length ? <p className="compact-empty-label">队列为空</p> : null}
           {podcastQueue.length ? <><div className="compact-list-heading"><span>播客待播</span></div>{podcastQueue.map(({ episode: item }) => <Button variant="ghost" className="compact-episode" key={item.id}
             onClick={() => props.onPlayEpisode(item.id)}><span className="compact-row-copy"><strong>{item.title}</strong><small>{item.feedTitle}</small></span></Button>)}</> : null}</>}
       </section> : null}

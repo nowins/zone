@@ -1,5 +1,5 @@
 import { MAX_HOME_PINS } from "../constants.js";
-import type { ContextPayload, HomePin, HomePinCustomization, HomePinKind, HomePinSize, Playlist, Track } from "../types";
+import type { ContextPayload, HomePin, HomePinCustomization, HomePinKind, HomePinSize, Playlist } from "../types";
 import { albumKey } from "./music.js";
 
 const HOME_PIN_KINDS = new Set<HomePinKind>([
@@ -12,6 +12,10 @@ const HOME_PIN_KINDS = new Set<HomePinKind>([
 
 export function homePinId(kind: HomePinKind, targetId: string) {
   return `${kind}:${targetId}`;
+}
+
+export function trackPinIdsKey(pins: readonly HomePin[]) {
+  return JSON.stringify(pins.filter(pin => pin.kind === "track").map(pin => pin.targetId).sort());
 }
 
 /** Size ladder for quickplay tiles, smallest to largest. */
@@ -110,19 +114,14 @@ export function normalizeHomePins(value: unknown): HomePin[] {
   return result;
 }
 
-export function reconcileHomePins(pins: HomePin[], tracks: Track[], playlists: Playlist[]) {
-  const trackIds = new Set(tracks.map((track) => track.id));
-  const albumIds = new Set(tracks.map((track) => albumKey(track.album, track.album_artist ?? track.artist)));
-  const artists = new Set(tracks.map((track) => track.artist));
+export function reconcileHomePins(pins: HomePin[], playlists: Playlist[]) {
   const playlistIds = new Set(playlists.map((playlist) => playlist.id));
 
   return normalizeHomePins(pins).filter((pin) => {
-    if (pin.kind === "track") return trackIds.has(pin.targetId);
-    if (pin.kind === "album") return albumIds.has(pin.targetId);
-    if (pin.kind === "artist") return artists.has(pin.targetId);
-    // Podcast feeds live in SQLite, not in the music library snapshot; their
-    // existence is reconciled by the podcast-aware loader in App.
-    if (pin.kind === "podcastFeed") return true;
+    // Track, album and artist availability fluctuates with scans. The board
+    // resolves visible entities independently; only a deleted playlist is
+    // authoritative here. Podcast feed deletion is handled by its loader.
+    if (pin.kind !== "playlist") return true;
     return playlistIds.has(pin.targetId);
   });
 }

@@ -60,7 +60,7 @@ test("touch taps play once with the browsing source while scrolling, cancellatio
 
 test("collection rows separate selection, playback and favorite actions", async t => {
   const played = [], favorites = [];
-  await mount(t, h(CollectionTrackList, { tracks, activeTrackId: "a", onPlay: (...args) => played.push(args),
+  await mount(t, h(CollectionTrackList, { tracks, activeTrackId: "a", activeQueueEntryId:"a-0", onPlay: (...args) => played.push(args),
     onContextMenu() {}, favoriteTrackIds: new Set(["a"]), onToggleFavorite: track => favorites.push(track.id) }));
   await click(mainRows()[1]);
   assert.equal(played.length, 0);
@@ -106,35 +106,61 @@ test("album tiles expose independent keyboard selection, details and playback wi
   assert.equal(document.querySelector("button button"), null);
 });
 
-test("all collection views keep their own playback source and right-click context", async t => {
-  const played = [], contexts = [];
+test("collection sources stay intact but current queue selection is cursor-only", async t => {
+  const played = [], queuePlayed = [], playedAll = [], contexts = [];
   const albumTracks = [tracks[0], tracks[2]];
   const props = {
     index: buildCollectionIndex(tracks), tracks, libraryTracks: tracks, albums: [{ key: "album", album: "白日梦蓝", artist: "刺猬", tracks: albumTracks }],
-    artists: [{ artist: "刺猬", tracks: albumTracks }], queueIds: ["b", "a"], activeTrackId: "b",
+    artists: [{ artist: "刺猬", tracks: albumTracks }], queueEntries: ["b", "a"].map((trackId,index)=>({entryId:trackId+"-"+index,trackId})), activeTrackId: "b", activeQueueEntryId:"b-0",
     selectedAlbumKey: "album", selectedArtistName: "刺猬", selectedPlaylistId: "now",
-    playlists: [], trackActivity: {}, favoriteTrackIds: new Set(),
+    playlists: [{ id: "custom", name: "Custom", trackIds: [tracks[2].id, tracks[0].id] }], trackActivity: {}, favoriteTrackIds: new Set(),
     onOpen() {}, onSelectAlbum() {}, onSelectPlaylist() {}, onCreatePlaylist() {}, onEditSmartPlaylist() {}, onRefreshSmartPlaylist() {}, onToggleFavorite() {},
-    onPlay: (...args) => played.push(args), onPlayTracks() {}, onContextMenu: (_, payload) => contexts.push(payload),
+    onPlay: (...args) => played.push(args), onPlayQueueTrack: (...args) => queuePlayed.push(args), onPlayTracks: items => playedAll.push(items), onContextMenu: (_, payload) => contexts.push(payload),
   };
   const root = await mount(t, null);
-  for (const [view, expected] of [["songs", [tracks[0], tracks[2], tracks[1]]], ["playlists", [tracks[1], tracks[0]]]]) {
-    await act(async () => root.render(h(React.StrictMode, null, h(LibraryView, { ...props, key: view, view }))));
-    const before = played.length;
+  for (const [view, playlistId, expected] of [
+    ["songs", "now", [tracks[0], tracks[2], tracks[1]]],
+    ["playlists", "now", [tracks[1], tracks[0]]],
+    ["playlists", "custom", [tracks[2], tracks[0]]],
+  ]) {
+    await act(async () => root.render(h(React.StrictMode, null, h(LibraryView, {
+      ...props, key: view + playlistId, view, selectedPlaylistId: playlistId,
+    }))));
+    const before = played.length, beforeQueue = queuePlayed.length;
+    const cursorOnly = view === "playlists" && playlistId === "now";
     await click(mainRows()[0]);
     assert.equal(played.length, before, view);
+    assert.equal(queuePlayed.length, beforeQueue, view);
     await click(mainRows()[0], 0);
-    assert.deepEqual(played.at(-1), [expected[0], expected], view);
+    if (cursorOnly) {
+      assert.equal(played.length, before);
+      assert.deepEqual(queuePlayed.at(-1), [{entryId:expected[0].id+"-0",trackId:expected[0].id}], "existing queue item selects its occurrence only");
+    } else {
+      assert.equal(queuePlayed.length, beforeQueue);
+      assert.deepEqual(played.at(-1), [expected[0], expected], view);
+    }
     await click(mainRows()[0], 1, "contextmenu");
     assert.deepEqual(contexts.at(-1).playbackTracks, expected, view);
-    if (view === "playlists") assert.equal(contexts.at(-1).playlistId, "now");
+    if (view === "playlists") assert.equal(contexts.at(-1).playlistId, playlistId);
+    if (view === "playlists") {
+      const sourceCount=playedAll.length,occurrenceCount=queuePlayed.length;
+      await click(document.querySelector(".playlist-header-actions button:first-child"),0);
+      if (cursorOnly) {
+        assert.equal(playedAll.length,sourceCount,"Play All in the existing queue is not a new source");
+        assert.equal(queuePlayed.length,occurrenceCount+1);
+        assert.deepEqual(queuePlayed.at(-1),[{entryId:"b-0",trackId:"b"}]);
+      } else {
+        assert.equal(playedAll.length,sourceCount+1);
+        assert.deepEqual(playedAll.at(-1),expected);
+      }
+    }
   }
 });
 
 test("an empty queue retains its heading, with a disabled play action and no fabricated duration", async t => {
-  await mount(t, h(LibraryView, { view: "playlists", index: buildCollectionIndex([]), playlists: [], queueIds: [],
+  await mount(t, h(LibraryView, { view: "playlists", index: buildCollectionIndex([]), playlists: [], queueEntries: [].map((trackId,index)=>({entryId:trackId+"-"+index,trackId})),
     selectedPlaylistId: "now", activeTrackId: null, favoriteTrackIds: new Set(), trackActivity: {},
-    onPlay() {}, onPlayTracks() {}, onContextMenu() {}, onToggleFavorite() {}, onCreatePlaylist() {} }));
+    onPlay() {}, onPlayQueueTrack() {}, onPlayTracks() {}, onContextMenu() {}, onToggleFavorite() {}, onCreatePlaylist() {} }));
   assert.equal(document.querySelector(".playlist-heading h2").textContent, "正在播放");
   assert.equal(document.querySelector(".playlist-header-actions button").disabled, true);
   assert.equal(mainRows().length, 0);
@@ -148,7 +174,7 @@ test("smart playlist header actions retain the selected rules and resolved playb
     smart: { match: "all", rules: [{ id: "artist", field: "artist", operator: "equals", value: "刺猬" }],
       order: "title", limitKind: "tracks", limitValue: 20, maxPerArtist: 20, maxPerAlbum: 20,
       preferFavorites: false, avoidSkipped: false, rotateDaily: false, rotationSeed: 0 } };
-  await mount(t, h(LibraryView, { view: "playlists", index: buildCollectionIndex(tracks), playlists: [playlist], queueIds: [],
+  await mount(t, h(LibraryView, { view: "playlists", index: buildCollectionIndex(tracks), playlists: [playlist], queueEntries: [].map((trackId,index)=>({entryId:trackId+"-"+index,trackId})),
     selectedPlaylistId: "smart", activeTrackId: null, favoriteTrackIds: new Set(), trackActivity: {},
     onPlay() {}, onPlayTracks: items => played.push(items), onContextMenu() {}, onToggleFavorite() {}, onCreatePlaylist() {},
     onEditSmartPlaylist: id => edited.push(id), onRefreshSmartPlaylist: id => refreshed.push(id) }));

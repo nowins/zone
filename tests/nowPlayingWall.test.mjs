@@ -1,9 +1,38 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { buildCollectionIndex } from "../.tmp/visualizer-tests/utils/collectionEntities.js";
+import { selectNowPlayingArtistPhotos } from "../.tmp/visualizer-tests/utils/nowPlayingArtist.js";
 import {
   buildNowPlayingWall,
   NOW_PLAYING_WALL_TILE_COUNT,
 } from "../.tmp/visualizer-tests/utils/nowPlayingWall.js";
+
+test("indexed selection matches source order, shared credits, sparse art and queue-only siblings without a library scan", () => {
+  const items = Array.from({length: 10000}, (_, i) => ({
+    ...makeTrack(String(i), "歌手" + (i % 7), "专辑" + Math.floor(i / 8), i % 17 === 0 ? "art" + i : null),
+    track_number: 8 - i % 8, album_artist: "歌手" + Math.floor(i / 8) % 9,
+    artist_images: i % 31 ? [] : [{ path: "photo" + i }],
+  }));
+  let visits = 0;
+  const tracks = new Proxy(items, { get(source, prop) {
+    if (typeof prop === "string" && /^\d+$/.test(prop)) visits++;
+    return source[prop];
+  }});
+  const index = buildCollectionIndex(tracks);
+  const sibling = { ...items[11], id: "other", cover_path: "queue.jpg" };
+  const queue = [sibling, ...items.slice(6, 44)];
+  const serialized = JSON.stringify(queue);
+  visits = 0;
+  for (const active of [null, items[13], items[110], items[9831], sibling]) {
+    assert.deepEqual(buildNowPlayingWall(tracks, active, queue, index), buildNowPlayingWall(items, active, queue));
+    assert.deepEqual(selectNowPlayingArtistPhotos(tracks, active, index), selectNowPlayingArtistPhotos(items, active));
+  }
+  assert.equal(visits, 0, "changing the active track must not traverse the full library again");
+  assert.equal(JSON.stringify(queue), serialized);
+  const emptyCredit = [{ ...items[0], album_artist: "" }, items[2]];
+  assert.deepEqual(buildNowPlayingWall(emptyCredit, emptyCredit[0], [], buildCollectionIndex(emptyCredit)),
+    buildNowPlayingWall(emptyCredit, emptyCredit[0]));
+});
 
 test("the wall bounds its artwork pool to twenty slots in a large library", () => {
   const tracks = Array.from({ length: 200 }, (_, index) => makeTrack(`${index}`, "Artist", `Album ${index}`, `${index}.jpg`));

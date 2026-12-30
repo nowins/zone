@@ -1,4 +1,5 @@
 import { useEffect, useRef } from "react";
+import { retireAfterDeparture } from "../motion/surfaceSnapshot";
 import { NOW_PLAYING_MOTION } from "../motion/tokens";
 import { useReducedMotion } from "../motion/useReducedMotion";
 import { getVisualizerFrame, isDocumentVisible, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
@@ -34,8 +35,10 @@ export function AudioGlowCanvas({ isPlaying, volume }: { isPlaying: boolean; vol
   }, []);
 
   useEffect(() => {
-    const canvas = canvasRef.current, context = canvas?.getContext("2d");
-    if (!canvas || !context) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    let context: CanvasRenderingContext2D | null = null;
+    let paintedHeight = 0;
     const orange = new ZuneGlowAnimator("orange"), pink = new ZuneGlowAnimator("pink");
     let textures: (HTMLCanvasElement | null)[] | null = null;
     let sourceKey: string | null | undefined;
@@ -48,9 +51,19 @@ export function AudioGlowCanvas({ isPlaying, volume }: { isPlaying: boolean; vol
       const input = active ? frame.glowBands ?? EMPTY_GLOW_BANDS : EMPTY_GLOW_BANDS;
       const levels = [orange.update(time, input), pink.update(time, input)];
       const { width, height, dpr } = sizeRef.current;
-      if (width > 1 && height > 1) {
-        context.setTransform(dpr, 0, 0, dpr, 0, 0); context.clearRect(0, 0, width, height);
-        if (orange.active || pink.active) {
+      const lit = orange.active || pink.active;
+      if (width > 1 && height > 1 && (paintedHeight > 0 || lit)) {
+        context ??= canvas.getContext("2d");
+        if (!context) return;
+        context.setTransform(dpr, 0, 0, dpr, 0, 0);
+        if (paintedHeight > 0) {
+          // All sprites are bottom-aligned. Include the filtered edge at fractional DPR.
+          const top = Math.max(0, Math.floor(height - paintedHeight) - 1);
+          context.clearRect(0, top, width, height - top);
+        }
+        const wasLit = paintedHeight > 0;
+        paintedHeight = 0;
+        if (lit) {
           textures ??= [createZuneGlowTexture("orange"), createZuneGlowTexture("pink")];
           // Source-over plus the shared CSS screen layer is a Zone adaptation.
           context.globalCompositeOperation = "source-over";
@@ -62,12 +75,14 @@ export function AudioGlowCanvas({ isPlaying, volume }: { isPlaying: boolean; vol
               if (sprite.alpha <= 0 || sprite.height <= 0) continue;
               context.globalAlpha = sprite.alpha;
               context.drawImage(texture, sprite.x, height - sprite.height, sprite.width, sprite.height);
+              paintedHeight = Math.max(paintedHeight, sprite.height);
             }
           }
           context.globalAlpha = 1;
         }
+        if (wasLit !== (paintedHeight > 0)) canvas.toggleAttribute("data-glow-lit", paintedHeight > 0);
       }
-      if (isDocumentVisible() && (active || ((orange.active || pink.active) && time < settleUntil))) {
+      if (isDocumentVisible() && (active || (lit && time < settleUntil))) {
         frameRef.current = window.requestAnimationFrame(draw);
       }
     };
@@ -93,6 +108,10 @@ export function AudioGlowCanvas({ isPlaying, volume }: { isPlaying: boolean; vol
       invalidateRef.current = () => {};
       if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
+      retireAfterDeparture(canvas, () => {
+        // StrictMode can replay cleanup while the live canvas is still mounted.
+        if (!canvas.isConnected) canvas.width = canvas.height = 0;
+      });
     };
   }, []);
 

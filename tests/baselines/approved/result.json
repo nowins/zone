@@ -1,18 +1,18 @@
 {
   "format": "ZoneNativeBaseline",
   "version": 1,
-  "artifactSourceSha": "64bd1a427408fc6a543aca3e86b03415cab868ee",
-  "executableSha256": "e7cbe595c31c95a714e800595d8ffed2bead36d421eacade446644de8d873655",
-  "identifier": "com.zone.player.ci.run-39079355797-1-2575b31c",
+  "artifactSourceSha": "ad9eac5f2a1191c2da495b4b62f5ee0bd92d3058",
+  "executableSha256": "13522594f628e399c0e1df08f39ebc0020722a57ba621ad881be743d4eec72ff",
+  "identifier": "com.zone.player.ci.run-52741010256-1-75898844",
   "captureStatus": "repeatable",
   "visualReview": "pending",
   "performanceVerdict": "observed",
-  "generatedAt": "2026-10-17T23:41:35.542Z",
+  "generatedAt": "2026-12-30T11:44:35.920Z",
   "scenes": [
     {
       "id": "songs-1180x760",
       "image": "songs-1180x760.png",
-      "sha256": "2ec1eb8cb8271f74aac4783e48264f9e9bfaabbf7fa53f600b56fcf5145bc2dd",
+      "sha256": "344d24c6a0f00d5c2a1756dcc2f82d42ca040e3fad5f95039c373a09e6b7c99f",
       "viewport": {
         "crop": {
           "height": 210,
@@ -59,20 +59,26 @@
         "height": 210
       },
       "nativeWindow": {
-        "dpi": 96,
-        "desktopOverflow": true,
-        "requestedClient": {
+        "pid": 7704,
+        "actualClient": {
           "height": 760,
           "width": 1180
         },
         "desktopTrackingOverride": false,
-        "pid": 5716
+        "requestedClient": {
+          "height": 760,
+          "width": 1180
+        },
+        "nativeHandle": 852160,
+        "dpi": 96,
+        "windowClass": "Tauri Window",
+        "desktopOverflow": true
       }
     },
     {
       "id": "songs-920x620",
       "image": "songs-920x620.png",
-      "sha256": "9fe780347372371a7a244e0c1e8048ec79a884b1f41091f175a1ee2ee4c351cb",
+      "sha256": "ddfa462af59756ad680e2fa22c5aa547806886fa8780a93e61842ecfccd0b217",
       "viewport": {
         "crop": {
           "height": 210,
@@ -119,14 +125,20 @@
         "height": 210
       },
       "nativeWindow": {
-        "dpi": 96,
-        "desktopOverflow": false,
-        "requestedClient": {
+        "pid": 7704,
+        "actualClient": {
           "height": 620,
           "width": 920
         },
         "desktopTrackingOverride": false,
-        "pid": 5716
+        "requestedClient": {
+          "height": 620,
+          "width": 920
+        },
+        "nativeHandle": 852160,
+        "dpi": 96,
+        "windowClass": "Tauri Window",
+        "desktopOverflow": false
       }
     }
   ],
@@ -134,19 +146,19 @@
     "snapshotIpc": {
       "unit": "ms",
       "samples": [
-        6.299999999930151,
-        6.300000000046566,
-        6.400000000023283,
-        6.599999999976717,
-        6.300000000046566,
-        9.599999999976717,
-        10.399999999906868
+        5.400000000023283,
+        5.400000000023283,
+        5.299999999930151,
+        5.199999999953434,
+        5.700000000069849,
+        5,
+        5.099999999976717
       ],
       "count": 7,
-      "median": 6.400000000023283,
-      "p95": 10.399999999906868,
-      "min": 6.299999999930151,
-      "max": 10.399999999906868,
+      "median": 5.299999999930151,
+      "p95": 5.700000000069849,
+      "min": 5,
+      "max": 5.700000000069849,
       "verdict": "observed",
       "threshold": null,
       "warmupExcluded": 1,
@@ -155,19 +167,19 @@
     "playlistToSongs": {
       "unit": "ms",
       "samples": [
-        45.40000000002328,
-        47,
-        46,
-        47.39999999990687,
-        46.20000000006985,
-        46.89999999990687,
-        48.29999999993015
+        47.5,
+        47.20000000006985,
+        47.300000000046566,
+        46.5,
+        47.20000000006985,
+        46.09999999997672,
+        46.800000000046566
       ],
       "count": 7,
-      "median": 46.89999999990687,
-      "p95": 48.29999999993015,
-      "min": 45.40000000002328,
-      "max": 48.29999999993015,
+      "median": 47.20000000006985,
+      "p95": 47.5,
+      "min": 46.09999999997672,
+      "max": 47.5,
       "verdict": "observed",
       "threshold": null,
       "warmupExcluded": 1,
@@ -188,14 +200,20 @@
     "reducedMotion": true,
     "warmupExcluded": 1,
     "nativeWindow": {
-      "dpi": 96,
-      "desktopOverflow": true,
-      "requestedClient": {
+      "pid": 7704,
+      "actualClient": {
         "height": 760,
         "width": 1180
       },
       "desktopTrackingOverride": false,
-      "pid": 5716
+      "requestedClient": {
+        "height": 760,
+        "width": 1180
+      },
+      "nativeHandle": 852160,
+      "dpi": 96,
+      "windowClass": "Tauri Window",
+      "desktopOverflow": true
     }
   },
   "compatibility": {
@@ -215,9 +233,9 @@
       "os": "10.0.20348",
       "architecture": "x64",
       "runnerImage": "win22",
-      "imageVersion": "20261012.333.1",
+      "imageVersion": "20261213.394.1",
       "browserVersion": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
-      "cpu": "AMD EPYC 7763 64-Core Processor                "
+      "cpu": "AMD EPYC 9V74 80-Core Processor                "
     },
     "viewports": [
       {
@@ -273,11 +291,11 @@
   "environment": {
     "os": "10.0.20348",
     "architecture": "x64",
-    "cpu": "AMD EPYC 7763 64-Core Processor                ",
+    "cpu": "AMD EPYC 9V74 80-Core Processor                ",
     "memoryBytes": 17174360064,
     "runnerImage": "win22",
-    "imageVersion": "20261012.333.1",
+    "imageVersion": "20261213.394.1",
     "browserVersion": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
   },
-  "compatibilitySha256": "410a1cb6d4b820f6610b3949bd5f52d9c04baa29f0842d02749d21078d55a28d"
+  "compatibilitySha256": "66fbb171896ce29911d25a3a985406a7fd94d9878a555c0eb69907bd83962be3"
 }

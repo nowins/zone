@@ -119,8 +119,9 @@ pub fn run() {
       let state = ctx.app_handle().state::<crate::podcast::PodcastState>().inner().clone();
       tauri::async_runtime::spawn(async move { responder.respond(crate::podcast::stream_protocol::serve_podcast_stream_protocol_with_network_policy(state, request, true).await); });
     })
-    .register_asynchronous_uri_scheme_protocol("zone-audio", |_ctx, request, responder| {
-      tauri::async_runtime::spawn_blocking(move || responder.respond(crate::audio_protocol::serve_audio_protocol_with_cache(request, None)));
+    .register_asynchronous_uri_scheme_protocol("zone-audio", |ctx, request, responder| {
+      let state=ctx.app_handle().state::<crate::podcast::PodcastState>().inner().clone();
+      tauri::async_runtime::spawn_blocking(move || responder.respond(crate::audio_protocol::serve_registered_audio_protocol(request,None,None,Some(&state),&crate::music::media_source::MediaLeases::default())));
     })
     .setup(move |app| {
       tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::CustomProtocol("zone-stability://localhost/".parse().unwrap()))

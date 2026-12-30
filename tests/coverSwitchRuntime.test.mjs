@@ -6,9 +6,10 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 
 await build({ stdin: { contents: `export { Cover } from './src/components/Cover';
+export { createCoverAccess, CoverAccessContext } from './src/app/coverAccess';
 export { PodcastNowBackdrop } from './src/components/PodcastNowBackdrop';`, resolveDir: process.cwd(), loader: "tsx" },
   outfile: ".tmp/cover-tests/runtime.js", bundle: true, packages: "external", format: "esm", platform: "browser", logLevel: "silent" });
-const { Cover, PodcastNowBackdrop } = await import("../.tmp/cover-tests/runtime.js");
+const { Cover, PodcastNowBackdrop, createCoverAccess, CoverAccessContext } = await import("../.tmp/cover-tests/runtime.js");
 
 function environment() {
   const dom = new JSDOM('<body><div id="root"></div></body>');
@@ -78,6 +79,33 @@ function environment() {
     },
   };
 }
+
+test("music artwork only grants mounted IDs and late results cannot replace the current image", async () => {
+  const env = environment();
+  const requests = [];
+  window.__TAURI_INTERNALS__.invoke = (name, { trackIds }) => new Promise(resolve => requests.push({ name, trackIds, resolve }));
+  const tracks = Array.from({ length: 10000 }, (_, i) => ({ id: "id" + i, cover_path: "cover" + i }));
+  const view = (access, paths) => env.render(React.createElement(CoverAccessContext.Provider, { value: access },
+    ...paths.map((artPath, key) => React.createElement(Cover, { key, artPath, label: "封面" }))));
+  try {
+    const access = createCoverAccess(tracks);
+    await view(access, ["cover0", "cover0", "cover12", "overlay"]);
+    assert.deepEqual(requests.map(x => [x.name, x.trackIds]), [["music_allow_covers", ["id0", "id12"]]]);
+    assert.deepEqual([...document.images].map(i => i.getAttribute("src")), ["overlay"]);
+    await view(access, ["cover12"]);
+    await act(async () => requests[0].resolve([["cover0", [1]], ["cover12", [2]], ["cover13", [3]]]));
+    assert.equal(document.querySelector("img").getAttribute("src"), "cover12?v=2");
+    assert.equal(access.peek("cover13"), null);
+    await view(createCoverAccess(tracks), ["cover12"]);
+    assert.equal(document.querySelector("img"), null);
+    await act(async () => requests[1].resolve([["cover12", [4]]]));
+    assert.equal(document.querySelector("img").getAttribute("src"), "cover12?v=4");
+    await view(access, ["cover5"]);
+    await act(async () => requests[2].resolve([]));
+    assert.equal(document.querySelector("img"), null);
+    assert.equal(document.querySelector(".cover").dataset.coverReady, "false");
+  } finally { await env.cleanup(); }
+});
 
 test("Cover assigns each native image request a distinct node and ignores errors from detached requests", async () => {
   const env = environment();

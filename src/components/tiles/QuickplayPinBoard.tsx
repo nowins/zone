@@ -27,6 +27,7 @@ export type ResolvedPin = {
   size: HomePinSize;
   isSmart: boolean;
   liveLine: string;
+  unavailable?: true;
   podcastFeed?: PodcastFeed;
   podcastArtwork?: string | null;
   podcastRecency?: string;
@@ -36,6 +37,12 @@ const SIZE_LABELS: Record<HomePinSize, string> = { small: "小", medium: "中", 
 const KIND_LABELS = { track: "歌曲", album: "专辑", artist: "艺术家", playlist: "播放列表", podcastFeed: "播客节目" };
 const KIND_ICONS = { track: Music2, album: Disc3, artist: UserRound, playlist: ListMusic, podcastFeed: Podcast };
 type Placement = PinPlacement;
+
+function unavailableDescription(item: ResolvedPin, index: number) {
+  const identity = item.pin.targetId.replace(/\u0000/g, " · ");
+  return [`第 ${index + 1} 项`, KIND_LABELS[item.pin.kind], item.title, item.subtitle,
+    identity === item.title ? "" : `标识 ${identity}`, "暂不可用"].filter(Boolean).join(" · ");
+}
 
 export function QuickplayPinBoard({ items, animateEntrance = true, onOpenCollection, onMovePin, onShiftPin, onResizePin, onCustomizePin, onUnpin, onActivate, onContextMenu }: {
   items: ResolvedPin[];
@@ -303,7 +310,8 @@ export function QuickplayPinBoard({ items, animateEntrance = true, onOpenCollect
             className={`quick-pin ${item.size} ${editing && selectedId === item.pin.id ? "selected" : ""} ${draggedId === item.pin.id ? "dragging" : ""} ${item.pin.tone && item.pin.tone !== "cover" ? "toned" : ""}`}
             style={{ "--tile-stagger-delay": `${Math.min(index * TILE_MOTION.stagger, TILE_MOTION.staggerMax)}ms`,
               "--pin-tone": HOME_PIN_TONES[item.pin.tone ?? "cover"].color } as CSSProperties}
-            tabIndex={editing ? 0 : undefined} aria-label={editing ? `${item.title}，${SIZE_LABELS[item.size]}磁贴` : undefined}
+            tabIndex={editing ? 0 : undefined} aria-label={editing ? `${item.unavailable ? unavailableDescription(item, index) : item.title}，${SIZE_LABELS[item.size]}磁贴` : undefined}
+            title={item.unavailable ? unavailableDescription(item, index) : undefined}
             aria-describedby={editing ? "pin-edit-help" : undefined}
             onFocus={() => { if (editing) setSelectedId(item.pin.id); }}
             onKeyDown={event => pinKey(event, item)}
@@ -317,12 +325,18 @@ export function QuickplayPinBoard({ items, animateEntrance = true, onOpenCollect
             }}
             onContextMenu={event => {
               clearHold();
-              if (editing || item.podcastFeed) { event.preventDefault(); enterEdit(item.pin.id); }
+              if (editing || item.podcastFeed || item.unavailable) { event.preventDefault(); enterEdit(item.pin.id); }
               else onContextMenu(event, item);
             }}
             onDragStart={event => event.preventDefault()}>
             <div className="quick-pin-surface">
-            <FlipTile size={item.size} variant={item.podcastFeed || item.size === "wide" ? "peek" : "flip"}
+            {item.unavailable ? <button type="button" className="quick-pin-unavailable"
+              disabled={editing} title={`${unavailableDescription(item, index)}，点击编辑`}
+              aria-label={`${unavailableDescription(item, index)}，编辑磁贴`}
+              onClick={() => { if (!editing) enterEdit(item.pin.id); }}>
+              <span className="quick-pin-unavailable-number" aria-hidden="true">{index + 1}</span>
+              <span>不可用</span><strong>{item.title}</strong>{item.subtitle && <small>{item.subtitle}</small>}
+            </button> : <FlipTile size={item.size} variant={item.podcastFeed || item.size === "wide" ? "peek" : "flip"}
               className="quick-pin-tile" paused={editing} disabled={editing} asButton={!editing}
               live={item.pin.live !== false && item.size !== "small"}
               title={item.podcastFeed ? `打开节目 ${item.title}${(item.podcastFeed.newEpisodeCount??0)>0?`，${item.podcastFeed.newEpisodeCount} 集更新`:""}` : `播放 ${item.title}`}
@@ -338,7 +352,7 @@ export function QuickplayPinBoard({ items, animateEntrance = true, onOpenCollect
                   <span className="tile-back-live">{[item.podcastRecency, item.liveLine].filter(Boolean).join(" · ")}</span>
                   {(item.pin.kind === "track" || item.pin.kind === "album") && <small>{item.subtitle}</small>}
                 </div>
-              </>} />
+              </>} />}
             {(item.podcastFeed?.newEpisodeCount??0)>0 && <span className="quick-pin-badge" aria-label={`${item.podcastFeed!.newEpisodeCount} 集更新`}>{item.podcastFeed!.newEpisodeCount!>99?"99+":item.podcastFeed!.newEpisodeCount}</span>}
             </div>
             {editing && selectedId === item.pin.id && <div className="quick-pin-edit-tools">

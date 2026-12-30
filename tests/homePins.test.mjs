@@ -61,7 +61,7 @@ test("artist pins keep the raw library artist name so whitespace tags round-trip
   }, 123);
 
   assert.equal(pin?.targetId, " Artist ");
-  const reconciled = reconcileHomePins([pin], [artistTrack], []);
+  const reconciled = reconcileHomePins([pin], []);
   assert.equal(reconciled.length, 1);
   assert.equal(reconciled[0].targetId, " Artist ");
 });
@@ -81,9 +81,7 @@ test("album pins keep the stable group key from the payload instead of display s
   assert.equal(pinned?.targetId, "greatest hits");
   assert.equal(pinned?.id, homePinId("album", "greatest hits"));
 
-  const reconciled = reconcileHomePins([pinned], [
-    track({ id: "t1", album: "Greatest Hits", album_artist: "" }),
-  ], []);
+  const reconciled = reconcileHomePins([pinned], []);
   assert.equal(reconciled.length, 1);
 
 });
@@ -103,7 +101,7 @@ test("restored home pins are validated, deduplicated and capped", () => {
   assert.equal(new Set(pins.map((pin) => pin.id)).size, pins.length);
 });
 
-test("missing library entities and deleted playlists are removed from pins", () => {
+test("music availability loss preserves pins; only deleted playlists are removed", () => {
   const libraryTrack = track();
   const pins = normalizeHomePins([
     { kind: "track", targetId: libraryTrack.id },
@@ -112,11 +110,12 @@ test("missing library entities and deleted playlists are removed from pins", () 
     { kind: "playlist", targetId: "favorites" },
     { kind: "playlist", targetId: "deleted" },
   ]);
-  const reconciled = reconcileHomePins(pins, [libraryTrack], [
+  const reconciled = reconcileHomePins(pins, [
     { id: "favorites", name: "收藏", description: "收藏的歌曲", trackIds: [] },
   ]);
 
   assert.deepEqual(reconciled.map((pin) => pin.kind), ["track", "album", "artist", "playlist"]);
+  assert.deepEqual(reconcileHomePins(pins, [{ id: "favorites", name: "favorites", trackIds: [] }]).map(pin => pin.kind), ["track", "album", "artist", "playlist"], "availability loss does not remove durable pins");
 });
 
 test("pins can be reordered by drag target or keyboard shift", () => {
@@ -294,7 +293,7 @@ test("podcast feed pins normalize, toggle by identity and survive library reconc
 
   // Music-side reconcile knows nothing about SQLite feeds; podcast pins must
   // pass through untouched instead of being dropped as unresolvable.
-  const reconciled = reconcileHomePins(unpinned.pins, [], []);
+  const reconciled = reconcileHomePins(unpinned.pins, []);
   assert.deepEqual(reconciled.map((pin) => pin.id), [homePinId("podcastFeed", "feed-1")]);
 
   const full = normalizeHomePins([

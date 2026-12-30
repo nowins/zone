@@ -1,10 +1,10 @@
 import { NAVIGATION_MOTION, BROWSE_MOTION, NOW_PLAYING_MOTION, MOTION_EASINGS, MOTION_DURATIONS } from "./tokens.js";
 import type { PageTransition } from "./pageTransition.js";
-import { readSurfaceFrame as frame, snapshotSurface, surfaceOffset, type Frame } from "./surfaceSnapshot.js";
+import { readSurfaceFrame as frame, removeDeparture, snapshotSurface, surfaceOffset, type Frame } from "./surfaceSnapshot.js";
 import { browseSurface, browseContentPending, concealPendingBrowseTitles, captureBrowseFrames, playBrowseTransition, type BrowseControl, type BrowseFrames } from "./browseTransition.js";
 export { snapshotSurface, surfaceOffset } from "./surfaceSnapshot.js";
 
-type Surface = { key: string; node: HTMLElement; layer: HTMLElement; animation: Animation };
+type Surface = ReturnType<typeof snapshotSurface> & { key: string; animation: Animation };
 const pageSelector = ".quickplay,.content-band,.now-playing-stage";
 const groupSelector = ".quick-group,.settings-main-stack,.settings-sidebar";
 const easing = `cubic-bezier(${MOTION_EASINGS.navigation.join(",")})`;
@@ -23,6 +23,17 @@ export class SurfaceTransition {
   private handoffShell: HTMLElement | null = null;
 
   constructor(private host: HTMLElement) {}
+
+  /** A keyed visual root replaces the workspace at the immersive boundary. */
+  attach(host: HTMLElement): void {
+    if (host === this.host) return;
+    this.host = host;
+    if (this.handoffShell) {
+      this.handoffShell.removeAttribute("data-surface-handoff");
+      this.handoffShell = host.closest<HTMLElement>(".shell");
+      this.handoffShell?.setAttribute("data-surface-handoff", "return");
+    }
+  }
 
   private groups(node: HTMLElement): HTMLElement[] {
     return [...node.querySelectorAll<HTMLElement>(groupSelector)].filter(group => {
@@ -46,9 +57,12 @@ export class SurfaceTransition {
     const returning = this.outgoing?.key === to
       ? [this.outgoing.node, ...this.groups(this.outgoing.node)].map(frame) : null;
     const returningBrowse = returning && this.outgoing ? captureBrowseFrames(this.outgoing.node) : null;
-    const snapshot = source && enabled ? snapshotSurface(source) : null;
+    const transfer = immersive && source?.matches('.shell[data-page-motion="managed"]') &&
+      page?.matches(".quickplay,.now-playing-stage") && !page.querySelector("audio,video,.motion-departure")
+      ? page : undefined;
+    const snapshot = source && enabled ? snapshotSurface(source, transfer) : null;
     const sourceBrowse = snapshot && content ? captureBrowseFrames(snapshot.node) : null;
-    this.stop();
+    this.reset(!!(snapshot && returning && to === "nowPlaying"));
     this.returning = returning;
     this.returningBrowse = returningBrowse;
     this.sourceBrowse = sourceBrowse;
@@ -61,11 +75,16 @@ export class SurfaceTransition {
     }
     // Peer navigation only captures data; the immersive handoff stays in place.
     if (!immersive) snapshot.node.querySelectorAll<HTMLElement>(".playlist-list").forEach(node => { node.style.visibility = "hidden"; });
-    const start = frame(snapshot.node), offset = surfaceOffset(snapshot.node);
-    const animation = snapshot.node.animate([
+    // The snapshot already holds its transform. Animating an unchanged
+    // transform can promote the entire shell and its overlapping descendants.
+    const start = frame(snapshot.node);
+    const offset = immersive ? null : surfaceOffset(snapshot.node);
+    const frames = offset ? [
       start,
-      { transform: content || immersive ? start.transform : `translate3d(${offset.x - plan.direction * plan.exitDriftPx}px,${offset.y}px,0)`, opacity: 0 },
-    ], { duration: returningFromStage ? NOW_PLAYING_MOTION.coverExit : content ? BROWSE_MOTION.exit : plan.exitMs,
+      { transform: content ? start.transform : `translate3d(${offset.x - plan.direction * plan.exitDriftPx}px,${offset.y}px,0)`, opacity: 0 },
+    ] : [{ opacity: start.opacity }, { opacity: 0 }];
+    const animation = snapshot.node.animate(frames, {
+      duration: returningFromStage ? NOW_PLAYING_MOTION.coverExit : content ? BROWSE_MOTION.exit : plan.exitMs,
       easing: returningFromStage ? `cubic-bezier(${MOTION_EASINGS.standard.join(",")})` : content ? `cubic-bezier(${MOTION_EASINGS.browse.join(",")})` : easing, fill: "forwards" });
     this.outgoing = { ...snapshot, key: from, animation };
     animation.onfinish = () => {
@@ -75,6 +94,10 @@ export class SurfaceTransition {
   }
 
   enter(): boolean {
+    if (this.outgoing?.adopt) {
+      if (!this.outgoing.adopt()) this.clearOutgoing();
+      else this.outgoing.adopt = null;
+    }
     const root = this.current(), plan = this.plan;
     if (!root) return false;
     const browser = root.matches(".collection-connected,.podcast-page,.quickplay");
@@ -144,19 +167,23 @@ export class SurfaceTransition {
   }
 
   stop(): void {
+    this.reset(false);
+  }
+
+  private reset(reversing: boolean): void {
     this.revealPending?.(); this.revealPending = null;
     this.browsing?.(); this.browsing = null;
     for (const animation of this.incoming) { animation.onfinish = null; animation.cancel(); }
     this.incoming = [];
-    this.clearOutgoing();
+    this.clearOutgoing(reversing);
     this.plan = null; this.source = null; this.returning = null;
     this.returningBrowse = null; this.sourceBrowse = null;
   }
 
-  private clearOutgoing(): void {
+  private clearOutgoing(reversing = false): void {
     this.handoffShell?.removeAttribute("data-surface-handoff"); this.handoffShell = null;
     if (!this.outgoing) return;
     this.outgoing.animation.onfinish = null; this.outgoing.animation.cancel();
-    this.outgoing.layer.remove(); this.outgoing = null;
+    removeDeparture(this.outgoing.layer, reversing); this.outgoing = null;
   }
 }

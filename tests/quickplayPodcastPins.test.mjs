@@ -48,8 +48,8 @@ test("quickplay resolves pinned podcast feeds into proxied-artwork tiles", () =>
   );
   includes(
     quickplaySource,
-    /onTogglePodcastPin\?\.\(item\.pin\.targetId\)/,
-    "edit mode must unpin podcast feeds through the podcast toggle path",
+    /onRemovePin\(item\.pin\.id, item\.title\)/,
+    "edit mode removes the saved stable pin identity, even when its podcast feed cannot be loaded",
   );
 });
 
@@ -61,7 +61,7 @@ test("podcast pins share the home pin pipeline without music payloads", () => {
   );
   includes(
     homePinsSource,
-    /pin\.kind === "podcastFeed"\) return true;/,
+    /pin\.kind !== "playlist"\) return true;/,
     "music library reconcile must not drop podcast pins it cannot resolve",
   );
   includes(
@@ -76,15 +76,15 @@ test("podcast pins share the home pin pipeline without music payloads", () => {
   );
 });
 
-test("app loads every feed for pins and reconciles only after a successful load", () => {
+test("app loads only requested feeds for pins and reconciles only after a successful load", () => {
   includes(
     appSource,
-    /podcast_list_feeds", \{ includeUnsubscribed: true \}/,
+    /podcast_list_feeds", \{ includeUnsubscribed: true, feedIds \}/,
     "pin resolution must include unsubscribed preview feeds",
   );
   includes(
     appSource,
-    /podcastPinFeedsLoadedRef\.current\) return;[\s\S]{0,400}pin\.kind !== "podcastFeed"/,
+    /request !== podcastPinRead\.current[\s\S]{0,400}pin\.kind !== "podcastFeed"[\s\S]{0,120}!pinnedPodcastFeedIds\.has\(pin\.targetId\) \|\| returned\.has\(pin\.targetId\)/,
     "a failed feed load must never strip pinned shows",
   );
   includes(

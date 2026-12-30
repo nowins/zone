@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
+import { CoverAccessContext } from "../app/coverAccess";
 import { initials } from "../utils/music";
 import { cancelPodcastNetworkRequest, isPodcastArtworkProtocol, newPodcastNetworkRequestId, podcastProtocolRequestUrl } from "../utils/podcastNetwork.js";
 
@@ -29,7 +29,15 @@ export function Cover({
   fallback?: ReactNode;
 }) {
   const resolvedClassName = className ?? (size === "mini" ? "mini-cover" : "cover");
-  const baseSrc = src ?? (artPath ? convertFileSrc(artPath) : null);
+  const access = useContext(CoverAccessContext);
+  const observe = useCallback((notify: () => void) => {
+    if (src || !artPath || access.peek(artPath)) return () => {};
+    let active = true;
+    void access.resolve(artPath).then(() => { if (active) notify(); });
+    return () => { active = false; };
+  }, [access, artPath, src]);
+  const read = () => src ?? (artPath ? access.peek(artPath) : null);
+  const baseSrc = useSyncExternalStore(observe, read, read);
   const [scopedSrc, setScopedSrc] = useState<{ base: string; url: string } | null>(null);
   const controlledArtwork = isPodcastArtworkProtocol(baseSrc);
   useEffect(() => {
@@ -51,7 +59,7 @@ export function Cover({
   const showImage = Boolean(imageSrc) && failedSrc !== imageSrc;
 
   return (
-    <div className={resolvedClassName} data-cover-ready={baseSrc && (!imageSrc || failedSrc === imageSrc) ? "false" : undefined}
+    <div className={resolvedClassName} data-cover-ready={(baseSrc || artPath) && (!imageSrc || failedSrc === imageSrc) ? "false" : undefined}
       style={{ "--accent-index": index % 6 } as CSSProperties}>
       {showImage && imageSrc ? (
         <img

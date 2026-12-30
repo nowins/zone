@@ -6,7 +6,7 @@ import type { QueueInsertMode } from "../app/playbackSettings";
 import { musicAnalyzeFeatures, musicFeatureStatus, type FeatureJobStatus } from "../app/musicLibraryApi";
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../app/viewRequests.js";
 import { exportDiagnostics } from "../utils/diagnostics";
 import { Dialog } from "../components/Dialog";
 import { Presence } from "../motion/presence";
@@ -15,6 +15,7 @@ import { createPortal } from "react-dom";
 import { APP_VERSION, RELEASE_LINKS } from "../app/releaseInfo";
 import { PodcastDefaultsSettings } from "./podcast/components/SettingsDialog";
 import { PRIVACY_LINKS, PRIVACY_SECTIONS } from "../app/privacy";
+import { MusicIdentityConflicts } from "./MusicIdentityConflicts";
 
 export function SettingsView({
   folders,
@@ -48,7 +49,7 @@ export function SettingsView({
   onAdaptivePreviousChange: (enabled: boolean) => void;
   onCloseToTrayChange: (enabled: boolean) => void;
   onAddFolder: () => void;
-  onRescan: () => void;
+  onRescan: () => void | Promise<void>;
   onClear: () => Promise<void>;
 }) {
   const [category, setCategory] = useState<"music" | "podcast" | "app">("music");
@@ -150,6 +151,8 @@ export function SettingsView({
               </div>
             </section>
 
+
+            <MusicIdentityConflicts isScanning={isScanning} trackCount={trackCount} onRescan={onRescan} />
 
             <section className="settings-playback" aria-labelledby="playback-behavior-heading">
               <header className="settings-section-heading">

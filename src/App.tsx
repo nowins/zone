@@ -4,16 +4,16 @@ import { Button } from "./components/Button";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { MetroLoader } from "./components/MetroLoader";
 import { StartupView } from "./components/StartupView";
-import { scheduleBackgroundTask } from "./utils/backgroundTask";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { invoke } from "./app/viewRequests.js";
+import { emit } from "@tauri-apps/api/event";
+import { bindNative, listen } from "./app/nativeEvents";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Titlebar } from "./components/Titlebar";
 import { useCompactMode } from "./hooks/useCompactMode";
 import { useSurfaceTheme } from "./hooks/useSurfaceTheme";
-import { useNativeWindowVisibility } from "./hooks/useNativeWindowVisibility";
-import { useTouchInteractions } from "./hooks/useTouchInteractions";
 import { useEvent } from "./hooks/useEvent";
+import { closedToTray, useNativeWindowVisibility } from "./hooks/useNativeWindowVisibility";
+import { useTouchInteractions } from "./hooks/useTouchInteractions";
 import { AppHeader } from "./components/AppHeader";
 import { PlayerBar } from "./components/PlayerBar";
 import { AudioGlowCanvas } from "./components/AudioGlowCanvas";
@@ -28,23 +28,23 @@ import { QuickplayView } from "./views/QuickplayView";
 import { NowPlayingView } from "./views/NowPlayingView";
 import { DEFAULT_PLAYLIST_ID, LIBRARY_SCHEMA_VERSION, STORAGE_KEY } from "./constants";
 import { migrateLegacyState } from "./utils/legacyMigration";
-import { useMountedRef } from "./hooks/useMountedRef";
 import {
   musicClearLibrary,
   musicGetLibrarySnapshot,
+  musicGetPinTrackLabels,
   musicImportLegacyPlayerState,
-  musicSaveHomePins,
-  musicSavePlaybackState,
-  musicSavePlaylists,
-  musicSaveTrackActivity,
-  musicAnalyzeFeatures,
-  musicListTrackFeatures,
-  musicGetRadioSession,
+  type MusicPlaySessionEndResult,
 } from "./app/musicLibraryApi";
+import { CoverAccessContext, createCoverAccess } from "./app/coverAccess";
+import { createMusicPersistence } from "./app/musicPersistence";
 import { normalizePlaylists } from "./utils/music";
+import { reconcileQueueEntries, unambiguousEntry } from "./utils/playback";
 import { seedFromTracks } from "./utils/smartDj";
-import { customizeHomePin, homePinStateForPayload, moveHomePin, normalizeHomePins, setHomePinSize, shiftHomePin } from "./utils/homePins";
+import { customizeHomePin, homePinStateForPayload, moveHomePin, normalizeHomePins, setHomePinSize, shiftHomePin, trackPinIdsKey } from "./utils/homePins";
+import { useQuickplayPinLabels } from "./hooks/useQuickplayPinLabels";
 import { useSystemMedia } from "./hooks/useSystemMedia";
+import { reconnectNative } from "./hooks/nativePlayback";
+import { useTrayRelease } from "./hooks/useTrayRelease";
 import { useAppHotkeys } from "./hooks/useAppHotkeys";
 import { referenceForPayload, albumReference, artistReference, sameCollectionEntity, type CollectionEntityRef } from "./utils/collectionEntities";
 import { useNavigation, type NowPlayingTargets } from "./hooks/useNavigation";
@@ -65,6 +65,7 @@ import type {
   ContextPayload,
   PodcastFeed,
   PodcastRefreshReport,
+  QueueEntry,
   SmartPlaylist,
   Track,
 } from "./types";
@@ -101,7 +102,9 @@ export default function App() {
   const [activeTrackId, setActiveTrackId] = useState<string | null>(null);
   const [podcastQueueRequest,setPodcastQueueRequest]=useState(0);
   const podcastQueueRequestNonce=useRef(0);
-  const [queue, setQueue] = useState<string[]>([]);
+  const [queueEntries, setQueueEntries] = useState<QueueEntry[]>([]);
+  const [activeQueueEntryId, setActiveQueueEntryId] = useState<string | null>(null);
+  const queue = useMemo(() => queueEntries.map(entry => entry.trackId), [queueEntries]);
   const [playHistory, setPlayHistory] = useState<string[]>([]);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [infoTarget, setInfoTarget] = useState<ContextPayload | null>(null);
@@ -117,9 +120,9 @@ export default function App() {
   const [retryingPersistence, setRetryingPersistence] = useState(false);
   const [clearingLibrary, setClearingLibrary] = useState(false);
   const clearingLibraryRef = useRef(false);
+  const musicPersistence = useRef<ReturnType<typeof createMusicPersistence> | null>(null);
   const pendingMusicWritesRef = useRef(new Set<Promise<unknown>>());
   const [actionNotice, setActionNotice] = useState<string | null>(null);
-  const [featureVectors, setFeatureVectors] = useState<Record<string, number[]>>({});
   const actionNoticeTimerRef = useRef<number | null>(null);
 
   function showActionNotice(message: string) {
@@ -153,6 +156,10 @@ export default function App() {
     nowPlayingBackLabel,
     returnFromNowPlaying,
     requestNavigation,
+    snapshotScene,
+    previousRelease,
+    resumeScene,
+    resumedStage,
     clearCollectionSearch,
     setCollectionSearchQuery,
     navigatePage,
@@ -188,7 +195,8 @@ export default function App() {
     artists,
     addFolder,
     rescan,
-  } = useMusicLibrary({ setQueue, persistenceReady: libraryPersistenceReady });
+  } = useMusicLibrary({ persistenceReady: libraryPersistenceReady });
+  const coverAccess = useMemo(() => createCoverAccess(tracks), [tracks]);
   const metadata = useMetadataEnrichment({
     tracks,
     setTracks,
@@ -199,7 +207,6 @@ export default function App() {
     showActionNotice,
     requestNavigation,
     playbackControlsRef,
-    playbackSessionRef,
   });
   const {
     transport: podcastTransport,
@@ -242,6 +249,7 @@ export default function App() {
     isPlaying,
     setIsPlaying,
     progress,
+    positionSource,
     duration,
     volume,
     setVolume,
@@ -253,28 +261,37 @@ export default function App() {
     activePlayback,
     activePlaybackSourceKey,
     playbackQueueIds,
+    playbackQueueEntries,
+    fullShuffleOrder,
+    restoreQueueOrder,
     canMovePrevious,
     canMoveNext,
     playTrack,
+    playQueueTrack,
     playTracks,
     appendToQueue,
     playNext,
     startSmartDj,
-    restoreSmartDjSession,
     restoreMusicPosition,
+    restoreNative,
+    finishWindowPlayback,
+    awaitNativeRelease,
+    getIsSmartDjActive,
     getMusicPosition,
     dislikeSmartDjTrack,
-    getIsSmartDjActive,
     queueInsertMode,
     adaptivePrevious,
     closeToTray,
     updatePlaybackBehavior,
+    nativeRef,
+    currentMedia,
     handleTimeUpdate,
     move,
     onEnded,
     seek,
     handleLoadedMetadata,
     handleAudioPause,
+    handleAudioSeeking,
     handleAudioError,
     handleAudioLoadStart,
     handleAudioWaiting,
@@ -290,6 +307,8 @@ export default function App() {
     hasEpisodeStartedOnDevice,
   } = usePlaybackControls({
     persistenceReady: libraryPersistenceReady,
+    beforeNativeLoad: () => musicPersistence.current?.playback.drain() ?? Promise.resolve(),
+    subscribeToMusicProgress: compactMode.active,
     audioRef,
     showActionNotice,
     audioEngineRef,
@@ -301,20 +320,18 @@ export default function App() {
       tracks,
       activity: trackActivity,
       favoriteTrackIds,
-      featureVectors,
     }),
     activeTrackId,
     setActiveTrackId,
-    queue,
-    setQueue,
+    queueEntries,
+    setQueueEntries,
+    activeQueueEntryId,
+    setActiveQueueEntryId,
     playHistory,
     setPlayHistory,
     podcast: podcastTransport,
   });
-  const playbackQueueTracks = useMemo(() => playbackQueueIds.flatMap(id => {
-    const track = collectionIndex.trackById.get(id);
-    return track ? [track] : [];
-  }), [playbackQueueIds, collectionIndex]);
+
   // Late-bound: podcast domain calls arm/seek/toggle without a circular hook import.
   playbackControlsRef.current = {
     seek,
@@ -330,6 +347,9 @@ export default function App() {
     podcastAudio: { rate: podcast.podcastPlaybackRate, normalize: podcast.podcastPreferences.normalizeVoice, trim: podcast.podcastPreferences.trimSilence },
     onEnhancementError: () => showActionNotice("语音增强暂不可用，继续原声播放"),
     visualizerVisible: !compactMode.active,
+    // Music surfaces consume the stereo glow. Only the podcast backdrop reads energy.
+    nativeSpectrum: page === "nowPlaying" && activePodcastEpisode ? "full" : "stereo",
+    nativeRef,
     audioRef,
     volume,
     progress,
@@ -352,6 +372,7 @@ export default function App() {
   toggleFavorite,
   toggleFavoriteTrack,
   toggleHomePin,
+  removeHomePin,
   togglePodcastPin,
     openCreatePlaylistDialog,
     openCreateSmartPlaylist,
@@ -377,46 +398,47 @@ export default function App() {
     setSmartPlaylistDialog,
   });
 
-  // quickplay 的播客节目固定项：feed 列表包含未关注的预览节目，固定项在
-  // 取消关注后依然可解析；播客库修订（播放/标记/下载）会刷新未读数。
+  // Only a completed persisted pin identity may request its retained label.
+  // The marker follows the existing writer and does not store metadata.
+  const [committedTrackPinIdsKey, setCommittedTrackPinIdsKey] = useState("[]");
+  const quickplayPinLabels = useQuickplayPinLabels(startupReady && libraryPersistenceReady && page === "quickplay" && !compactMode.active,
+    homePins, collectionIndex.trackById, committedTrackPinIdsKey, musicGetPinTrackLabels);
+
   const [podcastPinFeeds, setPodcastPinFeeds] = useState<PodcastFeed[]>([]);
-  const podcastPinFeedsLoadedRef = useRef(false);
-  const podcastPinFeedsMountedRef = useMountedRef();
+  const podcastPinRead = useRef(0);
   const libraryPersistenceReadyRef = useRef(false);
   const [podcastFeedRequest, setPodcastFeedRequest] = useState<PodcastFeedRequest | null>(null);
+  // Moving a tile or changing its size does not change the requested feeds.
+  const podcastPinKey = useMemo(() => JSON.stringify(homePins
+    .filter(pin => pin.kind === "podcastFeed").map(pin => pin.targetId).sort()), [homePins]);
+  const pinnedPodcastFeedIds = useMemo(() => new Set<string>(JSON.parse(podcastPinKey)), [podcastPinKey]);
+
   const loadPodcastPinFeeds = useCallback(() => {
-    invoke<PodcastFeed[]>("podcast_list_feeds", { includeUnsubscribed: true })
-      .then((feeds) => {
-        if (!podcastPinFeedsMountedRef.current) return;
-        podcastPinFeedsLoadedRef.current = true;
+    const request = ++podcastPinRead.current;
+    const feedIds = [...pinnedPodcastFeedIds];
+    void invoke<PodcastFeed[]>("podcast_list_feeds", { includeUnsubscribed: true, feedIds })
+      .then(feeds => {
+        // Only the latest successful read is authoritative for the IDs it asked for.
+        if (request !== podcastPinRead.current || !Array.isArray(feeds)) return;
         setPodcastPinFeeds(feeds);
+        const returned = new Set(feeds.map(feed => feed.id));
+        setHomePins(current => {
+          const next = current.filter(pin => pin.kind !== "podcastFeed"
+            || !pinnedPodcastFeedIds.has(pin.targetId) || returned.has(pin.targetId));
+          return next.length === current.length ? current : next;
+        });
       })
       .catch(() => undefined);
-  }, []);
+  }, [pinnedPodcastFeedIds, setHomePins]);
+
   useEffect(() => {
+    if (page !== "quickplay" || pinnedPodcastFeedIds.size === 0) {
+      if (pinnedPodcastFeedIds.size === 0) setPodcastPinFeeds(current => current.length ? [] : current);
+      return;
+    }
     loadPodcastPinFeeds();
-  }, [podcastLibraryRevision, loadPodcastPinFeeds]);
-
-  // 固定项对账只发生在列表成功加载之后：加载失败时不动用户的固定。
-  useEffect(() => {
-    if (!podcastPinFeedsLoadedRef.current) return;
-    const feedIds = new Set(podcastPinFeeds.map((feed) => feed.id));
-    setHomePins((current) => {
-      const next = current.filter(
-        (pin) => pin.kind !== "podcastFeed" || feedIds.has(pin.targetId),
-      );
-      return next.length === current.length ? current : next;
-    });
-  }, [podcastPinFeeds, setHomePins]);
-
-  const pinnedPodcastFeedIds = useMemo(
-    () => new Set(
-      homePins
-        .filter((pin) => pin.kind === "podcastFeed")
-        .map((pin) => pin.targetId),
-    ),
-    [homePins],
-  );
+    return () => { ++podcastPinRead.current; };
+  }, [page, pinnedPodcastFeedIds, podcastLibraryRevision, loadPodcastPinFeeds]);
 
   // Pinned podcast tiles stay live while quickplay is visible: entering the
   // page reloads the local snapshot (picks up podcast-page changes), then a
@@ -425,9 +447,6 @@ export default function App() {
   useEffect(() => {
     if (page !== "quickplay" || pinnedPodcastFeedIds.size === 0) return undefined;
     let disposed = false;
-    // Always reload locally — cheap, and catches feed refreshes that happened
-    // in the podcast view even when the network refresh below is throttled.
-    loadPodcastPinFeeds();
     const refreshFeeds = () => {
       const now = Date.now();
       if (now - lastPodcastTileRefreshAt < PODCAST_TILE_REFRESH_MIN_GAP_MS) return;
@@ -497,6 +516,25 @@ export default function App() {
         }
 
         if (cancelled) return;
+        const playlists = normalizePlaylists(snapshot.playlists);
+        const pins = normalizeHomePins(snapshot.homePins);
+        const selectedPlaylistId = snapshot.playback.selectedPlaylistId ?? DEFAULT_PLAYLIST_ID;
+        const playback = {
+          activeTrackId: snapshot.playback.activeTrackId ?? null,
+          positionSeconds: snapshot.playback.positionSeconds ?? 0,
+          queue: snapshot.playback.queue ?? [],
+          queueEntries: snapshot.playback.queueEntries ?? reconcileQueueEntries([], snapshot.playback.queue ?? []),
+          activeQueueEntryId: snapshot.playback.activeQueueEntryId ?? null,
+          shuffleOrder: snapshot.playback.shuffleOrder ?? null,
+          playHistory: snapshot.playback.playHistory ?? [],
+          volume: snapshot.playback.volume ?? 0.8,
+          shuffle: snapshot.playback.shuffle ?? false,
+          repeat: snapshot.playback.repeat ?? "off",
+          selectedPlaylistId,
+        };
+        const live = await reconnectNative();
+        if (cancelled) return;
+        musicPersistence.current = createMusicPersistence(playback, playlists, pins, awaitNativeRelease);
         libraryPersistenceReadyRef.current = true;
         setLibraryPersistenceReady(true);
         setLibraryDegraded(false);
@@ -504,20 +542,36 @@ export default function App() {
 
         setFolders(snapshot.folders ?? []);
         setTracks(snapshot.tracks ?? []);
-        restoreMusicPosition(snapshot.playback.activeTrackId ?? null, snapshot.playback.positionSeconds ?? 0);
-        setActiveTrackId(snapshot.playback.activeTrackId ?? null);
-        setQueue(snapshot.playback.queue ?? []);
-        setPlayHistory(snapshot.playback.playHistory ?? []);
+        if (live) {
+          podcastTransport.cancelPodcastSessionRestore();
+          restoreNative(live.source, playback.queueEntries);
+        } else {
+          restoreMusicPosition(playback.activeTrackId, playback.positionSeconds);
+          setActiveTrackId(playback.activeTrackId);
+          setQueueEntries(playback.queueEntries);
+          setActiveQueueEntryId(playback.activeQueueEntryId);
+          setPlayHistory(playback.playHistory);
+          setVolume(playback.volume);
+          restoreQueueOrder(playback.shuffle, playback.shuffleOrder);
+          setRepeat(playback.repeat);
+        }
         setTrackActivity(snapshot.trackActivity ?? {});
-        setVolume(snapshot.playback.volume ?? 0.8);
-        setShuffle(snapshot.playback.shuffle ?? false);
-        setRepeat(snapshot.playback.repeat ?? "off");
-        setPlaylists(normalizePlaylists(snapshot.playlists));
-        setSelectedPlaylistId(snapshot.playback.selectedPlaylistId ?? DEFAULT_PLAYLIST_ID);
-        setHomePins(normalizeHomePins(snapshot.homePins));
+        setPlaylists(playlists);
+        setSelectedPlaylistId(selectedPlaylistId);
+        if (live) {
+          const beat = resumeScene(live.scene);
+          audioEngineRef.current?.beatCache.restore(live.source.state.id, beat);
+        }
+        setHomePins(pins);
+        setCommittedTrackPinIdsKey(trackPinIdsKey(pins));
         setNeedsMetadataRefresh(false);
       } catch (error) {
         if (cancelled) return;
+        if ("__ZONE_RESUME__" in window) {
+          // An active host must never compete with a cold legacy restore.
+          setLibraryRestoreFailed(true);
+          return;
+        }
         let recoveredLegacy = libraryDegraded;
         if (import.meta.env.DEV) console.warn("[library] restore failed", error);
         // Fallback to legacy localStorage if DB path is unavailable.
@@ -528,8 +582,11 @@ export default function App() {
             if (!state || !Array.isArray(state.tracks)) throw new Error("Invalid legacy snapshot");
             setFolders(state.folders ?? []);
             setTracks(state.tracks ?? []);
+            restoreMusicPosition(state.activeTrackId ?? null, state.positionSeconds ?? 0);
             setActiveTrackId(state.activeTrackId ?? null);
-            setQueue(state.queue ?? []);
+            const legacyEntries = reconcileQueueEntries([], state.queue ?? []);
+            setQueueEntries(legacyEntries);
+            setActiveQueueEntryId(unambiguousEntry(legacyEntries, state.activeTrackId ?? null));
             setPlayHistory(state.playHistory ?? []);
             activityMigrationRef.current = !state.trackActivity || (
               state.librarySchemaVersion !== LIBRARY_SCHEMA_VERSION
@@ -538,7 +595,7 @@ export default function App() {
             );
             setTrackActivity(state.trackActivity ?? {});
             setVolume(state.volume ?? 0.8);
-            setShuffle(state.shuffle ?? false);
+            restoreQueueOrder(state.shuffle ?? false, null);
             setRepeat(state.repeat ?? "off");
             setPlaylists(normalizePlaylists(state.playlists));
             setSelectedPlaylistId(state.selectedPlaylistId ?? DEFAULT_PLAYLIST_ID);
@@ -562,85 +619,83 @@ export default function App() {
     };
   }, [restoreAttempt]);
 
+  function playbackSnapshot() {
+    return { activeTrackId, activeQueueEntryId, positionSeconds: getMusicPosition(), queue, queueEntries, shuffleOrder: fullShuffleOrder,
+      nativeManaged: Boolean(nativeRef.current?.expectsManaged), playHistory, volume, shuffle, repeat, selectedPlaylistId };
+  }
+
+  useTrayRelease(() => {
+    const source = nativeRef.current;
+    const persistence = musicPersistence.current;
+    if (!source?.managed || source.id !== activeTrackId || source.entryId !== activeQueueEntryId || !isPlaying || !closeToTray ||
+        !startupReady || !libraryPersistenceReadyRef.current || !persistence || persistenceFailed ||
+        libraryDegraded || retryingPersistence || pendingMusicWritesRef.current.size ||
+        clearingLibraryRef.current || isScanning || needsMetadataRefresh || activePodcastEpisode ||
+        contextMenu || infoTarget || addToPlaylistTarget || playlistDialog || smartPlaylistDialog ||
+        compactMode.active || compactMode.pending || getIsSmartDjActive() ||
+        !["quickplay", "collection", "nowPlaying"].includes(page)) return null;
+    return {
+      source, snapshot: () => snapshotScene(audioEngineRef.current?.beatCache.snapshot(source.id)),
+      flush: async () => {
+        try {
+          await trackMusicWrite(Promise.all([
+            persistence.playback(playbackSnapshot()), persistence.playlists(playlists), persistence.pins(homePins),
+          ]));
+        } catch (error) {
+          setPersistenceFailed(true);
+          throw error;
+        }
+      },
+    };
+  }, previousRelease);
+
+  useEffect(() => {
+    let disposed = false;
+    const listeners = [
+      listen<MusicPlaySessionEndResult>("zone://music-settled", ({ payload }) => {
+        if (!disposed && libraryPersistenceReadyRef.current && !clearingLibraryRef.current) {
+          setTrackActivity(current => ({ ...current, [payload.trackId]: payload.activity }));
+        }
+      }),
+      listen("zone://music-write-failed", () => {
+        if (!disposed) setPersistenceFailed(true);
+      }),
+    ];
+    return () => {
+      disposed = true;
+      for (const stop of listeners) void stop.then(unlisten => unlisten()).catch(() => {});
+    };
+  }, [setTrackActivity]);
+
   useEffect(() => {
     if (!restored || !libraryPersistenceReadyRef.current) return;
     const savePlayback = () => {
       if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
-      void trackMusicWrite(musicSavePlaybackState({
-        activeTrackId,
-        positionSeconds: getMusicPosition(),
-        queue,
-        playHistory,
-        volume,
-        shuffle,
-        repeat,
-        selectedPlaylistId,
-      })).catch((error) => {
+      void trackMusicWrite(musicPersistence.current!.playback(playbackSnapshot())).catch((error) => {
         setPersistenceFailed(true);
         recordDiagnostic({ domain: "library", event: "save_playback_state", outcome: "error" });
         if (import.meta.env.DEV) console.warn("[library] save playback state failed", error);
       });
     };
-    const timer = window.setTimeout(savePlayback, 250);
-    const checkpoint = isPlaying && !activePodcastEpisode ? window.setInterval(savePlayback, 5000) : null;
-    return () => { window.clearTimeout(timer); if (checkpoint !== null) window.clearInterval(checkpoint); };
-  }, [restored, libraryPersistenceReady, clearingLibrary, activeTrackId, queue, playHistory, volume, shuffle, repeat, selectedPlaylistId, isPlaying, activePodcastEpisode?.episodeId, isPlaying || activePodcastEpisode ? null : progress]);
-
-  useEffect(() => {
-    if (!startupReady || !libraryPersistenceReady || tracks.length === 0) return;
-    let cancelled = false;
-    async function hydrateFeatures() {
-      try {
-        await musicAnalyzeFeatures(80);
-        const vectors = await musicListTrackFeatures();
-        if (!cancelled) setFeatureVectors(vectors ?? {});
-      } catch (error) {
-        if (import.meta.env.DEV) console.warn("[features] hydrate failed", error);
-      }
-    }
-    const cancelBackgroundTask = scheduleBackgroundTask(() => void hydrateFeatures());
+    let timer = window.setTimeout(savePlayback, 250);
+    const unsubscribe = !isPlaying && !activePodcastEpisode ? positionSource.subscribe(() => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(savePlayback, 250);
+    }) : undefined;
+    const checkpoint = isPlaying && !activePodcastEpisode && !nativeRef.current?.managed
+      ? window.setInterval(savePlayback, 5000) : null;
     return () => {
-      cancelled = true;
-      cancelBackgroundTask();
+      unsubscribe?.();
+      window.clearTimeout(timer);
+      if (checkpoint !== null) window.clearInterval(checkpoint);
     };
-  }, [startupReady, libraryPersistenceReady, tracks.length]);
-
-  useEffect(() => {
-    if (!restored || tracks.length === 0) return;
-    let cancelled = false;
-    async function resumeSmartDjIfNeeded() {
-      try {
-        const record = await musicGetRadioSession();
-        if (cancelled || !record || record.status !== "playing") return;
-        restoreSmartDjSession(record);
-      } catch (error) {
-        if (import.meta.env.DEV) console.warn("[smartdj] resume failed", error);
-      }
-    }
-    void resumeSmartDjIfNeeded();
-    return () => {
-      cancelled = true;
-    };
-  }, [restored, tracks.length]);
+  }, [restored, libraryPersistenceReady, clearingLibrary, activeTrackId, activeQueueEntryId, queueEntries, fullShuffleOrder, playHistory, volume, shuffle, repeat, selectedPlaylistId, isPlaying, activePodcastEpisode?.episodeId, positionSource]);
 
   useEffect(() => {
     if (!restored || !libraryPersistenceReadyRef.current) return;
     const timer = window.setTimeout(() => {
       if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
-      void trackMusicWrite(musicSaveTrackActivity(trackActivity)).catch((error) => {
-        setPersistenceFailed(true);
-        recordDiagnostic({ domain: "library", event: "save_track_activity", outcome: "error" });
-        if (import.meta.env.DEV) console.warn("[library] save track activity failed", error);
-      });
-    }, 400);
-    return () => window.clearTimeout(timer);
-  }, [restored, libraryPersistenceReady, clearingLibrary, trackActivity]);
-
-  useEffect(() => {
-    if (!restored || !libraryPersistenceReadyRef.current) return;
-    const timer = window.setTimeout(() => {
-      if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
-      void trackMusicWrite(musicSavePlaylists(playlists)).catch((error) => {
+      void trackMusicWrite(musicPersistence.current!.playlists(playlists)).catch((error) => {
         setPersistenceFailed(true);
         recordDiagnostic({ domain: "library", event: "save_playlists", outcome: "error" });
         if (import.meta.env.DEV) console.warn("[library] save playlists failed", error);
@@ -653,7 +708,9 @@ export default function App() {
     if (!restored || !libraryPersistenceReadyRef.current) return;
     const timer = window.setTimeout(() => {
       if (clearingLibraryRef.current || !libraryPersistenceReadyRef.current) return;
-      void trackMusicWrite(musicSaveHomePins(homePins)).catch((error) => {
+      void trackMusicWrite(musicPersistence.current!.pins(homePins)).then(() => {
+        setCommittedTrackPinIdsKey(trackPinIdsKey(homePins));
+      }).catch((error) => {
         setPersistenceFailed(true);
         recordDiagnostic({ domain: "library", event: "save_home_pins", outcome: "error" });
         if (import.meta.env.DEV) console.warn("[library] save home pins failed", error);
@@ -719,7 +776,15 @@ export default function App() {
   function playContextPayload(payload: ContextPayload) {
     const track = payload.kind === "track" ? payload.tracks[0] : null;
     if (track) {
-      playTrack(track, payload.playbackTracks ?? payload.tracks);
+      if (payload.playlistId === "now") {
+        const entry = playbackQueueEntries.find(item => item.entryId === payload.queueEntryId);
+        if (entry) playQueueTrack(entry);
+      } else playTrack(track, payload.playbackTracks ?? payload.tracks);
+      return;
+    }
+    if (payload.kind === "playlist" && payload.playlistId === "now") {
+      const entry = playbackQueueEntries.find(item => item.entryId === payload.queueEntryId);
+      if (entry) playQueueTrack(entry);
       return;
     }
     playTracks(payload.tracks);
@@ -744,9 +809,7 @@ export default function App() {
       payload.title,
       payload.tracks,
     );
-    startSmartDj(seed);
-    // Acoustic features are produced by the background Rust worker for the
-    // whole library; SmartDJ picks them up via the hydrate effect below.
+    void startSmartDj(seed);
   }
 
   function openPayloadInCollection(payload: ContextPayload) {
@@ -776,23 +839,42 @@ export default function App() {
   }
 
 
-  const handleTrayAction = useEvent((action: "toggle" | "previous" | "next") => {
-    if (action === "toggle") togglePlay();
-    else if (activePodcastEpisode) {
-      if (action === "previous") seek(Math.max(0, progress - 15));
-      else playNextPodcastEpisode();
-    } else move(action === "previous" ? -1 : 1);
+  const onTrayToggle = useEvent(() => togglePlay());
+  const onTrayPrevious = useEvent(() => {
+    if (activePodcastEpisode) seek(Math.max(0, progress - 15));
+    else move(-1);
+  });
+  const onTrayNext = useEvent(() => {
+    if (activePodcastEpisode) playNextPodcastEpisode();
+    else move(1);
+  });
+  const onTrayQuit = useEvent(async () => {
+    try {
+      const pending: Promise<unknown>[] = [finishWindowPlayback()];
+      const persistence = musicPersistence.current;
+      if (persistence && libraryPersistenceReadyRef.current && !clearingLibraryRef.current) {
+        pending.push(
+          ...pendingMusicWritesRef.current,
+          persistence.playback(playbackSnapshot()), persistence.playlists(playlists), persistence.pins(homePins),
+        );
+      }
+      const results = await Promise.allSettled(pending);
+      await emit("zone://tray-flushed", results.every(result => result.status === "fulfilled"));
+    } catch {
+      await emit("zone://tray-flushed", false).catch(() => {});
+    }
   });
 
   useEffect(() => {
-    let unlisteners: Array<() => void> = [];
+    const unlisteners: Array<() => void> = [];
     let cancelled = false;
     async function bindTrayEvents() {
       try {
         const pairs: Array<[string, () => void]> = [
-          ["zone://tray-toggle", () => handleTrayAction("toggle")],
-          ["zone://tray-previous", () => handleTrayAction("previous")],
-          ["zone://tray-next", () => handleTrayAction("next")],
+          ["zone://tray-toggle", onTrayToggle],
+          ["zone://tray-previous", onTrayPrevious],
+          ["zone://tray-next", onTrayNext],
+          ["zone://tray-quit", onTrayQuit],
         ];
         for (const [eventName, handler] of pairs) {
           const unlisten = await listen(eventName, handler);
@@ -811,7 +893,7 @@ export default function App() {
       cancelled = true;
       for (const unlisten of unlisteners) unlisten();
     };
-  }, [handleTrayAction]);
+  }, [onTrayToggle, onTrayPrevious, onTrayNext, onTrayQuit]);
 
 
   useEffect(() => {
@@ -826,12 +908,12 @@ export default function App() {
         cancelled = true;
       };
     }
-    void appWindow
-      .onCloseRequested(async (event) => {
+    void bindNative(() => appWindow.onCloseRequested(async (event) => {
         // Must prevent immediately; async work happens after.
         event.preventDefault();
         try {
           await appWindow.hide();
+          closedToTray();
         } catch (error) {
           if (import.meta.env.DEV) console.warn("[window] hide on close failed", error);
           try {
@@ -840,7 +922,7 @@ export default function App() {
             await appWindow.close();
           }
         }
-      })
+      }))
       .then((stop) => {
         if (cancelled) stop();
         else unlisten = stop;
@@ -864,10 +946,11 @@ export default function App() {
     },
     onVolumeUp: () => setVolume((value) => Math.min(1, Number((value + 0.05).toFixed(2)))),
     onVolumeDown: () => setVolume((value) => Math.max(0, Number((value - 0.05).toFixed(2)))),
-    onSeekLeft: () => seek(Math.max(0, progress - 5)),
+    onSeekLeft: () => seek(Math.max(0, positionSource.read() - 5)),
     onSeekRight: () => {
-      const total = duration > 0 ? duration : progress + 5;
-      seek(Math.min(total, progress + 5));
+      const current = positionSource.read();
+      const total = duration > 0 ? duration : current + 5;
+      seek(Math.min(total, current + 5));
     },
     onDislikeSmartDj: () => {
       if (!activePodcastEpisode) dislikeSmartDjTrack();
@@ -875,6 +958,7 @@ export default function App() {
   }, startupReady);
 
   useSystemMedia({
+    ready: startupReady,
     media: systemMediaItem,
     isPlaying,
     canPrevious: activePodcastEpisode ? true : canMovePrevious,
@@ -882,10 +966,10 @@ export default function App() {
       ? podcastQueue.some((item) => item.episode.id !== activePodcastEpisode.episodeId)
       : canMoveNext,
     duration,
-    position: progress,
+    position: activePodcastEpisode ? progress : positionSource,
     isFavorite: activePodcastEpisode ? Boolean(activePodcastEpisode.saved) : isActiveTrackFavorite,
     onPlay: () => {
-      if (audioRef.current?.paused) togglePlay();
+      if (currentMedia()?.paused) togglePlay();
     },
     onPause: () => {
       pausePlayback();
@@ -945,7 +1029,7 @@ export default function App() {
       <PlayerBar
         track={activeTrack}
         isPlaying={isPlaying}
-        progress={progress}
+        progress={positionSource}
         duration={duration}
         volume={volume}
         shuffle={shuffle}
@@ -956,7 +1040,7 @@ export default function App() {
         onNext={() => move(1)}
         onSeek={seek}
         onVolume={setVolume}
-        onShuffle={() => setShuffle((value) => !value)}
+        onShuffle={() => setShuffle(!shuffle)}
         onRepeat={() => setRepeat((value) => (value === "off" ? "all" : value === "all" ? "one" : "off"))}
         onToggleFavorite={toggleFavorite}
         onOpenNowPlaying={openNowPlaying}
@@ -981,7 +1065,7 @@ export default function App() {
       onClose={closeContextMenu}
       onPlay={() => playContextPayload(contextMenu.payload)}
       onPlayNext={() => playNext(contextMenu.payload.tracks)}
-      onAddToQueue={() => appendToQueue(contextMenu.payload.tracks)}
+      onAddToQueue={() => appendToQueue(contextMenu.payload.tracks, "append_end")}
       onStartSmartDj={() => startSmartDjFromPayload(contextMenu.payload)}
       onDislikeSmartDj={() => dislikeSmartDjTrack()}
       onAddToPlaylist={() => setAddToPlaylistTarget(contextMenu.payload)}
@@ -1043,11 +1127,13 @@ export default function App() {
   async function retryLibraryPersistence() {
     if (!libraryPersistenceReadyRef.current || retryingPersistence || clearingLibraryRef.current) return;
     setRetryingPersistence(true);
+    const persistence = musicPersistence.current!;
     const results = await Promise.allSettled([
-      trackMusicWrite(musicSavePlaylists(playlists)), trackMusicWrite(musicSaveHomePins(homePins)), trackMusicWrite(musicSaveTrackActivity(trackActivity)),
-      trackMusicWrite(musicSavePlaybackState({ activeTrackId, positionSeconds: getMusicPosition(), queue, playHistory, volume, shuffle, repeat, selectedPlaylistId })),
+      trackMusicWrite(persistence.playlists(playlists)), trackMusicWrite(persistence.pins(homePins)),
+      trackMusicWrite(persistence.playback(playbackSnapshot())),
     ]);
     const failed = results.some(result => result.status === "rejected");
+    if (results[1].status === "fulfilled") setCommittedTrackPinIdsKey(trackPinIdsKey(homePins));
     setPersistenceFailed(failed);
     setRetryingPersistence(false);
     recordDiagnostic({ domain: "library", event: "save_retry", outcome: failed ? "error" : "ok" });
@@ -1084,16 +1170,10 @@ export default function App() {
   }
 
   return (
+    <CoverAccessContext.Provider value={coverAccess}>
     <div
-      ref={shellRef} className={`shell ${compactMode.active ? "shell-compact" : page === "nowPlaying" ? "shell-now-playing" : ""}`}
-      data-page-motion="managed"
-      data-surface-theme={surfaceTheme}
-      style={
-        {
-          "--motion-dir": navDir,
-          "--motion-drift": `${navDrift}px`,
-        } as CSSProperties
-      }
+      ref={shellRef}
+      style={{ display: "contents" }}
       onClick={closeContextMenu}
       onContextMenu={(event) => {
         event.preventDefault();
@@ -1103,20 +1183,33 @@ export default function App() {
       <audio
         ref={audioRef}
         crossOrigin="anonymous"
-        onTimeUpdate={(event) => handleTimeUpdate(event.currentTarget.currentTime, event.currentTarget.duration || duration)}
-        onLoadedMetadata={(event) => handleLoadedMetadata(event.currentTarget)}
+        onTimeUpdate={(event) => {
+          if (!nativeRef.current) handleTimeUpdate(event.currentTarget.currentTime, event.currentTarget.duration || duration);
+        }}
+        onLoadedMetadata={(event) => { if (!nativeRef.current) handleLoadedMetadata(event.currentTarget); }}
         onLoadStart={handleAudioLoadStart}
         onPlay={() => {
+          if (nativeRef.current) return;
           setIsPlaying(true);
           markPodcastPlaying();
         }}
+        onSeeking={handleAudioSeeking}
         onPause={handleAudioPause}
         onWaiting={handleAudioWaiting}
         onStalled={handleAudioWaiting}
         onCanPlay={handleAudioCanPlay}
         onError={handleAudioError}
-        onEnded={onEnded}
+        onEnded={() => { if (!nativeRef.current) onEnded(); }}
       />
+      {/* Only the visual root changes owner. Media, gestures and dialogs stay mounted. */}
+      <div
+        key={page === "nowPlaying" ? "stage" : "browse"}
+        className={`shell ${compactMode.active ? "shell-compact" : page === "nowPlaying" ? "shell-now-playing" : ""}`}
+        data-page-motion="managed"
+        data-surface-root={page === "nowPlaying" ? "stage" : "browse"}
+        data-surface-theme={surfaceTheme}
+        style={{ "--motion-dir": navDir, "--motion-drift": `${navDrift}px` } as CSSProperties}
+      >
       <Titlebar
         showSettings={startupReady && !compactMode.active && page !== "nowPlaying"}
         isSettings={page === "settings"}
@@ -1139,12 +1232,12 @@ export default function App() {
 
       {compactMode.active ? <Suspense fallback={loadingPage}><CompactPlayerView
         index={collectionIndex} playlists={playlists} activity={trackActivity} favoriteTrackIds={favoriteTrackIds}
-        track={activeTrack} queueIds={playbackQueueIds} episode={activePodcastEpisode} podcastQueue={podcastQueue}
+        track={activeTrack} queueEntries={playbackQueueEntries} activeQueueEntryId={activeQueueEntryId} episode={activePodcastEpisode} podcastQueue={podcastQueue}
         podcastStatus={podcastPlaybackStatus} playbackRate={podcastPlaybackRate} playbackRateScope={podcast.podcastPlaybackRateScope} isPlaying={isPlaying}
         ready={restored && podcastSessionHydrated} progress={progress} duration={duration} volume={volume} shuffle={shuffle} repeat={repeat}
-        onPlay={playTrack} onPlayTracks={playTracks} onToggleFavorite={toggleFavoriteTrack} onPlayPause={togglePlay}
+        onPlay={playTrack} onPlayQueueTrack={playQueueTrack} onPlayTracks={playTracks} onToggleFavorite={toggleFavoriteTrack} onPlayPause={togglePlay}
         onPrevious={() => move(-1)} onNext={() => { if (activePodcastEpisode) playNextPodcastEpisode(); else move(1); }}
-        onSeek={seek} onVolume={setVolume} onShuffle={() => setShuffle(value => !value)}
+        onSeek={seek} onVolume={setVolume} onShuffle={() => setShuffle(!shuffle)}
         onRepeat={() => setRepeat(value => value === "off" ? "all" : value === "all" ? "one" : "off")}
         onPlaybackRate={setPodcastPlaybackRate} onToggleSaved={() => void toggleActivePodcastSaved()}
         onPlayEpisode={playPodcastQueueEpisodeById} onRetryPodcast={retryPodcastPlayback}
@@ -1160,44 +1253,43 @@ export default function App() {
         {!startupReady ? <StartupView failed={libraryRestoreFailed} onRetry={() => setRestoreAttempt(value => value + 1)} /> : page === "quickplay" ? (
           <QuickplayView
             animateEntrance={quickplayEntrance && navigationAnimated}
+            showBackdrop={surfaceTheme === "dark"}
             tracks={tracks}
             albums={albums}
             artists={artists}
             playlists={playlists}
             activeTrack={activeTrack}
             historyIds={playHistory}
-            progress={progress}
+            progress={positionSource}
             duration={duration}
             activity={trackActivity}
             favoriteTrackIds={favoriteTrackIds}
             homePins={homePins}
+            trackPinLabels={quickplayPinLabels.labels}
+            trackPinLabelsLoading={quickplayPinLabels.loading}
             onPlay={playTrack}
             onPlayTracks={playTracks}
             onOpenNowPlaying={openNowPlaying}
             onOpenCollection={navigateCollection}
             onResumePlayback={() => {
-              if (audioRef.current?.paused) togglePlay();
+              if (currentMedia()?.paused) togglePlay();
             }}
             onMovePin={(sourceId, targetId, placeAfter) => setHomePins((current) => moveHomePin(current, sourceId, targetId, placeAfter))}
             onShiftPin={(pinId, direction) => setHomePins((current) => shiftHomePin(current, pinId, direction))}
             onResizePin={(pinId, size) => setHomePins((current) => setHomePinSize(current, pinId, size))}
             onCustomizePin={(pinId, patch) => setHomePins((current) => customizeHomePin(current, pinId, patch))}
-            onTogglePin={toggleHomePin}
+            onRemovePin={removeHomePin}
             onContextMenu={showContextMenu}
             podcastActive={Boolean(activePodcastEpisode)}
             podcastFeeds={podcastPinFeeds}
             onOpenPodcastFeed={openPodcastFeedFromPin}
-            onTogglePodcastPin={(feedId) => {
-              const feed = podcastPinFeeds.find((candidate) => candidate.id === feedId);
-              if (feed) togglePodcastPin(feed);
-            }}
           />
         ) : null}
 
         {startupReady && page === "collection" && <Suspense fallback={loadingPage}><CollectionView view={view} index={collectionIndex} navigation={collection}
           onTravel={travelCollection} onOpen={openCollectionEntity} searchInputRef={searchInputRef}
           onQuery={setCollectionSearchQuery} onClearSearch={clearCollectionSearch}
-          queueIds={playbackQueueIds} activeTrackId={activeTrackId} onPlay={playTrack} onPlayTracks={playTracks}
+          queueEntries={playbackQueueEntries} activeQueueEntryId={activeQueueEntryId} activeTrackId={activeTrackId} onPlay={playTrack} onPlayQueueTrack={playQueueTrack} onPlayTracks={playTracks}
           onContextMenu={showContextMenu} playlists={playlists} selectedPlaylistId={selectedPlaylistId}
           onSelectPlaylist={setSelectedPlaylistId} onCreatePlaylist={openCreatePlaylistDialog}
           onEditSmartPlaylist={openSmartPlaylistEditor} onRefreshSmartPlaylist={refreshSmartPlaylist}
@@ -1292,12 +1384,14 @@ export default function App() {
             /></Suspense>
           ) : (
             <NowPlayingView
+              initialSurface={resumedStage}
+              collectionIndex={collectionIndex}
               track={activeTrack}
               tracks={tracks}
-              queue={playbackQueueTracks}
+              queueEntries={playbackQueueEntries} activeQueueEntryId={activeQueueEntryId}
               isPlaying={isPlaying}
-              playbackClock={() => audioRef.current?.currentTime ?? progress}
-              progress={progress}
+              playbackClock={() => nativeRef.current?.lyricTime() ?? audioRef.current?.currentTime ?? positionSource.read()}
+              progress={positionSource}
               duration={duration}
               shuffle={shuffle}
               repeat={repeat}
@@ -1305,13 +1399,13 @@ export default function App() {
               volume={volume}
               onBack={returnFromNowPlaying}
               backLabel={nowPlayingBackLabel}
-              onPlay={playTrack}
+              onPlay={playQueueTrack}
               onPlayPause={togglePlay}
               onToggleFavorite={toggleFavorite}
               onPrevious={() => move(-1)}
               onNext={() => move(1)}
               onSeek={seek}
-              onShuffle={() => setShuffle((value) => !value)}
+              onShuffle={() => setShuffle(!shuffle)}
               onRepeat={() => setRepeat((value) => (value === "off" ? "all" : value === "all" ? "one" : "off"))}
               onVolume={setVolume}
               onSaveQueueAsPlaylist={saveQueueAsPlaylist}
@@ -1347,13 +1441,23 @@ export default function App() {
               try {
                   await Promise.allSettled([...pendingMusicWritesRef.current]);
                   await musicClearLibrary();
+                  // Queue and playlists were cleared atomically. Keep pending edits to
+                  // podcast pins and preferences eligible for the next flush.
+                  const reset = createMusicPersistence({
+                    activeTrackId: null, activeQueueEntryId: null, positionSeconds: 0, queue: [], queueEntries: [], shuffleOrder: null, playHistory: [],
+                    volume: 0.8, shuffle: false, repeat: "off", selectedPlaylistId: null,
+                  }, normalizePlaylists(undefined), [], awaitNativeRelease);
+                  musicPersistence.current = { ...reset, pins: musicPersistence.current!.pins };
                   setFolders([]);
                   setTracks([]);
-                  setQueue([]);
+                  setQueueEntries([]);
+                  setActiveQueueEntryId(null);
+                  restoreQueueOrder(false, null);
                   setPlayHistory([]);
                   setTrackActivity({});
                   setActiveTrackId(null);
                   setHomePins(current => current.filter(pin => pin.kind === "podcastFeed"));
+                  setCommittedTrackPinIdsKey("[]");
                   setPlaylists(normalizePlaylists(undefined));
                   setSelectedPlaylistId(DEFAULT_PLAYLIST_ID);
                   setScanNote("");
@@ -1371,6 +1475,7 @@ export default function App() {
       </main>}
 
       {!compactMode.active && playerBarElement}
+      </div>
 
       <Presence show={contextMenuElement !== null} exitDurationMs={MOTION_DURATIONS.micro}>
         {contextMenuElement ?? lastContextMenuElement ?? <span style={{ display: "none" }} />}
@@ -1397,8 +1502,7 @@ export default function App() {
         onSubmit={event => {
           event.preventDefault();
           setConfirmLibraryRecovery(false);
-          setIsPlaying(false);
-          audioRef.current?.pause();
+          pausePlayback();
           setRestoreAttempt(value => value + 1);
         }}
         actions={<><Button onClick={() => setConfirmLibraryRecovery(false)}>继续临时使用</Button>
@@ -1410,5 +1514,6 @@ export default function App() {
         {actionToastElement ?? lastActionToastElement ?? <span style={{ display: "none" }} />}
       </Presence>
     </div>
+    </CoverAccessContext.Provider>
   );
 }

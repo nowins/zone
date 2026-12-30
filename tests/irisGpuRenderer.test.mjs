@@ -2,9 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { build } from "esbuild";
 
-await build({ entryPoints: ["src/utils/irisGpuRenderer.ts"], outfile: ".tmp/iris-gpu-tests/runtime.js",
+await build({ stdin: { contents: `
+  export * from "./src/utils/irisGpuRenderer";
+  export { createMosaicCamera } from "./src/utils/mosaicProjection";
+  export { drawGpuWall } from "./src/utils/mosaicGpuWall";
+`, resolveDir: process.cwd() }, outfile: ".tmp/iris-gpu-tests/runtime.js",
   bundle: true, packages: "external", format: "esm", platform: "browser", logLevel: "silent" });
-const { irisCoverCropUv, irisQuadClipVertices, irisBoundedRasterSize, irisMediaImageSize, createIrisGpuRenderer } = await import("../.tmp/iris-gpu-tests/runtime.js");
+const { irisCoverCropUv, irisQuadClipVertices, irisBoundedRasterSize, irisMediaImageSize,
+  createIrisGpuRenderer, createMosaicCamera, drawGpuWall } = await import("../.tmp/iris-gpu-tests/runtime.js");
 
 function near(actual, expected, tolerance = 1e-6) {
   assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} differs from ${expected}`);
@@ -104,9 +109,261 @@ test("an unavailable or rejected browser context returns null for the existing C
   assert.equal(createIrisGpuRenderer({ createElement() { return { getContext() { throw new Error("GPU policy disabled"); } }; } }), null);
 });
 
+test("only an opaque WebGL 2 wall stores its unlit image in a single 8-bit channel", () => {
+  const size = { width: 1180, height: 760, rasterScale: 2, dpiScale: 2 };
+  for (const [version2, scene, transparent, compact] of [
+    [true, "wall", false, true], [true, "wall", true, false], [true, "artist", true, false],
+    [true, "both", false, false], [false, "wall", false, false],
+  ]) {
+    const { document, calls, gl } = recordingGpu(version2);
+    const renderer = createIrisGpuRenderer(document, 40, scene);
+    const storage = () => calls.filter(c => c.name === "texImage2D" && c.args.length === 9);
+    assert.ok(renderer.begin({ ...size, transparent }));
+    const format = compact ? gl.R8 : gl.RGBA;
+    assert.deepEqual(storage()[0].args.slice(2), [format, 2360, 1520, 0, compact ? gl.RED : gl.RGBA, gl.UNSIGNED_BYTE, null]);
+    assert.ok(renderer.begin({ ...size, transparent }));
+    assert.equal(storage().length, 1);
+    if (compact) {
+      assert.ok(!renderer.begin({...size, transparent: true}, { x: 0, y: 0, width: 18, height: 21 }));
+      assert.ok(renderer.begin({...size, transparent: true}));
+      assert.equal(storage().at(-1).args[2], gl.RGBA);
+      assert.ok(renderer.begin(size));
+      assert.equal(storage().at(-1).args[2], gl.R8);
+    }
+    renderer.dispose();
+  }
+});
+
+test("a driver rejecting R8 retries RGBA once and never relies on an incomplete target", () => {
+  const size = { width: 200, height: 100, rasterScale: 2, dpiScale: 2 };
+  for (const failure of ["format", "attachment", "both"]) {
+    const { document, gl, calls } = recordingGpu(true);
+    let errors = 0, checks = 0;
+    gl.getError = () => failure === "format" && ++errors === 1 ? gl.INVALID_ENUM : gl.NO_ERROR;
+    gl.checkFramebufferStatus = () => failure === "both" || (failure === "attachment" && ++checks === 1)
+      ? gl.FRAMEBUFFER_UNSUPPORTED : gl.FRAMEBUFFER_COMPLETE;
+    const gpu = createIrisGpuRenderer(document, 40, "wall");
+    assert.equal(gpu.begin(size), failure !== "both");
+    const storage = () => calls.filter(c => c.name === "texImage2D" && c.args.length === 9).map(c => c.args[2]);
+    assert.deepEqual(storage(), [gl.R8, gl.RGBA]);
+    if (failure !== "both") {
+      assert.ok(gpu.begin(size, undefined, [{ x: 0, y: 0, width: 18, height: 21 }]));
+      assert.ok(gpu.begin({ ...size, width: 240 }));
+      assert.deepEqual(storage(), [gl.R8, gl.RGBA, gl.RGBA]);
+    }
+    gpu.dispose();
+  }
+});
+
+test("wall and artist surfaces link only their own programs on both GL versions", () => {
+  for (const version2 of [false, true]) {
+    for (const [scene, expected] of [["wall", 2], ["artist", 3]]) {
+      const env = recordingGpu(version2);
+      const renderer = createIrisGpuRenderer(env.document, 40, scene);
+      assert.ok(renderer);
+      assert.equal(env.calls.filter(c => c.name === "linkProgram").length, expected);
+      assert.ok(renderer.begin({width:64,height:64,rasterScale:1,dpiScale:1,transparent:scene === "artist"}));
+      if (scene === "wall") {
+        assert.equal(renderer.finishPhoto(), null);
+      } else {
+        assert.equal(renderer.finishWall({}), null);
+      }
+      renderer.dispose();
+      assert.equal(env.calls.filter(c => c.name === "deleteProgram").length, expected);
+      const rejected = recordingGpu(version2);
+      rejected.gl.getProgramParameter = () => false;
+      assert.equal(createIrisGpuRenderer(rejected.document, 40, scene), null);
+      assert.equal(rejected.calls.filter(c => c.name === "deleteProgram").length,
+        rejected.calls.filter(c => c.name === "createProgram").length);
+    }
+  }
+});
+
+test("only an opaque Windows Chromium wall requests retained low-latency presentation", () => {
+  for (const [scene, windows, supported] of [["opaque-wall", true, true], ["opaque-wall", true, false],
+    ["opaque-wall", false, true], ["wall", true, true], ["artist", true, true], ["both", true, true]]) {
+    const env = recordingGpu(true);
+    const requested = [];
+    env.document.defaultView = {navigator:{userAgent: windows ? "Windows NT 10.0 Chrome/159" : "Linux Chrome/159"}};
+    const canvas = env.document.createElement("canvas");
+    const get = canvas.getContext;
+    canvas.getContext = (kind, attributes) => {
+      requested.push(attributes);
+      if (attributes.desynchronized && !supported) throw new Error("unsupported");
+      return get(kind, attributes);
+    };
+    const renderer = createIrisGpuRenderer(env.document, 40, scene);
+    assert.ok(renderer);
+    const lowLatency = scene === "opaque-wall" && windows;
+    assert.equal(!!requested[0].desynchronized, lowLatency);
+    assert.equal(requested.at(-1).alpha, !(lowLatency && supported));
+    assert.equal(requested.at(-1).preserveDrawingBuffer, lowLatency && supported);
+    renderer.dispose();
+  }
+});
+
+test("one shared vertex shader per renderer and no synchronous query before the last link", () => {
+  for (const webgl2 of [true, false]) {
+    for (const [scene, links] of [["wall", 2], ["artist", 3], ["both", 5]]) {
+      const { gl, document, calls } = recordingGpu(webgl2);
+      const queries = [];
+      gl.getShaderParameter = () => { queries.push("shader"); return true; };
+      gl.getProgramParameter = () => {
+        queries.push(calls.filter(c => c.name === "linkProgram").length);
+        return true;
+      };
+      const renderer = createIrisGpuRenderer(document, 40, scene);
+      assert.ok(renderer);
+      assert.deepEqual(queries, Array(links).fill(links));
+      assert.equal(calls.filter(c => c.name === "compileShader").length, links + 1);
+      assert.equal(calls.filter(c => c.name === "deleteShader").length, links + 1);
+      renderer.dispose();
+    }
+    const env = recordingGpu(webgl2);
+    let count = 0;
+    env.gl.getProgramParameter = () => ++count !== 2;
+    assert.equal(createIrisGpuRenderer(env.document, 40, "artist"), null);
+    assert.equal(env.calls.filter(c => c.name === "deleteProgram").length, 3);
+    assert.equal(env.calls.filter(c => c.name === "deleteShader").length, 4);
+  }
+});
+
+test("only permanently retired renderers relinquish their GL context, after removing listeners", () => {
+  for (const webgl2 of [true,false]) {
+    const env = recordingGpu(webgl2);
+    const released = [];
+    env.gl.getExtension = name => name === "WEBGL_lose_context"
+      ? { loseContext() { released.push([env.listeners.size, env.calls.at(-1).name]); } } : null;
+    const renderer = createIrisGpuRenderer(env.document);
+    assert.ok(renderer.begin({width:640,height:480,rasterScale:2,dpiScale:2}));
+    assert.equal(released.length, 0);
+    renderer.dispose();
+    renderer.dispose();
+    assert.deepEqual(released, [[0,"deleteFramebuffer"]]);
+    assert.equal(renderer.available, false);
+    assert.equal(renderer.begin({width:1,height:1,rasterScale:1,dpiScale:1}), false);
+  }
+});
+
+test("failed initialization and unavailable loss extensions cannot strand a full-size backing buffer", () => {
+  for (const reject of [false,true]) {
+    const env = recordingGpu(true);
+    env.gl.getExtension = () => { if (reject) throw new Error("unsupported"); return null; };
+    const renderer = createIrisGpuRenderer(env.document);
+    assert.ok(renderer.begin({width:640,height:480,rasterScale:2,dpiScale:2}));
+    renderer.dispose();
+    assert.deepEqual([renderer.canvas.width, renderer.canvas.height], [1,1]);
+  }
+  const env = recordingGpu(false);
+  let released = 0;
+  env.gl.getExtension = () => ({loseContext() { released++; }});
+  env.gl.getProgramParameter = () => false;
+  assert.equal(createIrisGpuRenderer(env.document), null);
+  assert.equal(released, 1);
+});
+
 test("decoded image dimensions are independent of its display size and Canvas keeps its raster size", () => {
   assert.deepEqual(irisMediaImageSize({ naturalWidth: 384, naturalHeight: 192, width: 1, height: 1 }), { width: 384, height: 192 });
   assert.deepEqual(irisMediaImageSize({ width: 1600, height: 900 }), { width: 1600, height: 900 });
+});
+
+test("the wall reuses shared covers, redraws only damaged cells and rebuilds after a resize", () => {
+  for (const version of [true, false]) {
+    const { document, calls } = recordingGpu(version);
+    const renderer = createIrisGpuRenderer(document, 40, "opaque-wall");
+    const size = { width: 280, height: 140, dpr: 2, dpiScale: 2 };
+    const camera = createMosaicCamera(size.width, size.height, 1, 0, 0, size.dpiScale);
+    const covers = [{ width: 384, height: 384 }, { width: 384, height: 384 }];
+    const cells = Array.from({ length: 8 }, (_, i) => ({
+      tile: { id: String(i), albumIndex: i % 2, x: i % 4 * 70, y: Math.floor(i / 4) * 70, width: 70, height: 70, seed: i },
+      tileReveal: 1, revealScale: 1, flip: null,
+      frame: { image: covers[i % 2], previous: null, mix: 1 },
+    }));
+    const palette = [80, 90, 120].map(r => ({ r, g: 20, b: 10 }));
+    let tick = 0;
+    function paint(grid, viewport = size) {
+      const start = calls.length;
+      assert.equal(drawGpuWall(renderer, viewport, camera, grid, { palette, timeSeconds: ++tick / 60, opacity: 1 }), renderer.canvas);
+      const commands = calls.slice(start);
+      return name => commands.filter(c => c.name === name);
+    }
+    try {
+      const first = paint(cells);
+      // Each cell has a backing and a cover. Lighting is a single final pass.
+      const fullDraws = 2 * cells.length + 1;
+      assert.equal(first("drawElements").length, fullDraws);
+      assert.equal(first("texImage2D").length, 3, "one target and two shared sources");
+      for (const grid of [cells, cells.slice(), cells.map(cell => ({ ...cell }))]) {
+        const stable = paint(grid);
+        assert.equal(stable("drawElements").length, 1, "only lighting can change");
+        for (const name of ["texImage2D", "clear", "bufferData", "readPixels", "linkProgram"]) {
+          assert.equal(stable(name).length, 0, name);
+        }
+      }
+      const changed = cells.slice();
+      changed[1] = { ...cells[1], frame: { ...cells[1].frame, image: covers[0] } };
+      const patch = paint(changed);
+      assert.equal(patch("drawElements").length, 3, "one backing, one cover and lighting");
+      assert.deepEqual(patch("scissor").map(c => c.args), [[142, 142, 136, 136]]);
+      assert.equal(patch("texImage2D").length, 0);
+      const resized = paint(changed, { ...size, dpr: 1 });
+      assert.equal(resized("drawElements").length, fullDraws);
+      assert.equal(resized("texImage2D").length, 1, "only the target needs new storage");
+    } finally { renderer.dispose(); }
+  }
+});
+
+test("steady light changes submit only moving positions and one complete draw", () => {
+  for (const version of [true, false]) {
+    const { document, calls } = recordingGpu(version);
+    const renderer = createIrisGpuRenderer(document, 40, "wall");
+    const frame = { width: 64, height: 48, rasterScale: 1, dpiScale: 1 };
+    const light = { palette: [80, 90, 120].map(r => ({ r, g: 20, b: 10 })), timeSeconds: 0, opacity: 1 };
+    try {
+      assert.ok(renderer.begin(frame));
+      assert.ok(renderer.finishWall(light));
+      const start = calls.length;
+      for (let i = 1; i <= 60; i++) assert.ok(renderer.finishWall({ ...light, timeSeconds: i / 60 }));
+      const steady = calls.slice(start);
+      assert.equal(steady.length, 60 * 3);
+      assert.equal(steady.filter(c => c.name === "drawElements").length, 60);
+      for (const name of ["uLight1","uLight2"]) {
+        const path = steady.filter(c => c.name === "uniform2f" && c.args[0].name === name);
+        assert.equal(path.length, 60);
+        assert.notDeepEqual(path[0].args, path[59].args);
+      }
+      light.palette[2].g = 200;
+      assert.ok(renderer.finishWall({ ...light, opacity: .3 }));
+      const last = name => calls.findLast(c => c.args[0]?.name === name).args;
+      assert.equal(last("uHighlight2")[2], 200 / 255);
+      assert.equal(last("uOpacity")[1], .3);
+      assert.ok(renderer.begin({ ...frame, dpiScale: 2, width: 75 }));
+      assert.ok(renderer.finishWall(light));
+      assert.equal(calls.findLast(c => c.name === "bindFramebuffer").args[1], null);
+      assert.deepEqual(last("uLogicalSize").slice(1), [75,48]);
+      assert.equal(last("uDpi")[1], 2);
+    } finally { renderer.dispose(); }
+  }
+});
+
+test("steady lighting reuses the output quad until the next material draw", () => {
+  for (const version of [true, false]) {
+    const { document, calls } = recordingGpu(version);
+    const renderer = createIrisGpuRenderer(document, 40, "wall");
+    const light = { palette: Array(3).fill({ r: 120, g: 80, b: 90, a: 1 }), timeSeconds: 0, opacity: 1 };
+    const uploads = () => calls.filter(c => c.name === "bufferData" && c.args[1] instanceof Float32Array).length;
+    try {
+      assert.ok(renderer.begin({ width: 64, height: 64, rasterScale: 1, dpiScale: 1 }));
+      for (let i = 0; i < 60; i++) assert.ok(renderer.finishWall({ ...light, timeSeconds: i / 60 }));
+      assert.equal(calls.filter(c => c.name === "drawElements").length, 60);
+      assert.equal(uploads(), 1);
+      const image = { width: 8, height: 8 };
+      const vertices = [{x:0,y:0,w:1},{x:64,y:0,w:1},{x:64,y:64,w:1},{x:0,y:64,w:1}];
+      assert.ok(renderer.cover({ image, vertices, opacity: 1 }));
+      assert.ok(renderer.finishWall(light));
+      assert.equal(uploads(), 3, "the output quad must be restored after a cover");
+    } finally { renderer.dispose(); }
+  }
 });
 
 test("both GL versions upload the exact decoded image or Canvas once with straight alpha flags", () => {
@@ -152,6 +409,30 @@ test("both GL versions upload the exact decoded image or Canvas once with straig
     } finally { renderer.dispose(); }
     assert.equal(renderer.available, false);
     assert.equal(env.listeners.size, 0);
+  }
+});
+
+test("a bounded wall evicts cold textures while preserving shared and dissolving covers", () => {
+  for (const webgl2 of [true, false]) {
+    const env = recordingGpu(webgl2);
+    const gpu = createIrisGpuRenderer(env.document, 40);
+    const sources = Array.from({ length: 126 }, () => ({ width: 384, height: 384 }));
+    const vertices = [{x:0,y:0,w:1},{x:64,y:0,w:1},{x:64,y:64,w:1},{x:0,y:64,w:1}];
+    const uploads = () => env.calls.filter(c => c.name === "texImage2D" && c.args.length === 6).length;
+    const deleted = () => env.calls.filter(c => c.name === "deleteTexture").length;
+    try {
+      assert.ok(gpu.begin({width:64,height:64,rasterScale:1,dpiScale:1}));
+      for (let i = 19; i < sources.length; i++) {
+        for (const image of sources.slice(0, 19)) assert.ok(gpu.cover({image,vertices,opacity:1}));
+        assert.ok(gpu.cover({image:sources[i],previous:sources[i - 1],mix:.5,vertices,opacity:1}));
+        assert.equal(uploads() - deleted(), Math.min(i + 1, 40));
+      }
+      assert.equal(uploads(), sources.length, "the stable pool and previous image were not re-uploaded");
+      assert.ok(gpu.cover({image:sources[22],vertices,opacity:1}));
+      assert.equal(uploads(), sources.length + 1, "older covers can be restored from the original");
+      assert.equal(env.calls.filter(c => c.name === "texImage2D" && c.args.length === 9).length, 1);
+    } finally { gpu.dispose(); }
+    assert.equal(deleted(), sources.length + 2, "all uploads and one framebuffer texture released exactly once");
   }
 });
 

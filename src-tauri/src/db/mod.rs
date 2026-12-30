@@ -6,6 +6,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod schema;
+mod music_identity_schema;
+pub(crate) mod music_queue_schema;
 
 pub(crate) use schema::ensure_schema;
 
@@ -51,21 +53,103 @@ static ENSURED_SCHEMA_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new()
 
 fn ensure_schema_once_per_path(connection: &Connection, path: &Path) -> Result<(), String> {
   let ensured_paths = ENSURED_SCHEMA_PATHS.get_or_init(|| Mutex::new(HashSet::new()));
-  if ensured_paths
-    .lock()
-    .map_err(|_| "无法读取数据库结构状态".to_string())?
-    .contains(path)
-  {
-    return Ok(());
-  }
+  // Hold the startup lock through the one-time migration; another command
+  // cannot race to rebuild the same file or observe a partial schema.
+  let mut ensured=ensured_paths.lock().map_err(|_| "Cannot read database schema state".to_string())?;
+  if ensured.contains(path) {return Ok(());}
+  snapshot_before_music_identity(connection,path)?;
   ensure_schema(connection)?;
-  ensured_paths
-    .lock()
-    .map_err(|_| "无法保存数据库结构状态".to_string())?
-    .insert(path.to_path_buf());
+  ensured.insert(path.to_path_buf());
   Ok(())
 }
 
+/// Keep a real, local, consistent pre-upgrade database before the first
+/// identity migration. This is rollback material, not an automatic replacement
+/// of a live shared music/podcast database. A failure stops schema migration.
+fn snapshot_before_music_identity(connection:&Connection,path:&Path)->Result<(),String>{
+  let exists:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='music_tracks')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+  if !exists{return Ok(());}
+  let identity:bool=connection.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('music_tracks') WHERE name='location_claimed')",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+  if identity{return Ok(());}
+  let legacy=path.parent().ok_or("Invalid music database path")?.join("legacy");
+  fs::create_dir_all(&legacy).map_err(|e|e.to_string())?;
+  // One rollback file for this schema upgrade, never overwrite it or create
+  // a timestamped series on startup. If the old live DB changed since a
+  // previous failed attempt, stop and require an explicit recovery decision.
+  let destination=legacy.join("zone-before-track-identity-v2.sqlite");
+  let before_version:i64=connection.query_row("PRAGMA data_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+  // Only the fixed destination is the completed snapshot marker. A process
+  // interruption before publication may leave an inert, uniquely named temp.
+  let mut temporary = None;
+  if !destination.exists() {
+    for attempt in 0..100 {
+      let candidate=legacy.join(format!(".zone-before-track-identity-v2-{}-{}-{attempt}.tmp",std::process::id(),unix_millis()));
+      match fs::OpenOptions::new().create_new(true).write(true).open(&candidate) {
+        Ok(file)=>{drop(file);temporary=Some(candidate);break;},
+        Err(e) if e.kind()==std::io::ErrorKind::AlreadyExists=>continue,
+        Err(e)=>return Err(format!("Cannot reserve pre-upgrade database: {e}")),
+      }
+    }
+    if temporary.is_none(){return Err("Cannot reserve pre-upgrade database".into());}
+  }
+  let result=(||->Result<(),String>{
+    let candidate=temporary.as_ref().unwrap_or(&destination);
+    if temporary.is_some() {
+      // VACUUM INTO includes committed WAL pages and writes only our temporary.
+      connection.execute("VACUUM INTO ?1",[candidate.to_string_lossy().as_ref()]).map_err(|e|e.to_string())?;
+    }
+    let check=Connection::open_with_flags(candidate,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e|e.to_string())?;
+    let status:String=check.query_row("PRAGMA quick_check",[],|row|row.get(0)).map_err(|e|e.to_string())?;
+    if status!="ok" {return Err("Pre-upgrade database integrity check failed".into());}
+    verify_pre_upgrade_copy(connection,&check)?;
+    let after_version:i64=connection.query_row("PRAGMA data_version",[],|r|r.get(0)).map_err(|e|e.to_string())?;
+    if before_version!=after_version{return Err("Pre-upgrade database changed during backup verification".into());}
+    drop(check);
+    if temporary.is_some() {
+      fs::OpenOptions::new().write(true).open(candidate).and_then(|file|file.sync_all()).map_err(|e|e.to_string())?;
+      // Atomic same-volume no-replace publication, like music backup export.
+      // Unsupported hard links fail upgrade rather than overwrite a snapshot.
+      fs::hard_link(candidate,&destination).map_err(|e|format!("Cannot publish pre-upgrade database: {e}"))?;
+    }
+    Ok(())
+  })();
+  if let Some(owned)=temporary {let _=fs::remove_file(owned);}
+  result
+}
+
+fn verify_pre_upgrade_copy(source:&Connection,copy:&Connection)->Result<(),String>{
+  use rusqlite::types::Value;
+  // Schema plus all ordinary table values. VACUUM can change implicit rowids;
+  // sort by every actual column rather than comparing database file bytes.
+  fn schema(db:&Connection)->Result<Vec<(String,String,String,Option<String>)>,String>{
+    let mut stmt=db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name").map_err(|e|e.to_string())?;
+    let rows=stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).map_err(|e|e.to_string())?;
+    rows.collect::<Result<Vec<_>,_>>().map_err(|e|e.to_string())
+  }
+  let tx=source.unchecked_transaction().map_err(|e|e.to_string())?;
+  let tables=schema(&tx)?;
+  if tables!=schema(copy)?{return Err("Existing pre-upgrade safety copy does not match current schema".into());}
+  for (_,name,_,_) in tables.iter().filter(|(kind,_,_,_)|kind=="table"){
+    let quoted=format!("\"{}\"",name.replace('"',"\"\""));
+    let count=tx.prepare(&format!("SELECT * FROM {quoted}")).map_err(|e|e.to_string())?.column_count();
+    if count==0{return Err("Invalid pre-upgrade table".into());}
+    let order=(1..=count).map(|i|i.to_string()).collect::<Vec<_>>().join(",");
+    let sql=format!("SELECT * FROM {quoted} ORDER BY {order}");
+    let mut a=tx.prepare(&sql).map_err(|e|e.to_string())?;let mut b=copy.prepare(&sql).map_err(|e|e.to_string())?;
+    let mut left=a.query([]).map_err(|e|e.to_string())?;let mut right=b.query([]).map_err(|e|e.to_string())?;
+    loop {
+      match (left.next().map_err(|e|e.to_string())?,right.next().map_err(|e|e.to_string())?){
+        (None,None)=>break,
+        (Some(x),Some(y))=>for i in 0..count{
+          let l:Value=x.get(i).map_err(|e|e.to_string())?;let r:Value=y.get(i).map_err(|e|e.to_string())?;
+          if l!=r{return Err("Existing pre-upgrade safety copy does not match current data".into());}
+        },
+        _=>return Err("Existing pre-upgrade safety copy has a different row count".into()),
+      }
+    }
+  }
+  tx.commit().map_err(|e|e.to_string())
+}
 pub(crate) fn initialize_zone_database(app_data_dir: &Path) -> Result<PathBuf, String> {
   let paths = ZoneDbPaths::from_app_data_dir(app_data_dir);
   fs::create_dir_all(&paths.app_data_dir)

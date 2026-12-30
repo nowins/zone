@@ -14,7 +14,7 @@ test("late media pause, waiting and canplay events retain a failed podcast until
       cancelBeatAnalysis: noop, resumeAudioGraph: noop, preAnalyzeBeatGrid: noop,
       publishIdleBeatFrame: noop, publishPodcastVisualizerReset: noop } },
     playbackSessionRef: {}, tracks: [], restored: true, setTrackActivity: noop,
-    activeTrackId: null, setActiveTrackId: noop, queue: [], setQueue: noop, playHistory: [], setPlayHistory: noop,
+    activeTrackId: null, setActiveTrackId: noop, queueEntries: [], setQueueEntries: noop, activeQueueEntryId: null, setActiveQueueEntryId: noop, playHistory: [], setPlayHistory: noop,
     podcast: { activePodcastEpisode: podcastPlayback(podcastEpisode("a")), podcastSessionHydrated: true, podcastPlaybackRate: 1,
       setPodcastPlaybackStatus: status => statuses.push(status), cancelPendingQueueConsume: noop,
       cancelPodcastSessionRestore: noop, clearActivePodcast: noop, flushPodcastProgress: noop,

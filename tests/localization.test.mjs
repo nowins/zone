@@ -62,7 +62,7 @@ test("panorama scrolling and section headings keep Chinese labels", () => {
 });
 
 test("tile editing and appearance use Chinese functional labels", () => {
-  for (const label of ["固定", "完成", "编辑", "外观", "取消固定", "磁贴外观", "尺寸", "背景", "动态内容", "保存", "取消"]) {
+  for (const label of ["固定", "完成", "编辑", "外观", "取消固定", "磁贴外观", "尺寸", "背景", "动态内容", "保存", "取消", "不可用"]) {
     assert.ok(pinBoardSource.includes(label), `tile action must remain localized: ${label}`);
   }
   assert.ok(pinBoardSource.includes('small: "小", medium: "中", wide: "宽", large: "大"'));

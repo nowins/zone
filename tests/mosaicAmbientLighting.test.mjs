@@ -37,6 +37,16 @@ test("palette bytes agree with independently captured wall and photo constants",
   }
 });
 
+test("the settled light palette is reused until its next transition", () => {
+  const clock = createMosaicPaletteClock(() => 0);
+  assert.equal(advanceMosaicPalette(clock, 4000, true, false), clock.target);
+  assert.equal(advanceMosaicPalette(clock, 15999, true, false), clock.target);
+  const last = clock.target;
+  advanceMosaicPalette(clock, 21, true, false, () => .3);
+  assert.notEqual(clock.palette, last);
+  assert.notEqual(clock.palette, clock.target);
+});
+
 test("palette host changes within one mood every 20 seconds with a 4 second linear RGBA entrance", () => {
   const clock = createMosaicPaletteClock(() => 0);
   const target = clock.target;

@@ -39,8 +39,6 @@ export const NOW_PLAYING_MOTION = {
   mosaicReplaceStagger: 240,
   nowQueue: 400,
   nowQueueDelay: 0,
-  nowCard: 400,
-  nowCardDelay: 1300,
   coverEnter: 280,
   coverExit: 220,
   coverInfo: 180,

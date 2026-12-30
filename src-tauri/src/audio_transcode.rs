@@ -10,14 +10,27 @@ const MAX_DECODE_TIME: Duration = Duration::from_secs(60);
 static TRANSCODE_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn playback_path(source: &Path, cache_dir: &Path) -> Result<PathBuf, String> {
+  let file=File::open(source).map_err(|_|"无法打开音频文件")?;
+  playback_path_from_file(source,file,None,cache_dir)
+}
+
+pub(crate) fn prepare_verified_file(source:&Path,file:&File,raw_digest:&str,cache_dir:&Path)->Result<(PathBuf,Option<File>),String>{
+  let duplicate=file.try_clone().map_err(|e|e.to_string())?;
+  let path=playback_path_from_file(source,duplicate,Some(raw_digest),cache_dir)?;
+  let rendered=if path==source {None}else{Some(crate::music::media_source::open_read_guard(&path)?)};
+  Ok((path,rendered))
+}
+
+fn playback_path_from_file(source:&Path,mut file:File,verified_content:Option<&str>,cache_dir:&Path)->Result<PathBuf,String>{
   if !source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("m4a")) {
     return Ok(source.to_path_buf());
   }
-  let metadata = fs::metadata(source).map_err(|_| "无法读取音频文件")?;
+  let metadata = file.metadata().map_err(|_| "无法读取音频文件")?;
   if metadata.len() > MAX_SOURCE_BYTES { return Err("音频文件超出兼容解码大小上限".into()); }
   let mut hint = Hint::new();
   hint.with_extension("m4a");
-  let stream = MediaSourceStream::new(Box::new(File::open(source).map_err(|_| "无法打开音频文件")?), Default::default());
+  file.seek(SeekFrom::Start(0)).map_err(|e|e.to_string())?;
+  let stream = MediaSourceStream::new(Box::new(file), Default::default());
   let probed = symphonia::default::get_probe().format(&hint, stream, &FormatOptions::default(), &MetadataOptions::default())
     .map_err(|_| "音频文件格式无法识别")?;
   let mut format = probed.format;
@@ -26,10 +39,17 @@ pub(crate) fn playback_path(source: &Path, cache_dir: &Path) -> Result<PathBuf, 
   let track_id = track.id;
   let params = track.codec_params.clone();
   let mut digest = Sha256::new();
-  digest.update(b"zone-alac-pcm32-v1");
-  digest.update(fs::canonicalize(source).map_err(|_| "无法定位音频文件")?.to_string_lossy().as_bytes());
-  digest.update(metadata.len().to_le_bytes());
-  digest.update(metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|time| time.as_nanos()).unwrap_or(0).to_le_bytes());
+  if let Some(content)=verified_content{
+    digest.update(b"zone-alac-pcm32-source-v2");
+    digest.update(content.as_bytes());
+  }else{
+    // Keep the existing managed-podcast cache contract; verified music
+    // can never use this old pathname/mtime namespace.
+    digest.update(b"zone-alac-pcm32-v1");
+    digest.update(fs::canonicalize(source).map_err(|_| "无法定位音频文件")?.to_string_lossy().as_bytes());
+    digest.update(metadata.len().to_le_bytes());
+    digest.update(metadata.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map(|time| time.as_nanos()).unwrap_or(0).to_le_bytes());
+  }
   let key = format!("{:x}", digest.finalize());
   let output = cache_dir.join(format!("{key}.wav"));
   let _guard = TRANSCODE_LOCK.lock().map_err(|_| "音频兼容缓存暂不可用")?;
@@ -155,6 +175,34 @@ mod tests {
     assert!(unrelated.exists());
     fs::remove_dir_all(directory).unwrap();
   }
+  #[test]
+  fn actual_alac_replacement_same_path_size_and_time_cannot_hit_music_cache(){
+    let root=std::env::temp_dir().join(format!("zone-verified-alac-{}-{}",std::process::id(),crate::db::unix_millis()));
+    fs::create_dir_all(&root).unwrap();let source=root.join("same.m4a");let cache=root.join("cache");
+    let mut first=include_bytes!("../../tests/fixtures/track-identity/Tone440.m4a").to_vec();
+    let second=include_bytes!("../../tests/fixtures/track-identity/Tone880.m4a");
+    let padding=second.len()-first.len();assert!(padding>=8);
+    first.extend((padding as u32).to_be_bytes());first.extend(b"free");first.resize(second.len(),0);
+    fs::write(&source,&first).unwrap();
+    let modified=fs::metadata(&source).unwrap().modified().unwrap();
+    let old=playback_path(&source,&cache).unwrap();let old_pcm=fs::read(&old).unwrap();
+    let mut file=crate::music::media_source::open_read_guard(&source).unwrap();
+    let hash=crate::music::media_source::digest_open_file(&mut file,&||false).unwrap();
+    let (first_path,first_file)=prepare_verified_file(&source,&file,&hash,&cache).unwrap();
+    assert_ne!(first_path,old);assert_eq!(fs::read(&first_path).unwrap(),old_pcm);drop(first_file);drop(file);
+    fs::write(&source,second).unwrap();
+    fs::OpenOptions::new().write(true).open(&source).unwrap().set_modified(modified).unwrap();
+    let metadata=fs::metadata(&source).unwrap();assert_eq!(metadata.len(),first.len() as u64);assert_eq!(metadata.modified().unwrap(),modified);
+    // The old path/size/mtime key demonstrably returns obsolete audio.
+    assert_eq!(playback_path(&source,&cache).unwrap(),old);
+    let mut file=crate::music::media_source::open_read_guard(&source).unwrap();
+    let new_hash=crate::music::media_source::digest_open_file(&mut file,&||false).unwrap();assert_ne!(hash,new_hash);
+    let (second_path,second_file)=prepare_verified_file(&source,&file,&new_hash,&cache).unwrap();
+    assert_ne!(second_path,first_path);assert_ne!(fs::read(&second_path).unwrap(),old_pcm);
+    drop(second_file);drop(file);
+    fs::remove_dir_all(root).unwrap();
+  }
+
   #[test]
   #[ignore = "requires ZONE_AUDIO_FIXTURES containing a real ALAC M4A"]
   fn real_alac_is_lossless_cached_and_range_ready() {

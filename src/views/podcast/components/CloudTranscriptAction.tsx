@@ -25,22 +25,26 @@ export function CloudTranscriptAction({episodeId,source,canTranslate,onGenerated
   const displayedMode=useLastNonNull(mode);
   const isLocal=mode==="transcribe"&&local?.settings.backend==="local";
   const selected=local?.models.find(model=>model.id===local.settings.modelId);
-  const ready=mode==="translate"?Boolean(cloud?.hasKey&&cloud.translationModel):downloaded&&(isLocal?Boolean(local?.engineReady&&selected?.installed):Boolean(cloud?.hasKey));
+  const ready=mode==="translate"?Boolean(cloud?.hasKey&&cloud.translationModel):Boolean(mode==="transcribe"&&downloaded&&local&&(local.settings.backend==="local"?local.engineReady&&selected?.installed:local.settings.backend==="cloud"&&cloud?.hasKey));
   async function open(next:"transcribe"|"translate"){
     const epoch=++owner.current;setError(null);setCloud(null);setLocal(null);setMode(next);setDownloaded(false);
     try{
-      const [status,detail]=await Promise.all([getLocalTranscriptionStatus(),getEpisodeDetail(episodeId)]);
-      const settings=next==="translate"||status.settings.backend==="cloud"?await getCloudSettings():null;
+      const statusRequest=next==="transcribe"?getLocalTranscriptionStatus():Promise.resolve(null);
+      const settingsRequest=next==="translate"?getCloudSettings():statusRequest.then(status=>status?.settings.backend==="cloud"?getCloudSettings():null);
+      const [status,detail,settings]=await Promise.all([statusRequest,getEpisodeDetail(episodeId),settingsRequest]);
       if(epoch!==owner.current)return;
       setLocal(status);setCloud(settings);setTitle(detail.episode.title);setDuration(detail.episode.durationSeconds??null);setDownloaded(Boolean(detail.episode.localPath));
     }catch(reason){if(epoch===owner.current)setError(String(reason));}
   }
   async function cancel(){try{await cancelPodcastRequest(isLocal?"local-transcript":"cloud");}catch(reason){setError(String(reason));}}
   async function start(){
-    if(!mode||!ready||busy||!local)return;
+    if(!mode||!ready||busy)return;
+    // Never infer cloud transcription when the selected backend is unavailable.
+    if(mode==="transcribe"&&!local)return;
+    if(isLocal?!local:!cloud)return;
     const epoch=owner.current;setBusy(true);setError(null);setProgress("正在处理");
     try{
-      const document=isLocal?await generateLocalTranscript(episodeId,local.settings):await generateTranscript(episodeId,mode,source,cloud!.baseUrl);
+      const document=isLocal?await generateLocalTranscript(episodeId,local!.settings):await generateTranscript(episodeId,mode,source,cloud!.baseUrl);
       if(epoch===owner.current){onGenerated(document,mode==="transcribe"?"generated":"translated");setMode(null);}
     }catch(reason){if(epoch===owner.current)setError(String(reason));}
     finally{if(epoch===owner.current){setBusy(false);setProgress("");}}

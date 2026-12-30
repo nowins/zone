@@ -66,6 +66,31 @@ test('Chinese translation still requires explicit cloud confirmation with local 
   assert.deepEqual(calls.find(c=>c[0]==='generateTranscript'),['generateTranscript','one','translate','generated','https://example.com/v1']);
   assert.equal(received[0][1],'translated');
 });
+test('cloud translation remains explicitly consented even when local settings fail',async t=>{
+  let localCalls=0;
+  let cloudSettingsCalls=0;
+  const {received}=await mount(t,CloudTranscriptAction,{
+    getLocalTranscriptionStatus:async()=>{localCalls++;throw Error('local storage unavailable');},
+    getCloudSettings:async()=>{cloudSettingsCalls++;return {baseUrl:'https://example.com/v1',hasKey:true,translationModel:'translation',transcriptionModel:'asr'};},
+    generateTranscript:async(...args)=>{calls.push(['generateTranscript',...args]);return documentValue;},
+  });
+  await click('生成转写');
+  assert.equal(button('确认上传并处理').disabled,true);
+  assert.match(document.querySelector('[role="alert"]').textContent,/local storage unavailable/);
+  assert.equal(localCalls,1);
+  assert.equal(cloudSettingsCalls,0);
+  assert.equal(calls.filter(c=>c[0]==='generateTranscript'||c[0]==='generateLocalTranscript').length,0);
+  await click('取消');
+  await click('翻译为中文 · 云端');
+  assert.equal(localCalls,1);
+  assert.equal(cloudSettingsCalls,1);
+  assert.equal(button('确认上传并处理').disabled,false);
+  assert.match(document.querySelector('[role="dialog"]').textContent,/上传当前选择的完整转写文字/);
+  assert.equal(calls.filter(c=>c[0]==='generateTranscript'||c[0]==='generateLocalTranscript').length,0);
+  await click('确认上传并处理');
+  assert.deepEqual(calls.find(c=>c[0]==='generateTranscript'),['generateTranscript','one','translate','generated','https://example.com/v1']);
+  assert.equal(received[0][1],'translated');
+});
 test('cloud transcription remains usable with no installed local engine or model',async t=>{
   const {received}=await mount(t,CloudTranscriptAction,{
     getLocalTranscriptionStatus:async()=>({...status,settings:{...settings,backend:'cloud'},engineReady:false,models:[{...model,installed:false}]}),

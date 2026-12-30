@@ -80,7 +80,8 @@ pub(crate) fn ensure_music_schema(connection: &Connection) -> Result<(), String>
         added_at INTEGER,
         missing INTEGER NOT NULL DEFAULT 0,
         scanned_at INTEGER NOT NULL,
-        raw_tags_json TEXT
+        raw_tags_json TEXT,
+        unavailable INTEGER NOT NULL DEFAULT 0 CHECK(unavailable IN (0,1))
       );
 
       CREATE INDEX IF NOT EXISTS music_tracks_album
@@ -207,6 +208,38 @@ pub(crate) fn ensure_music_schema(connection: &Connection) -> Result<(), String>
       ",
     )
     .map_err(|error| format!("无法初始化音乐表：{error}"))?;
+  ensure_database_column(connection, "music_tracks", "unavailable",
+    "unavailable INTEGER NOT NULL DEFAULT 0 CHECK(unavailable IN (0,1))")?;
+  super::music_identity_schema::ensure_music_identity_schema(connection)?;
+  super::music_queue_schema::ensure_music_queue_schema(connection)?;
+  // Local, derived candidate state plus explicit human-confirmation audit.
+  // Neither changes the existing V1/V2 portable projection or ID contract.
+  connection.execute_batch("CREATE TABLE IF NOT EXISTS music_identity_pending (
+    track_id TEXT PRIMARY KEY REFERENCES music_tracks(id) ON DELETE CASCADE,
+    path TEXT NOT NULL, title TEXT NOT NULL, artist TEXT NOT NULL,
+    revision TEXT NOT NULL, whole_sha256 TEXT NOT NULL,
+    token TEXT NOT NULL UNIQUE
+  ); CREATE TABLE IF NOT EXISTS music_identity_confirmations (
+    track_id TEXT PRIMARY KEY REFERENCES music_tracks(id) ON DELETE CASCADE,
+    confirmed_at INTEGER NOT NULL, whole_sha256 TEXT NOT NULL
+  );").map_err(|e|e.to_string())?;
+  // Upgrade the existing availability projection atomically after the new
+  // column exists on old databases. Unavailable is not missing or disabled.
+  let availability_current: bool = connection.query_row(
+    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='music_available_tracks'
+      AND instr(replace(sql,' ',''),'t.unavailable=0')>0 AND instr(replace(sql,' ',''),'t.location_claimed=1')>0)", [], |row| row.get(0),
+  ).map_err(|error| format!("无法读取音乐可用状态：{error}"))?;
+  if !availability_current {
+    connection.execute_batch("
+      BEGIN IMMEDIATE;
+      DROP VIEW IF EXISTS music_available_tracks;
+      CREATE VIEW music_available_tracks AS
+        SELECT t.* FROM music_tracks t
+        LEFT JOIN music_folders f ON f.path = t.folder_path
+        WHERE t.location_claimed = 1 AND t.missing = 0 AND t.unavailable = 0 AND (t.folder_path IS NULL OR f.enabled = 1);
+      COMMIT;
+    ").map_err(|error| format!("无法迁移音乐可用状态：{error}"))?;
+  }
   ensure_music_home_pins_kind_migration(connection)?;
   ensure_database_column(connection, "music_home_pins", "size", "size TEXT")?;
   ensure_database_column(connection, "music_home_pins", "live", "live INTEGER")?;

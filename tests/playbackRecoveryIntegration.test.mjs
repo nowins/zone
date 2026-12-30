@@ -4,6 +4,8 @@ import { build } from "esbuild";
 import { JSDOM } from "jsdom";
 import React, { act, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { useQueueFixture } from "./helpers/queueOccurrenceFixture.mjs";
+import { mediaFixture } from "./helpers/musicMediaFixture.mjs";
 
 const runtimePath = `.tmp/playback-recovery-${process.pid}/runtime.mjs`;
 await build({ stdin: { contents: `
@@ -16,7 +18,8 @@ await build({ stdin: { contents: `
     builder.onLoad({ filter: /.*/, namespace: "fixture" }, () => ({ contents: `
       export class Channel {}
       export const convertFileSrc = path => path;
-      export const invoke = async command => {
+      export const invoke = async (command,args={}) => {
+        if (command.startsWith("music_media_")) return window.zoneMedia(command,args);
         if (command === "music_decode_beat_window") throw new Error("No native decoder in fixture");
         return { trackId: "one", activity: { addedAt: 1 } };
       };
@@ -29,6 +32,7 @@ async function fixture() {
   const dom = new JSDOM('<div id="root"></div>', { url: "https://zone.test", pretendToBeVisual: true });
   Object.assign(globalThis, { window: dom.window, document: dom.window.document, localStorage: dom.window.localStorage, IS_REACT_ACT_ENVIRONMENT: true });
   window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
+  window.zoneMedia = mediaFixture();
   const node = () => ({ connect() {}, disconnect() {}, gain: { value: 1 } });
   let context, state, chooseEpisode, sources = 0, plays = 0, loads = 0, expired = false;
   window.AudioContext = class {
@@ -40,7 +44,7 @@ async function fixture() {
     resume() { this.calls++;this.state = "running";return Promise.resolve(); }
   };
   const audio = new window.EventTarget();
-  Object.assign(audio, { paused: true, currentTime: 42, duration: 120, error: null,
+  Object.assign(audio, { paused: true, currentTime: 42, duration: 120, readyState: 4, seeking: false, error: null,
     load() { loads++;this.paused = true; }, removeAttribute() {},
     pause() { this.paused = true;state?.handleAudioPause(); },
     play() { plays++;this.paused = false;return Promise.resolve(); } });
@@ -53,10 +57,11 @@ async function fixture() {
   const noop = () => {};
   function Harness() {
     const [episode, setEpisode] = useState(null), [activeTrackId, setActiveTrackId] = useState("one");
-    const [queue, setQueue] = useState(["one"]), [playHistory, setPlayHistory] = useState([]);
+    const queue = useQueueFixture(activeTrackId,["one"]);
+    const [playHistory, setPlayHistory] = useState([]);
     chooseEpisode = setEpisode;
     state = usePlaybackControls({ audioRef, audioEngineRef: engineRef, playbackSessionRef: sessionRef,
-      tracks, activeTrackId, setActiveTrackId, queue, setQueue, playHistory, setPlayHistory,
+      tracks, activeTrackId, setActiveTrackId, ...queue, playHistory, setPlayHistory,
       restored: true, persistenceReady: false, setTrackActivity: noop, showActionNotice: value => notices.push(value),
       podcast: { activePodcastEpisode: episode, podcastPlaybackRate: 1.5, podcastSessionHydrated: true,
         setPodcastPlaybackStatus: noop, clearActivePodcast: () => setEpisode(null),

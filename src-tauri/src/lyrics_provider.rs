@@ -9,13 +9,22 @@ const LYRICS_PROVIDER_REQUEST_BODY_LIMIT: usize = 4 * 1024;
 const QRC_ENCRYPTED_TEXT_LIMIT: usize = 128 * 1024;
 static LYRICS_REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+mod amll;
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum ProviderReply {
+  Text(String),
+  Index(Vec<amll::IndexRow>),
+}
+
 #[tauri::command]
 pub(crate) async fn request_lyrics_provider(
   provider_id: String,
   url: String,
   timeout_ms: u64,
   body: Option<String>,
-) -> Result<String, String> {
+) -> Result<ProviderReply, String> {
   let url = validate_lyrics_provider_url(&provider_id, &url)?;
   if provider_id == "netease" { crate::provider_health::check_netease()?; }
   let body = validate_lyrics_provider_request_body(&provider_id, &url, body)?;
@@ -143,7 +152,10 @@ pub(crate) async fn request_lyrics_provider(
       crate::provider_health::note_netease_code(value.get("code").and_then(serde_json::Value::as_u64).unwrap_or(200))?;
     }
   }
-  Ok(text)
+  if is_amll_index(&provider_id, &url) {
+    return Ok(ProviderReply::Index(amll::project_index(&text)));
+  }
+  Ok(ProviderReply::Text(text))
 }
 
 #[tauri::command]
@@ -169,10 +181,13 @@ pub(crate) fn decrypt_qrc_lyrics(encrypted: String) -> Result<String, String> {
   Ok(decoded)
 }
 
-fn lyrics_provider_response_limit(provider_id: &str, url: &reqwest::Url) -> usize {
-  if provider_id == "amll-ttml-db"
+fn is_amll_index(provider_id: &str, url: &reqwest::Url) -> bool {
+  provider_id == "amll-ttml-db"
     && url.path() == "/amll-dev/amll-ttml-db/refs/heads/main/metadata/raw-lyrics-index.jsonl"
-  {
+}
+
+fn lyrics_provider_response_limit(provider_id: &str, url: &reqwest::Url) -> usize {
+  if is_amll_index(provider_id, url) {
     AMLL_INDEX_RESPONSE_LIMIT
   } else {
     LYRICS_PROVIDER_RESPONSE_LIMIT

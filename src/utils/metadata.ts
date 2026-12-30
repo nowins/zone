@@ -45,20 +45,18 @@ export function applyMetadataOverlays(
   tracks: Track[],
   overlays: MetadataTrackOverlay[],
 ): Track[] {
+  const hasOverlay = (track: Track) => Boolean(
+    track.local_metadata || track.metadata_enrichment || track.artist_image_path
+    || track.artist_images?.length || track.artist_biography || track.album_description,
+  );
+  if (!overlays.length && !tracks.some(hasOverlay)) return tracks;
   const overlaysByTrack = new Map(overlays.map((overlay) => [overlay.trackId, overlay]));
 
   return tracks.map((track) => {
-    const local = localMetadataForTrack(track);
     const overlay = overlaysByTrack.get(track.id);
+    if (!overlay && !hasOverlay(track)) return track;
+    const local = localMetadataForTrack(track);
     if (!overlay) {
-      if (
-        !track.local_metadata
-        && !track.metadata_enrichment
-        && !track.artist_image_path
-        && !track.artist_images?.length
-        && !track.artist_biography
-        && !track.album_description
-      ) return track;
       const restored: Track = {
         ...track,
         title: local.title,

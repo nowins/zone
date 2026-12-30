@@ -163,26 +163,32 @@ pub(crate) fn enqueue_missing_feature_jobs(
   connection: &Connection,
   limit: usize,
 ) -> Result<i64, String> {
+  enqueue_due_feature_jobs(connection, limit, i64::MAX)
+}
+
+pub(super) fn enqueue_due_feature_jobs(
+  connection: &Connection, limit: usize, retry_before: i64,
+) -> Result<i64, String> {
   let now = unix_millis();
   let mut statement = connection
     .prepare(
       "
       SELECT t.id
-      FROM music_tracks t
+      FROM music_available_tracks t
       LEFT JOIN music_track_features f
         ON f.track_id = t.id AND f.analyzer_version = ?1
       LEFT JOIN music_feature_jobs j
         ON j.track_id = t.id
-      WHERE t.missing = 0
-        AND f.track_id IS NULL
-        AND (j.track_id IS NULL OR j.status IN ('failed', 'cancelled'))
+      WHERE f.track_id IS NULL
+        AND (j.track_id IS NULL OR j.status IN ('done', 'cancelled')
+          OR (j.status = 'failed' AND COALESCE(j.finished_at, 0) <= ?3))
       ORDER BY t.added_at DESC, t.id
       LIMIT ?2
       ",
     )
     .map_err(|error| format!("无法查询待分析曲目：{error}"))?;
   let ids = statement
-    .query_map(params![FEATURE_ANALYZER_VERSION, limit as i64], |row| row.get::<_, String>(0))
+    .query_map(params![FEATURE_ANALYZER_VERSION, limit as i64, retry_before], |row| row.get::<_, String>(0))
     .map_err(|error| format!("无法查询待分析曲目：{error}"))?
     .collect::<Result<Vec<_>, _>>()
     .map_err(|error| format!("无法查询待分析曲目：{error}"))?;
@@ -201,6 +207,7 @@ pub(crate) fn enqueue_missing_feature_jobs(
           queued_at = excluded.queued_at,
           started_at = NULL,
           finished_at = NULL
+        WHERE music_feature_jobs.status NOT IN ('running', 'pending')
         ",
         params![track_id, now],
       )
@@ -221,9 +228,9 @@ pub(crate) fn process_feature_jobs(
   let mut statement = connection
     .prepare(
       "
-      SELECT track_id
-      FROM music_feature_jobs
-      WHERE status IN ('pending', 'failed')
+      SELECT j.track_id
+      FROM music_feature_jobs j JOIN music_available_tracks t ON t.id = j.track_id
+      WHERE j.status IN ('pending', 'failed')
       ORDER BY queued_at ASC
       LIMIT ?1
       ",
@@ -286,6 +293,11 @@ pub(crate) fn analyze_and_store_track(
   connection: &Connection,
   track_id: &str,
 ) -> Result<TrackFeatureVector, String> {
+  let available: bool = connection.query_row(
+    "SELECT EXISTS(SELECT 1 FROM music_available_tracks WHERE id = ?1)",
+    [track_id], |row| row.get(0),
+  ).map_err(|error| format!("无法读取可用曲目：{error}"))?;
+  if !available { return Err("曲目暂不可用".into()); }
   analyze_and_store_track_with_pcm(connection, track_id, None)
 }
 
@@ -341,7 +353,7 @@ pub(crate) fn analyze_and_store_track_with_pcm(
 #[allow(dead_code)]
 pub(crate) fn recompute_all_features(connection: &Connection) -> Result<i64, String> {
   let mut statement = connection
-    .prepare("SELECT id FROM music_tracks WHERE missing = 0")
+    .prepare("SELECT id FROM music_available_tracks")
     .map_err(|error| format!("无法读取曲目：{error}"))?;
   let ids = statement
     .query_map([], |row| row.get::<_, String>(0))
@@ -358,7 +370,7 @@ pub(crate) fn recompute_all_features(connection: &Connection) -> Result<i64, Str
 
 pub(crate) fn feature_status(connection: &Connection) -> Result<FeatureJobStatus, String> {
   let total_tracks: i64 = connection
-    .query_row("SELECT COUNT(*) FROM music_tracks WHERE missing = 0", [], |row| row.get(0))
+    .query_row("SELECT COUNT(*) FROM music_available_tracks", [], |row| row.get(0))
     .map_err(|error| format!("无法统计曲目：{error}"))?;
   let mut status = FeatureJobStatus {
     pending: 0,
@@ -370,7 +382,7 @@ pub(crate) fn feature_status(connection: &Connection) -> Result<FeatureJobStatus
     analyzer_version: FEATURE_ANALYZER_VERSION,
   };
   let mut statement = connection
-    .prepare("SELECT status, COUNT(*) FROM music_feature_jobs GROUP BY status")
+    .prepare("SELECT j.status, COUNT(*) FROM music_feature_jobs j JOIN music_available_tracks t ON t.id = j.track_id GROUP BY j.status")
     .map_err(|error| format!("无法统计分析任务：{error}"))?;
   let rows = statement
     .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
@@ -389,7 +401,7 @@ pub(crate) fn feature_status(connection: &Connection) -> Result<FeatureJobStatus
   // Prefer feature table done count when jobs table is sparse.
   let feature_done: i64 = connection
     .query_row(
-      "SELECT COUNT(*) FROM music_track_features WHERE analyzer_version = ?1",
+      "SELECT COUNT(*) FROM music_track_features f JOIN music_available_tracks t ON t.id = f.track_id WHERE f.analyzer_version = ?1",
       params![FEATURE_ANALYZER_VERSION],
       |row| row.get(0),
     )
@@ -401,25 +413,30 @@ pub(crate) fn feature_status(connection: &Connection) -> Result<FeatureJobStatus
 }
 
 pub(crate) fn load_feature_map(
-  connection: &Connection,
+  connection: &Connection, track_ids: Option<&[String]>,
 ) -> Result<HashMap<String, Vec<f32>>, String> {
-  let mut statement = connection
-    .prepare(
-      "
-      SELECT track_id, vector_json
-      FROM music_track_features
-      WHERE analyzer_version = ?1
-      ",
-    )
+  if track_ids.is_some_and(|ids| ids.is_empty()) { return Ok(HashMap::new()); }
+  let ids = track_ids.map(serde_json::to_string).transpose()
     .map_err(|error| format!("无法读取特征：{error}"))?;
-  let rows = statement
-    .query_map(params![FEATURE_ANALYZER_VERSION], |row| {
-      Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })
+  let filter = if ids.is_some() { " AND track_id IN (SELECT value FROM json_each(?2))" } else { "" };
+  let mut statement = connection
+    .prepare(&format!(
+      "
+      SELECT f.track_id, f.vector_json
+      FROM music_track_features f JOIN music_available_tracks t ON t.id = f.track_id
+      WHERE f.analyzer_version = ?1{filter}
+      "
+    ))
+    .map_err(|error| format!("无法读取特征：{error}"))?;
+  let mut rows = match ids {
+    Some(json) => statement.query(params![FEATURE_ANALYZER_VERSION, json]),
+    None => statement.query([FEATURE_ANALYZER_VERSION]),
+  }
     .map_err(|error| format!("无法读取特征：{error}"))?;
   let mut map = HashMap::new();
-  for row in rows {
-    let (track_id, raw) = row.map_err(|error| format!("无法读取特征：{error}"))?;
+  while let Some(row) = rows.next().map_err(|error| format!("无法读取特征：{error}"))? {
+    let track_id = row.get::<_, String>(0).map_err(|error| format!("无法读取特征：{error}"))?;
+    let raw = row.get::<_, String>(1).map_err(|error| format!("无法读取特征：{error}"))?;
     if let Ok(vector) = serde_json::from_str::<Vec<f32>>(&raw) {
       if vector.len() == FEATURE_DIM {
         map.insert(track_id, vector);
@@ -434,7 +451,7 @@ pub(crate) fn find_similar_tracks(
   track_id: &str,
   limit: usize,
 ) -> Result<Vec<SimilarTrackMatch>, String> {
-  let features = load_feature_map(connection)?;
+  let features = load_feature_map(connection, None)?;
   let Some(seed) = features.get(track_id) else {
     return Ok(vec![]);
   };
@@ -468,7 +485,7 @@ fn load_track(connection: &Connection, track_id: &str) -> Result<Track, String> 
       SELECT
         id, path, file_name, title, artist, album, album_artist,
         track_number, disc_number, year, duration_seconds, genres_json,
-        added_at, extension, cover_path
+        added_at, extension, cover_path, file_revision
       FROM music_tracks
       WHERE id = ?1
       ",
@@ -492,6 +509,7 @@ fn load_track(connection: &Connection, track_id: &str) -> Result<Track, String> 
           added_at: row.get::<_, Option<i64>>(12)?.and_then(|value| u64::try_from(value).ok()),
           extension: row.get(13)?,
           cover_path: row.get(14)?,
+          source_revision: row.get(15)?,
         })
       },
     )
@@ -583,6 +601,33 @@ mod tests {
   use super::*;
   use crate::library::Track;
 
+  #[test]
+  fn subset_query_filters_before_decoding_without_changing_full_vector_semantics() {
+    let db = Connection::open_in_memory().unwrap();
+    crate::db::ensure_schema(&db).unwrap();
+    let json = serde_json::to_string(&vec![0.5_f32; FEATURE_DIM]).unwrap();
+    for id in ["one", "two", "一'二", "old", "bad", "not-requested"] {
+      db.execute("INSERT INTO music_tracks(id,path,file_name,extension,title,artist,album,scanned_at)
+        VALUES(?1,?1,?1,'wav',?1,'','',1)", [id]).unwrap();
+    }
+    for id in ["one", "two", "一'二"] {
+      db.execute("INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at) VALUES(?1, ?2, ?3,1)",
+        params![id, FEATURE_ANALYZER_VERSION, json]).unwrap();
+    }
+    db.execute("INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at) VALUES('old', -1, ?1,1)", [&json]).unwrap();
+    db.execute("INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at) VALUES('bad', ?1, '[]',1)", [FEATURE_ANALYZER_VERSION]).unwrap();
+    let all = load_feature_map(&db, None).unwrap();
+    assert_eq!(all.len(), 3);
+    // An unrelated non-text value fails if all rows are materialized first.
+    db.execute("INSERT INTO music_track_features(track_id,analyzer_version,vector_json,computed_at) VALUES('not-requested', ?1, X'FF',1)", [FEATURE_ANALYZER_VERSION]).unwrap();
+    let ids = ["one", "一'二", "one", "missing", "old", "bad"].map(str::to_owned);
+    let selected = load_feature_map(&db, Some(&ids)).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected["one"], all["one"]);
+    assert_eq!(selected["一'二"], all["一'二"]);
+    assert!(load_feature_map(&db, Some(&[])).unwrap().is_empty());
+  }
+
   fn sample(id: &str, artist: &str, album: &str, genres: &[&str]) -> Track {
     Track {
       id: id.to_string(),
@@ -600,6 +645,7 @@ mod tests {
       added_at: Some(1),
       extension: "mp3".to_string(),
       cover_path: None,
+      source_revision: None,
     }
   }
 

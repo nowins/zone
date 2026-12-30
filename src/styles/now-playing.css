@@ -1,3 +1,10 @@
+/* The music stage exposes this static wash only during the dissolve.
+   Sample the original ellipse instead of compiling a full-window gradient. */
+.shell-now-playing:has(.now-playing-stage) {
+  background-image: url("./stage-wash.png");
+  background-size: 100% 100%;
+}
+
 .now-playing-stage {
   --now-transport-height: 74px;
   --now-panel-gap: 18px;
@@ -11,12 +18,17 @@
   border: 0;
   box-shadow: none;
   isolation: isolate;
-  animation: now-stage-dissolve var(--motion-page) var(--motion-ease-standard) both;
+  animation: now-stage-dissolve var(--motion-page) var(--motion-ease-standard) backwards;
 }
 
 @keyframes now-stage-dissolve {
   from { opacity: 0; }
   to { opacity: 1; }
+}
+
+.now-mosaic-surface {
+  position: absolute;
+  inset: 0;
 }
 
 .now-mosaic-canvas {
@@ -52,6 +64,12 @@
 
 .now-artist-canvas.is-fallback {
   filter: saturate(0.72) brightness(0.46);
+}
+
+/* Keep ResizeObserver geometry while no photo has been decoded. */
+.now-artist-canvas[width="0"] {
+  visibility: hidden;
+  filter: none;
 }
 
 .now-back,
@@ -203,7 +221,36 @@
   white-space: nowrap;
 }
 
-.now-track-card button {
+.now-track-copy .now-entity-link {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  overflow: hidden;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: left;
+  text-transform: inherit;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.now-track-copy .now-entity-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.now-track-copy .now-entity-link:focus-visible {
+  outline: 1px solid currentColor;
+  outline-offset: -1px;
+}
+
+.now-track-card .now-favorite {
   margin-top: clamp(12px, 0.8vw, 18px);
   width: 30px;
   height: 30px;
@@ -218,18 +265,18 @@
   transition: background var(--motion-micro) var(--motion-ease-standard), border-color var(--motion-micro) var(--motion-ease-standard), color var(--motion-micro) var(--motion-ease-standard), transform var(--motion-micro) var(--motion-ease-standard);
 }
 
-.now-track-card button:hover:not(:disabled),
+.now-track-card .now-favorite:hover:not(:disabled),
 .now-track-card .favorite-active {
   color: #ff2cae;
   border-color: rgba(255, 255, 255, 0.92);
   background: rgba(0, 0, 0, 0.34);
 }
 
-.now-track-card button:disabled {
+.now-track-card .now-favorite:disabled {
   opacity: 0.4;
 }
 
-.now-track-card button svg {
+.now-track-card .now-favorite svg {
   width: 16px;
   height: 16px;
 }
@@ -425,6 +472,10 @@
   opacity: 0.34;
 }
 
+.audio-glow-canvas:not([data-glow-lit]) {
+  visibility: hidden;
+}
+
 .audio-glow-canvas {
   position: absolute;
   left: 0;
@@ -519,6 +570,41 @@
   width: 96px;
   opacity: 0.76;
   pointer-events: auto;
+}
+
+/* At 2x both tracks have integral device edges. Keep the gradient for
+   other scales where separate rectangles round their boundaries differently. */
+@media (resolution: 2dppx) and (forced-colors: none) {
+  .now-transport :is(.zune-progress, .zune-volume) input {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .now-transport :is(.zune-progress, .zune-volume) input::-webkit-slider-runnable-track {
+    background: transparent;
+  }
+
+  .now-transport :is(.zune-progress, .zune-volume) input::before,
+  .now-transport :is(.zune-progress, .zune-volume) input::after {
+    content: "";
+    position: absolute;
+    z-index: -1;
+    top: calc(50% - 1px);
+    height: 2px;
+    pointer-events: none;
+  }
+
+  .now-transport :is(.zune-progress, .zune-volume) input::before {
+    left: 0;
+    width: var(--range-progress, 0%);
+    background: rgba(var(--surface-bright), 0.92);
+  }
+
+  .now-transport :is(.zune-progress, .zune-volume) input::after {
+    left: var(--range-progress, 0%);
+    right: 0;
+    background: rgba(var(--surface-ink), 0.24);
+  }
 }
 
 .now-transport .zune-volume-icon {

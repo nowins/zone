@@ -74,6 +74,18 @@ npm run test:msix:hyperv -- -Config .tmp/msix-hyperv-config/matrix.json -Baselin
 
 自动流程包括：空库启动；调用正式扫描命令并显示两首夹具歌曲；通过正式本地音频协议读取 Range；从真实界面喜欢歌曲和创建列表；确认写入 SQLite；通过真实窗口关闭控件退出并核实进程结束；重新启动同一 exe，核对歌曲、喜欢、列表和关闭偏好。没有 mock IPC、替换前端或注入额外 Rust 测试宿主。失败尽量保存截图、HTML、驱动日志及 `result.json`，结果绑定来源和 exe hash，WebView2 profile 不上传。
 
+`npm run test:ci:assets -- --manifest <artifact manifest.json> --report <新的报告目录> --driver <msedgedriver.exe>` 使用同一原生 runner 的独立 CI 身份、真实 WebView2、生成的两首 30/31 秒 WAV 和独立 SQLite。先在测试库中通过正式持久化命令建立 A 的 8 次播放统计、收藏、歌单、队列、历史、固定磁贴及 6 秒暂停断点，再走真实 UI 扫描、改名和原路径恢复，逐阶段比较数据库与播放器状态。通过正式扫描命令提交父/子目录集合，验证重叠、禁用来源（区别于文件缺失）、重新启用和有效归属；目前设置界面没有禁用来源入口，因此这里不声称 UI 禁用测试。实际双击歌曲 B、播放、暂停、删除/恢复测试文件、最后通过 UI 确认清空，重新打开检查数据库清空而 WAV 哈希未变。产出 `music-asset-lifecycle.json`、各阶段截图和 runner `result.json`/Shell 对照。该单独场景不能与其他扩展参数合并（使用专有两文件夹具和清库步骤），12 分钟截止时间、Node 512 MiB 堆上限；只允许清理本次 runner 启动的隔离 exe 进程。真实身份和设备验证必须实际执行后才能记为通过，不覆盖 NTFS 路径别名、符号链接、托盘 WebView 重建或扬声器听感。
+
+使用 `npm run test:ci:assets -- --incomplete-audio ...` 在同一原生门禁增加不完整音频混合扫描：保留旧的 30 秒 WAV 用户资料，截断旧文件、构造空/截断/伪扩展新文件、加入有效文件、移走另一首旧文件，检查真实 SQLite、不可用/缺失分别标记、旧可信元数据、UI 扫描提示、完整数据恢复及重启。旧版候选可跑同一流程并保留错误曲目数量和元数据原始观测；旧版没有 `unavailable` 列本身不算失败。仍执行原有全部十个场景及明确清空、源文件哈希核对，不使用实际用户资料库。
+
+`npm run test:ci:resources` 复用以上隔离检查，另生成 429 首 WAV 的临时资料库并实际播放一分钟。检查封面按需授权、暂停重启、进度与统计写入、切歌、播放队列、最小化和托盘恢复。另绕过界面串行队列，向真实宿主并发提交静音加载，逐轮检查仅一个请求成功、实际会话和曲目与成功回执一致，记录到 `simultaneous-loads.json`。前台和托盘分别从原生输出的音频帧核对合成音的 440 Hz 信号。托盘先确认正常采样关闭，再为测试临时取样。检查光焰隐藏时停绘、恢复时重绘。四声道兼容路径通过 Web Audio 分析器验证，返回原生音乐时检查元素释放和音频图挂起。只在本次 CI 身份数据库内设置计数触发器并准备离线播客，核对切换音源、倍速、长时隐藏和独立进度保存。产出 `music-resources.json` 和队列截图。可与 `--faults --baselines --mosaic` 合并在同一新产物上运行。该流程按低音量播放测试音，不修改系统音量、不读取系统输出，不能证明扬声器听感。
+
+运行 `npm run test:ci:artifact -- --handoff --journey` 可在交接检查之后，用生成的 59 首 WAV、封面和 80 行本地歌词检查 quickplay 标题与封面进入、按需显示的队列和歌词、窄窗减弱动效、跳转及返回。检查结果见 `journey.json`，其中可读时间为点击后前景合成不透明度首次达到 90% 的动画帧采样，只作同条件观察。
+
+在单独的隔离产物上运行 `npm run test:ci:artifact -- --handoff`，为两首合成音频生成渐变封面，按暂停状态恢复。检查默认和最小窗口的键盘焦点、舞台和画布原对象交接、空照片层、退场层隔离、减少动态效果与返回清理。冻结退场动画首帧后，逐像素比较避开独立飞行封面及控制区的墙面中央区域。另在退场结束前重新进入，检查原上下文仍然可用、没有重新链接程序和上传已有封面。截图不作速度基准。结果见 `handoff.json` 与成对截图。光焰另用当前工作区组件、受控时钟及测试频带逐像素对照局部与整面清除，结果见 `glow-frames.json`。
+
+音乐收听证据门禁使用 `node --max-old-space-size=512 tests/run-native-artifact.mjs --listen-evidence --manifest <artifact manifest.json> --report <fresh directory> --driver <msedgedriver.exe>`。独立身份与 85/5/8 秒 WAV，真实窗口播放、暂停、定位、主动下一首、自然 EOF、实际 90% 消费及冷重启，以只读 SQLite 的会话和统计变化为判据，报告 `music-listen-evidence.json` 与同阶段截图。只凭原生媒体时钟和持久化证明统计行为，不代表音频环回、设备恢复或所有格式原生输出已通过。
+
 PR 和每晚 UTC 02:00 的运行增加独立故障 job，在另一台干净 runner 下载前一 job 的准确 artifact ID，再运行同一 exe。故障仅作用于该身份的合成资料：真实 SQLite 写锁使保存失败，检查原状态、未保存提示、释放锁后的界面重试；不可用来源扫描须拒绝并保留曲库与列表。使用 `npm run test:ci:faults` 本地复现，手动运行可选择 faults。定时入口须该工作流先经审查进入默认分支才生效；不测试宿主 ACL、真实磁盘满或任意用户数据库损坏。
 
 本地开发代理可使用项目 [zone-qa 技能](../.agents/skills/zone-qa/SKILL.md) 和 `npm run qa -- --layer plan --base origin/main` 按差异建议选测。`fast`、`artifact`、`faults` 和 `auto` 调用确定性入口，输出 `.tmp/qa/` 的退出码、日志、来源／产物 hash 及通过／失败／未执行矩阵。必要专用层未执行时返回 incomplete；没有“AI 认为通过”的覆盖开关，也不自动接受视觉／性能基线。完整环境前提与停止条件见技能，所有推送／设备／安装动作仍沿用本任务和项目授权。
@@ -86,9 +98,40 @@ PR 和每晚 UTC 02:00 的运行增加独立故障 job，在另一台干净 runn
 
 ### 小范围视觉候选与性能观察
 
+播放与托盘的历史资源数据、已知回退和按改动选择的验证方式见[性能基线与回归验证](../design/engineering/performance.md)。
+
 CI 的产物 smoke 同时传入 `--baselines`：固定两首 WAV、浅色暂停的收藏歌曲页、减少动态效果，采集真实客户区 1180×760／920×620 的稳定区域及重复图。结果为 `visualReview=pending`；没有批准参考时，CI 通过只包括候选可重复采集，不代表视觉回归已批准。资料库快照 IPC 和列表到歌曲切换各保留一次预热后的 7 个渲染器计时样本，记录统计与环境，未设置产品耗时门槛。
 
 独立入口为 `npm run test:ci:baselines`，参考比较为 `npm run qa:compare-baselines`。批准流程、退出码、截图排除区域与测量边界见 [原生基线说明](../tests/baselines/README.md)。不自动接受新图，不以小夹具观测替代大库性能、正常动效、音频硬件或 MSIX 验收。
+
+### Windows 无窗口验收
+
+`node scripts/qa/background.mjs --build` 需要先运行 `npm run build`。只在 `.tmp/background-qa` 生成独立入口，按路径编译生产模块，使用随机测试身份、隔离曲库和生成的低电平测试音。测试入口通过进程管道观测，不占用调试端口，不向正式程序增加命令。只在允许实际播放的 Windows 主机串行运行。每个场景独立验证正式数据库、Shell 快照、夹具哈希、进程树和 SQLite 记录，保留 `report.json` 及失败现场。独立入口不注册正式快捷方式，不能替代原生产物验收。
+
+```powershell
+node scripts/qa/background.mjs --case listener
+node scripts/qa/background.mjs --case keep --seconds 60 --resources --passive --prime --tracks 429 --settled
+node scripts/qa/background.mjs --case background --seconds 60 --resources --passive --prime --tracks 429 --settled
+node scripts/qa/background.mjs --case locked
+node scripts/qa/background.mjs --case paused --passive --prime --tracks 429
+node scripts/qa/background.mjs --case ended --passive --prime --idle 1500
+node scripts/qa/background.mjs --case repeat --cycles 100 --cold --idle 650 --passive
+node scripts/qa/background.mjs --case repeat --cycles 10 --cold --idle 650 --passive --prime --tracks 429 --slow-lyrics
+node scripts/qa/background.mjs --case repeat --cycles 100 --cold --idle 650 --passive --prime --tracks 429 --index-reuse
+node scripts/qa/background.mjs --case repeat --cycles 4 --burst --passive --prime --tracks 429 --settled --index-reuse --seconds 3
+node scripts/qa/background.mjs --case queue --seconds 900
+node scripts/qa/background.mjs --case foreground --passive --settled --tracks 429 --cycles 30 --seconds 24 --tail 60 --resources
+```
+
+- 默认按正式 30 秒释放。传 `--idle` 只在测试文档替换关闭后的计时，适合放大连接竞态。保留至少一轮真实计时。`--cold` 每次重建前等待 WebView2 进程退出，`--passive` 让测试窗口在后台显示并检查前台归属，`--prime` 会先显示播放页。首帧以控件可用后的两次动画帧作为近似，不能证明屏幕实际呈现时刻。
+- 隔离入口将在线歌词中转替换为本地测试响应。`--slow-lyrics` 模拟迟到的大索引和解析失败，检查断开时没有未返回的数据。`--index-reuse` 加入可解析的元数据，验证同一查询只读取一次索引。两者都使用真实 IPC，均不请求在线歌词。
+- `repeat --cold --settled --beat-reuse` 在文件不变的用例中记录实际节拍回复字节数，要求第一次包含 PCM，每次重连都核对原始文件版本且仅回传 24 字节。检查只在隔离宿主中包装原命令，不提供额外权限。
+- `paused` 验证暂停关闭、提前重新显示均保留原页面，释放后在托盘暂停和定位再重连仍保持暂停。`ended` 验证队列最后一首自然结束后重新建窗不会自动重播。两种情况都通过界面按钮明确恢复并核对收听记录。
+- `repeat --burst` 使用正式计时。首次销毁后短时间连续三次关闭约 34 秒再重开，应复用同一界面，最后一次留在托盘约 60 秒后应释放全部 WebView2。百轮压力测试使用 `--idle 650` 缩短两档计时，逐轮检验销毁和重建。
+- `--resources` 配合至少 30 秒的 `keep`、`background` 或 `exit`。记录同一进程集合的单核 CPU 时间比、Windows 私有工作集、私有提交和 GPU 专用内存。观察端不计入播放器。私有工作集与逐页计算的独占驻留分列，不混为同一指标。CPU 需分开看稳定段和重建成本。
+- `foreground` 在分析完成后连续进出正在播放，记录首页、播放、暂停、返回四个稳定段，退场后按 0、1、5、15、60 秒采样，`--tail` 可截到 0、5 或 15 秒。仅测试宿主记录已有动画帧、WebGL 绘制和上传次数，不能由此推断实际呈现帧数。加 `--resources` 时每段至少 12 秒，报告里有进程树时序和分段统计。重建测试另记文档开始、加载到控件就绪的耗时。 返回首页后检查可主动释放的 WebGL 上下文已收到丢失事件。
+- 默认自动生成测试音频和共享封面。前台模式可加 `--sweep` 生成左右相反的扫频和可复现的宽带噪声，用于核验音源变化。该宿主使用极低的播放音量，原生频谱分析的是音量处理后的样本，扫频可能无法点亮光焰。光焰验证须另有非零输出的正对照。可选 `--gallery` 在 `foreground`、`repeat` 或 `keep` 复用 `.tmp/background-qa/calibration/000/Song 000.wav` 等编号目录和各自的 `cover.png` 或 `cover.jpg`。仅使用自备的隔离测试夹具，首曲需覆盖整个测试。相邻 `calibration.json` 是以正斜线分隔的相对文件名到 SHA-256 十六进制字符串的映射。执行前后核对所有文件和曲目数，不访问正式媒体库。
+- 补充 `--case system` 通过系统媒体会话接口仅操作本次 AppUserModelID。另有 `activation`、`stage`、`collection`、`fallback`、`fallback-skip`、`exit` 分别覆盖二次启动、播放页、收藏焦点与文件重放、提前兼容接管、手动跳转和无窗口退出。二次启动默认会聚焦，使用 `--passive` 时仅替换最后的显示动作。真机媒体键、拔插设备、睡眠唤醒和任务栏原始鼠标交互仍需单独检查。
 
 ## NSIS 独立分发
 

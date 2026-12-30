@@ -723,8 +723,13 @@ test("podcast playback handles speed, sleep, buffering, and errors on the shared
   );
   includes(
     appSource,
-    /audio\.playbackRate\s*=\s*activePlayback\.kind\s*===\s*"podcast"\s*\?\s*podcastPlaybackRate\s*:\s*1/,
-    "the shared audio rate must apply to podcasts and reset to 1x for music",
+    /audio\.src\s*=\s*sourceUrl![\s\S]{0,120}audio\.playbackRate\s*=\s*podcastPlaybackRate/,
+    "the podcast binding applies the selected rate",
+  );
+  includes(
+    appSource,
+    /audio\.src\s*=\s*lease\.url[\s\S]{0,120}audio\.playbackRate\s*=\s*1/,
+    "the registered music binding resets playback rate to 1x",
   );
   includes(
     appSource,

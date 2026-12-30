@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager};
 use std::fs;
 use std::path::Path;
@@ -18,6 +19,8 @@ pub(crate) const DEFAULT_PLAYLIST_DESCRIPTION: &str = "收藏的歌曲";
 pub(crate) struct MusicState {
   pub(crate) db_path: PathBuf,
   pub(crate) initialization_error: Option<String>,
+  // Process-local file identities only. The database owns the actual metadata.
+  pub(crate) scan_versions: Arc<Mutex<HashMap<u64, [u8; 16]>>>,
 }
 
 impl MusicState {
@@ -36,6 +39,7 @@ impl MusicState {
     Ok(Self {
       db_path,
       initialization_error: None,
+      scan_versions: Default::default(),
     })
   }
 
@@ -43,6 +47,7 @@ impl MusicState {
     Self {
       db_path: PathBuf::new(),
       initialization_error: Some(error),
+      scan_versions: Default::default(),
     }
   }
 
@@ -76,8 +81,11 @@ pub(crate) struct MusicLibrarySnapshot {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MusicPlaybackSnapshot {
   pub active_track_id: Option<String>,
+  pub active_queue_entry_id: Option<String>,
   pub position_seconds: f64,
   pub queue: Vec<String>,
+  pub queue_entries: Vec<QueueEntry>,
+  pub shuffle_order: Option<Vec<String>>,
   pub play_history: Vec<String>,
   pub volume: f64,
   pub shuffle: bool,
@@ -109,6 +117,13 @@ pub(crate) struct HomePinRecord {
   pub live: Option<bool>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub tone: Option<String>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+pub(crate) struct PinTrackLabel {
+  pub id: String,
+  pub title: Option<String>,
+  pub artist: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,7 +172,16 @@ pub(crate) struct LegacyPlayerStateV1 {
   pub home_pins: Vec<HomePinRecord>,
 }
 
-#[derive(Debug, Deserialize)]
+pub(crate) use zone_playback::session::QueueEntry;
+
+// A JSON null explicitly clears a durable cursor/order; omitting the field
+// preserves it. Normal Option deserialization erases this distinction.
+fn supplied_nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where D: serde::Deserializer<'de>, T: Deserialize<'de> {
+  Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct MusicPlaybackStateInput {
   #[serde(default)]
@@ -165,17 +189,25 @@ pub(crate) struct MusicPlaybackStateInput {
   #[serde(default)]
   pub position_seconds: Option<f64>,
   #[serde(default)]
-  pub queue: Vec<String>,
+  pub position_only: bool,
   #[serde(default)]
-  pub play_history: Vec<String>,
+  pub queue: Option<Vec<String>>,
+  #[serde(default)]
+  pub queue_entries: Option<Vec<QueueEntry>>,
+  #[serde(default, deserialize_with = "supplied_nullable")]
+  pub active_queue_entry_id: Option<Option<String>>,
+  #[serde(default, deserialize_with = "supplied_nullable")]
+  pub shuffle_order: Option<Option<Vec<String>>>,
+  #[serde(default)]
+  pub play_history: Option<Vec<String>>,
   #[serde(default)]
   pub volume: Option<f64>,
   #[serde(default)]
   pub shuffle: Option<bool>,
   #[serde(default)]
   pub repeat: Option<String>,
-  #[serde(default)]
-  pub selected_playlist_id: Option<String>,
+  #[serde(default, deserialize_with = "supplied_nullable")]
+  pub selected_playlist_id: Option<Option<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -184,7 +216,21 @@ pub(crate) struct MusicScanWriteResult {
   pub folders: Vec<String>,
   pub tracks: Vec<Track>,
   pub skipped: usize,
+  pub unavailable: usize,
+  pub parsed: usize,
   pub library_revision: i64,
+}
+
+#[derive(Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MusicIdentityConflict {
+  pub track_id:String,
+  pub token:String,
+  pub path:String,
+  pub old_title:String,
+  pub old_artist:String,
+  pub candidate_title:String,
+  pub candidate_artist:String,
 }
 
 

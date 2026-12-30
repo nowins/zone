@@ -17,23 +17,42 @@ export function scoreLyricsCandidate(
   const duration = validDuration(query.duration) && validDuration(candidate.duration)
     ? durationSimilarity(query.duration!, candidate.duration!)
     : null;
-  const weighted = [
-    { value: title, weight: TITLE_WEIGHT },
-    { value: artist, weight: ARTIST_WEIGHT },
-    ...(album === null ? [] : [{ value: album, weight: ALBUM_WEIGHT }]),
-    ...(duration === null ? [] : [{ value: duration, weight: DURATION_WEIGHT }]),
-  ];
-  const totalWeight = weighted.reduce((sum, item) => sum + item.weight, 0);
-  const total = totalWeight > 0
-    ? weighted.reduce((sum, item) => sum + item.value * item.weight, 0) / totalWeight
-    : 0;
+  return scoreParts(title, artist, album, duration);
+}
 
+function weightedScore(title: number, artist: number, album: number | null, duration: number | null) {
+  let sum = title * TITLE_WEIGHT + artist * ARTIST_WEIGHT;
+  let weight = TITLE_WEIGHT + ARTIST_WEIGHT;
+  if (album !== null) { sum += album * ALBUM_WEIGHT; weight += ALBUM_WEIGHT; }
+  if (duration !== null) { sum += duration * DURATION_WEIGHT; weight += DURATION_WEIGHT; }
+  return Math.round(sum / weight * 100);
+}
+
+function scoreParts(title: number, artist: number, album: number | null, duration: number | null): LyricsCandidateScore {
   return {
-    total: Math.round(total * 100),
+    total: weightedScore(title, artist, album, duration),
     title: Math.round(title * 100),
     artist: Math.round(artist * 100),
     album: album === null ? null : Math.round(album * 100),
     duration: duration === null ? null : Math.round(duration * 100),
+  };
+}
+
+// A metadata index has no durations. Reject only when even a perfect
+// match on every remaining field cannot reach the rounded threshold.
+export function createLyricsIndexScorer(query: LyricsQuery, threshold: number) {
+  const titleKey = normalizeMetadata(query.title);
+  const artistKey = normalizeMetadata(query.artist);
+  const albumKey = query.album ? normalizeMetadata(query.album) : "";
+  return (row: Pick<LyricsCandidate, "title" | "artist" | "album">) => {
+    const albumText = query.album && row.album;
+    const title = normalizedSimilarity(titleKey, normalizeMetadata(row.title));
+    if (weightedScore(title, 1, albumText ? 1 : null, null) < threshold) return null;
+    const artist = normalizedSimilarity(artistKey, normalizeMetadata(row.artist));
+    if (weightedScore(title, artist, albumText ? 1 : null, null) < threshold) return null;
+    const album = albumText ? normalizedSimilarity(albumKey, normalizeMetadata(albumText)) : null;
+    const score = scoreParts(title, artist, album, null);
+    return score.total >= threshold ? score : null;
   };
 }
 
@@ -91,8 +110,10 @@ export function compareLyricsCandidates(left: LyricsCandidate, right: LyricsCand
 }
 
 export function textSimilarity(left: string, right: string) {
-  const normalizedLeft = normalizeMetadata(left);
-  const normalizedRight = normalizeMetadata(right);
+  return normalizedSimilarity(normalizeMetadata(left), normalizeMetadata(right));
+}
+
+function normalizedSimilarity(normalizedLeft: string, normalizedRight: string) {
   if (!normalizedLeft || !normalizedRight) return 0;
   if (normalizedLeft === normalizedRight) return 1;
   if (normalizedLeft.includes(normalizedRight) || normalizedRight.includes(normalizedLeft)) {
@@ -133,7 +154,8 @@ function formatRank(format: LyricsCandidate["formatHint"]) {
 }
 
 function levenshtein(left: string, right: string) {
-  const previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  const previous = new Array<number>(right.length + 1);
+  for (let index = 0; index <= right.length; index++) previous[index] = index;
   for (let leftIndex = 1; leftIndex <= left.length; leftIndex += 1) {
     let diagonal = previous[0];
     previous[0] = leftIndex;

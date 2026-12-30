@@ -8,7 +8,7 @@ import { createRoot } from "react-dom/client";
 await build({ entryPoints: ["src/hooks/useMusicLibrary.ts"], outfile: ".tmp/library-scan-recovery/hook.js", bundle: true,
   packages: "external", format: "esm", platform: "browser", logLevel: "silent", define: { "import.meta.env.DEV": "false" }, plugins: [{ name: "native-stubs", setup(builder) {
     builder.onResolve({ filter: /^@tauri-apps\/api\/(core|event)$/ }, args => ({ path: args.path, namespace: "native" }));
-    builder.onLoad({ filter: /.*/, namespace: "native" }, () => ({ contents: "export class Channel {} export const invoke = async (command) => command === 'music_scan_library' ? globalThis.scanFixture() : null; export const listen = async () => () => {};", loader: "js" }));
+    builder.onLoad({ filter: /.*/, namespace: "native" }, () => ({ contents: "export class Channel {} export const invoke = async (command, args) => command === 'music_scan_library' ? globalThis.scanFixture(args) : null; export const listen = async (_, handler) => { globalThis.notifyFiles = handler; return () => {}; };", loader: "js" }));
   } }] });
 const { useMusicLibrary } = await import("../.tmp/library-scan-recovery/hook.js");
 
@@ -35,14 +35,54 @@ test("failed scans preserve the active library and returning tracks retain prior
     globalThis.scanFixture = () => ({ tracks: [], folders: ["music"], skipped: 0, libraryRevision: 2 });
     await act(() => state.rescan());
     assert.deepEqual(state.tracks, []);
-    assert.deepEqual(queue, []);
+    assert.deepEqual(queue, ["one"], "a successful empty scan is availability loss, not a user deletion");
     assert.equal(state.trackActivity.one.playCount, 7);
     globalThis.scanFixture = () => ({ tracks: [track], folders: ["music"], skipped: 0, libraryRevision: 3 });
     await act(() => state.rescan());
     assert.equal(state.trackActivity.one.playCount, 7);
     assert.equal(state.trackActivity.one.completedCount, 5);
+    const index = state.collectionIndex;
+    const originalQueue = queue;
+    const requests = [];
+    globalThis.scanFixture = args => { requests.push(args); return { libraryRevision: 3 }; };
+    const timers = new Map();
+    let timer = 0;
+    window.setTimeout = fn => { timers.set(++timer, fn); return timer; };
+    window.clearTimeout = id => { timers.delete(id); };
+    const send = (paths, fullScan = false) => globalThis.notifyFiles({ payload: { paths, fullScan } });
+    const flush = () => act(async () => {
+      assert.equal(timers.size, 1);
+      const [fn] = timers.values();
+      timers.clear();
+      fn();
+    });
+    send(["one.mp3", "art/cover.png"]);
+    send(["two.mp3", "one.mp3"]);
+    await flush();
+    assert.deepEqual(requests[0].changedPaths, ["one.mp3", "art/cover.png", "two.mp3"]);
+    assert.equal(requests[0].knownRevision, 3);
+    assert.equal(state.collectionIndex, index);
+    assert.equal(queue, originalQueue);
+    assert.equal(state.scanNote, "已索引 1 首歌曲");
+    globalThis.scanFixture = args => {
+      requests.push(args);
+      return { tracks: [track], folders: ["music"], skipped: 0, libraryRevision: 4 };
+    };
+    send([], true);
+    send(["two.mp3"]);
+    await flush();
+    assert.equal(requests.at(-1).changedPaths, undefined, "overflow forces a complete read");
+    send(Array.from({ length: 257 }, (_, i) => i + ".mp3"));
+    await flush();
+    assert.equal(requests.at(-1).changedPaths, undefined);
+    await act(() => state.rescan());
+    assert.equal(requests.at(-1).changedPaths, undefined, "manual rescan reads all tags");
+    await act(() => state.setTracks([{ ...track }]));
+    send(["one.mp3"]);
+    await flush();
+    assert.equal(requests.at(-1).knownRevision, undefined, "other sources cannot reuse the scan revision");
   } finally {
     await act(() => root.unmount()); dom.window.close();
-    for (const key of ["window", "document", "scanFixture", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
+    for (const key of ["window", "document", "scanFixture", "notifyFiles", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
   }
 });

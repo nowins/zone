@@ -7,7 +7,7 @@ import {
   playbackSourceKey,
   queueAfterCurrent,
   reconcileActiveTrack,
-  reconcileQueueWithLibrary,
+  projectPlayableQueue,
   resolvePreviousAction,
   resolveQueueMove,
 } from "../.tmp/visualizer-tests/utils/playback.js";
@@ -64,15 +64,16 @@ test("queue membership comparison detects stale shuffle orders", () => {
   assert.equal(haveSameQueueItems(["a", "b", "c"], ["a", "b", "d"]), false);
 });
 
-test("library refresh preserves valid queue entries and falls back when all are gone", () => {
-  assert.deepEqual(reconcileQueueWithLibrary(["a", "missing", "b"], ["a", "b", "c"]), ["a", "b"]);
-  assert.deepEqual(reconcileQueueWithLibrary(["missing"], ["a", "b"]), ["a", "b"]);
-  assert.deepEqual(reconcileQueueWithLibrary([], ["a", "b"]), ["a", "b"]);
+test("queue projection preserves playable order and never falls back from a missing explicit queue", () => {
+  assert.deepEqual(projectPlayableQueue(["a", "missing", "b"], ["a", "b", "c"]), ["a", "b"]);
+  assert.deepEqual(projectPlayableQueue(["missing"], ["a", "b"]), []);
+  assert.deepEqual(projectPlayableQueue([], ["a", "b"]), ["a", "b"]);
 });
 
-test("library refresh replaces a stale active track from the preserved queue", () => {
-  assert.equal(reconcileActiveTrack("missing", ["b", "a"], ["a", "b", "c"]), "b");
-  assert.equal(reconcileActiveTrack("missing", [], []), null);
+test("library refresh retains the durable active ID and only selects when none exists", () => {
+  assert.equal(reconcileActiveTrack("missing", ["b", "a"], ["a", "b", "c"]), "missing");
+  assert.equal(reconcileActiveTrack("missing", [], []), "missing");
+  assert.equal(reconcileActiveTrack(null, ["b"], ["a", "b"]), "b");
 });
 
 

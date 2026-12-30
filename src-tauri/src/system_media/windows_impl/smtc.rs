@@ -1,6 +1,6 @@
-use super::{emit_command, SystemMediaCommand};
+use super::emit_command;
 use crate::system_media::SystemMediaState;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 use windows::core::{factory, Result as WindowsResult, HSTRING};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::{
@@ -55,13 +55,7 @@ pub(super) fn initialize_system_media(
     >::new(move |_sender, args| {
         let position_seconds =
             args.ok()?.RequestedPlaybackPosition()?.Duration as f64 / 10_000_000.0;
-        let _ = seek_app.emit(
-            "system-media-command",
-            SystemMediaCommand {
-                action: "seek",
-                position_seconds: Some(position_seconds),
-            },
-        );
+        crate::dispatch_transport(&seek_app, "seek", Some(position_seconds), false);
         Ok(())
     });
     controls

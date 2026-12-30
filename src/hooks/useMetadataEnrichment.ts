@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../app/viewRequests.js";
 import {
   appliedAlbumCoverProviderIds,
   applyMetadataOverlays,
@@ -99,9 +99,7 @@ export function useMetadataEnrichment({
     enabled: provider.available && (providerPreferences[provider.id] ?? provider.enabled),
   })), [providerDescriptors, providerPreferences]);
   const trackIdsKey = useMemo(() => tracks.map((track) => track.id).join("\u0000"), [tracks]);
-  const trackOverlayStateKey = useMemo(() => tracks.map((track) => (
-    `${track.id}:${track.local_metadata ? "enriched" : "local"}`
-  )).join("\u0000"), [tracks]);
+  const [appliedOverlays] = useState(() => new WeakMap<Track[], number>());
 
   useEffect(() => {
     let cancelled = false;
@@ -130,17 +128,19 @@ export function useMetadataEnrichment({
   }, []);
 
   useEffect(() => {
-    if (!restored) return;
-    if (!trackIdsKey) {
-      setTracks((current) => applyMetadataOverlays(current, []));
-      return;
-    }
+    if (!restored || !tracks.length || appliedOverlays.get(tracks) === revision) return;
 
     let cancelled = false;
-    const trackIds = trackIdsKey.split("\u0000");
+    const trackIds = tracks.map(track => track.id);
     void invoke<MetadataTrackOverlay[]>("metadata_get_track_overlays", { trackIds })
       .then((overlays) => {
-        if (!cancelled) setTracks((current) => applyMetadataOverlays(current, overlays));
+        if (cancelled) return;
+        const next = applyMetadataOverlays(tracks, overlays);
+        // Only our own output is already enriched. A fresh scan with the
+        // same IDs can carry different local metadata and needs its own read.
+        if (next === tracks) return;
+        appliedOverlays.set(next, revision);
+        setTracks(current => current === tracks ? next : current);
       })
       .catch((error) => {
         if (import.meta.env.DEV) console.warn("[metadata] overlay load failed", error);
@@ -148,7 +148,7 @@ export function useMetadataEnrichment({
     return () => {
       cancelled = true;
     };
-  }, [restored, revision, setTracks, trackIdsKey, trackOverlayStateKey]);
+  }, [restored, revision, setTracks, tracks, appliedOverlays]);
 
   const getContext = useCallback(async (payload: ContextPayload) => {
     if (payload.kind === "playlist") return null;

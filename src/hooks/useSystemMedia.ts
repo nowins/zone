@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import type { PlaybackPosition } from "./usePlaybackPosition";
+import { invoke } from "../app/viewRequests.js";
+import { listen } from "../app/nativeEvents";
 type SystemMediaCommand = {
   action: "play" | "pause" | "toggle" | "previous" | "next" | "seek" | "favorite";
   positionSeconds?: number | null;
@@ -17,6 +18,7 @@ type SystemMediaCallbacks = {
 };
 
 type SystemMediaOptions = SystemMediaCallbacks & {
+  ready?: boolean;
   media: {
     id: string;
     title: string;
@@ -28,11 +30,12 @@ type SystemMediaOptions = SystemMediaCallbacks & {
   canPrevious: boolean;
   canNext: boolean;
   duration: number;
-  position: number;
+  position: number | PlaybackPosition;
   isFavorite: boolean;
 };
 
 export function useSystemMedia({
+  ready = true,
   media,
   isPlaying,
   canPrevious,
@@ -120,6 +123,7 @@ export function useSystemMedia({
   }, []);
 
   useEffect(() => {
+    if (!ready) return;
     void invoke("update_system_media", {
       state: {
         track: media
@@ -137,18 +141,24 @@ export function useSystemMedia({
         isFavorite,
       },
     }).catch(() => undefined);
-  }, [media, isPlaying, canPrevious, canNext, isFavorite]);
+  }, [ready, media, isPlaying, canPrevious, canNext, isFavorite]);
 
   useEffect(() => {
-    const now = performance.now();
-    const trackChanged = lastTimelineTrackRef.current !== (media?.id ?? null);
-    if (!trackChanged && now - lastTimelineUpdateRef.current < 1_000) return;
-    lastTimelineTrackRef.current = media?.id ?? null;
-    lastTimelineUpdateRef.current = now;
-    if (!media || !Number.isFinite(duration) || duration <= 0) return;
-    void invoke("update_system_media_timeline", {
-      durationSeconds: duration,
-      positionSeconds: Math.min(duration, Math.max(0, Number.isFinite(position) ? position : 0)),
-    }).catch(() => undefined);
-  }, [media, duration, position]);
+    if (!ready) return;
+    const update = () => {
+      const now = performance.now();
+      const trackChanged = lastTimelineTrackRef.current !== (media?.id ?? null);
+      if (!trackChanged && now - lastTimelineUpdateRef.current < 1_000) return;
+      lastTimelineTrackRef.current = media?.id ?? null;
+      lastTimelineUpdateRef.current = now;
+      if (!media || !Number.isFinite(duration) || duration <= 0) return;
+      const seconds = typeof position === "number" ? position : position.read();
+      void invoke("update_system_media_timeline", {
+        durationSeconds: duration,
+        positionSeconds: Math.min(duration, Math.max(0, Number.isFinite(seconds) ? seconds : 0)),
+      }).catch(() => undefined);
+    };
+    update();
+    if (typeof position !== "number") return position.subscribe(update);
+  }, [ready, media, duration, position]);
 }

@@ -12,48 +12,102 @@ use tauri::State;
 use crate::library::MusicFolder;
 
 #[tauri::command]
+pub(crate) async fn music_list_identity_conflicts(state:State<'_,MusicState>)->Result<Vec<MusicIdentityConflict>,String>{
+  let state=state.inner().clone();
+  tauri::async_runtime::spawn_blocking(move||list_identity_conflicts(&state)).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
+pub(crate) async fn music_resolve_identity_conflict(state:State<'_,MusicState>,media:State<'_,super::media_source::MediaLeases>,track_id:String,token:String,same_recording:bool)->Result<String,String>{
+  let state=state.inner().clone();let media=media.inner().clone();
+  let generation=SCAN_GENERATION.fetch_add(1,Ordering::SeqCst)+1;
+  tauri::async_runtime::spawn_blocking(move||{
+    let _lock=SCAN_LOCK.lock().map_err(|_|"Music scan state unavailable")?;
+    let cancelled=||SCAN_GENERATION.load(Ordering::SeqCst)!=generation;
+    let result=resolve_identity_conflict(&state,&track_id,&token,same_recording,&cancelled)?;
+    if let Ok(db)=open_music_db(&state){media.reconcile(&db);}
+    Ok(result)
+  }).await.map_err(|e|e.to_string())?
+}
+
+#[tauri::command]
 pub(crate) async fn music_get_library_snapshot(
-  app: tauri::AppHandle,
   state: State<'_, MusicState>,
 ) -> Result<MusicLibrarySnapshot, String> {
   let state = state.inner().clone();
+  tauri::async_runtime::spawn_blocking(move || load_library_snapshot(&state))
+    .await.map_err(|error| format!("资料库读取任务异常结束：{error}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn music_get_pin_track_labels(
+  state: State<'_, MusicState>, track_ids: Vec<String>,
+) -> Result<Vec<PinTrackLabel>, String> {
+  let state = state.inner().clone();
+  tauri::async_runtime::spawn_blocking(move || read_pin_track_labels(&state, &track_ids))
+    .await.map_err(|error| format!("固定曲目名称读取任务异常结束：{error}"))?
+}
+
+#[tauri::command]
+pub(crate) async fn music_allow_covers(
+  app: tauri::AppHandle, state: State<'_, MusicState>, track_ids: Vec<String>,
+) -> Result<Vec<(String, Option<[u8; 16]>)>, String> {
+  let state = state.inner().clone();
   tauri::async_runtime::spawn_blocking(move || {
-    let snapshot = load_library_snapshot(&state)?;
-    crate::image_scope::allow_tracks(&app, &snapshot.tracks);
-    Ok(snapshot)
-  }).await.map_err(|error| format!("资料库读取任务异常结束：{error}"))?
+    let paths = registered_cover_paths(&state, &track_ids)?;
+    Ok(crate::image_scope::allow_music_covers(&app, paths))
+  }).await.map_err(|error| format!("封面读取任务异常结束：{error}"))?
 }
 
 #[tauri::command]
 pub(crate) async fn music_import_legacy_player_state(
-  app: tauri::AppHandle,
   state: State<'_, MusicState>,
   legacy: LegacyPlayerStateV1,
 ) -> Result<MusicLibrarySnapshot, String> {
   let state = state.inner().clone();
-  tauri::async_runtime::spawn_blocking(move || {
-    let snapshot = import_legacy_player_state(&state, legacy)?;
-    crate::image_scope::allow_tracks(&app, &snapshot.tracks);
-    Ok(snapshot)
-  }).await.map_err(|error| format!("资料库迁移任务异常结束：{error}"))?
+  tauri::async_runtime::spawn_blocking(move || import_legacy_player_state(&state, legacy))
+    .await.map_err(|error| format!("资料库迁移任务异常结束：{error}"))?
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum ScanReply {
+  Full(MusicScanWriteResult),
+  Unchanged { #[serde(rename = "libraryRevision")] library_revision: i64, parsed: usize, unavailable: usize },
 }
 
 #[tauri::command]
 pub(crate) async fn music_scan_library(
-  app: tauri::AppHandle,
   progress: tauri::ipc::Channel<usize>,
   state: State<'_, MusicState>,
+  watcher: State<'_, crate::library::LibraryWatcherState>,
+  media: State<'_,super::media_source::MediaLeases>,
   folders: Vec<MusicFolder>,
-) -> Result<MusicScanWriteResult, String> {
+  changed_paths: Option<Vec<String>>,
+  known_revision: Option<i64>,
+) -> Result<ScanReply, String> {
+  watcher.scanning(changed_paths.as_deref());
   let state = state.inner().clone();
+  let media=media.inner().clone();
   let generation = SCAN_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
   tauri::async_runtime::spawn_blocking(move || {
     let _lock = SCAN_LOCK.lock().map_err(|_| "曲库扫描暂不可用".to_string())?;
     let cancelled = || SCAN_GENERATION.load(Ordering::SeqCst) != generation;
     if cancelled() { return Err("曲库扫描已取消".into()); }
-    let result = scan_and_store_library_controlled(&state, folders, &cancelled, &|count| { let _ = progress.send(count); })?;
-    crate::image_scope::allow_tracks(&app, &result.tracks);
-    Ok(result)
+    let report = |count| { let _ = progress.send(count); };
+    let Some(paths) = changed_paths else {
+      let result=scan_and_store_library_controlled(&state, folders, &cancelled, &report)?;
+      if let Ok(db)=open_music_db(&state){media.reconcile(&db);}
+      return Ok(ScanReply::Full(result));
+    };
+    let result = scan_with_changes(&state, folders, Some(&paths), &cancelled, &report)?;
+    if let Ok(db)=open_music_db(&state){media.reconcile(&db);}
+    // A cover's bytes can change without changing the path in the library.
+    if known_revision == Some(result.library_revision)
+      && !paths.iter().any(|path| crate::library::is_folder_cover(std::path::Path::new(path))) {
+      return Ok(ScanReply::Unchanged { library_revision: result.library_revision, parsed: result.parsed, unavailable: result.unavailable });
+    }
+    Ok(ScanReply::Full(result))
   })
     .await
     .map_err(|error| format!("曲库扫描任务异常结束：{error}"))?
@@ -63,8 +117,9 @@ pub(crate) async fn music_scan_library(
 pub(crate) fn music_save_playlists(
   state: State<'_, MusicState>,
   playlists: Vec<PlaylistRecord>,
+  removed_ids: Option<Vec<String>>,
 ) -> Result<(), String> {
-  save_playlists(state.inner(), playlists)
+  save_playlists(state.inner(), playlists, removed_ids)
 }
 
 #[tauri::command]
@@ -92,12 +147,15 @@ pub(crate) fn music_save_playback_state(
 }
 
 #[tauri::command]
-pub(crate) async fn music_clear_library(state: State<'_, MusicState>) -> Result<(), String> {
+pub(crate) async fn music_clear_library(state: State<'_, MusicState>,media:State<'_,super::media_source::MediaLeases>) -> Result<(), String> {
+  let media=media.inner().clone();
   let state = state.inner().clone();
   SCAN_GENERATION.fetch_add(1, Ordering::SeqCst);
   tauri::async_runtime::spawn_blocking(move || {
     let _lock = SCAN_LOCK.lock().map_err(|_| "曲库扫描暂不可用".to_string())?;
-    clear_library(&state)
+    clear_library(&state)?;
+    media.clear();
+    Ok(())
   }).await.map_err(|error| format!("音乐库清理任务异常结束：{error}"))?
 }
 
@@ -149,7 +207,7 @@ pub(crate) fn music_list_similar_tracks(
 ) -> Result<Vec<SimilarTrackMatch>, String> {
   let connection = open_music_db(state.inner())?;
   // Best-effort: ensure seed has features.
-  if !load_feature_map(&connection)?.contains_key(&track_id) {
+  if !load_feature_map(&connection, Some(std::slice::from_ref(&track_id)))?.contains_key(&track_id) {
     let _ = analyze_and_store_track(&connection, &track_id);
   }
   find_similar_tracks(&connection, &track_id, limit.unwrap_or(24).clamp(1, 100) as usize)
@@ -161,11 +219,7 @@ pub(crate) fn music_list_track_features(
   track_ids: Option<Vec<String>>,
 ) -> Result<HashMap<String, Vec<f32>>, String> {
   let connection = open_music_db(state.inner())?;
-  let mut map = load_feature_map(&connection)?;
-  if let Some(ids) = track_ids {
-    map.retain(|track_id, _| ids.iter().any(|id| id == track_id));
-  }
-  Ok(map)
+  load_feature_map(&connection, track_ids.as_deref())
 }
 
 

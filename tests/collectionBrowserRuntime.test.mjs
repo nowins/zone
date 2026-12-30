@@ -31,7 +31,7 @@ function Harness() {
   replaceTracks = setLibrary;
   const index = React.useMemo(() => buildCollectionIndex(library), [library]);
   return h(CollectionView, {
-    navigation, index, view: navigation.location.view, queueIds: ["a"], activeTrackId: "a",
+    navigation, index, view: navigation.location.view, queueEntries: ["a"].map((trackId,index)=>({entryId:trackId+"-"+index,trackId})), activeTrackId: "a", activeQueueEntryId:"a-0",
     onOpen: navigation.open, onTravel: navigation.travel, searchInputRef: React.useRef(null),
     onQuery: navigation.setQuery, onClearSearch: () => navigation.setQuery(""), onAddFolder: noop, isScanning: false, scanNote: "",
     onPlay: (track, source) => played.push([track.id, source.map(item => item.id)]),
@@ -59,6 +59,46 @@ const rows = () => [...document.querySelectorAll(".collection-track-row")].map(n
 const choice = name => [...document.querySelectorAll(".collection-browse-choice")].find(node => node.textContent === name);
 const album = name => [...document.querySelectorAll(".collection-album-select")].find(node => node.getAttribute("aria-label").startsWith(name + " ·"));
 const sort = name => [...document.querySelectorAll(".collection-sort")].find(node => node.textContent === name);
+
+test("mixed-script artist search preserves relevance through filter, detail return and metadata refresh", async t => {
+  const names = ["A Mix 现场", "Mix 夜航", "深夜Remix", "纯中文", "Remix", "Mix", "风Mix"];
+  const library = names.map((artist, i) => ({
+    id: `search-${i}`, path: `search-${i}.flac`, file_name: `search-${i}.flac`,
+    extension: "flac", title: `曲目 ${i} Live`, artist, album: "夜航现场",
+    duration_seconds: 200,
+  }));
+  await mount(t, library);
+  const input = document.querySelector('[aria-label="搜索音乐"]');
+  await act(async () => {
+    input.focus();
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, "ＭＩＸ");
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  assert.equal(navigation.location.query, "ＭＩＸ", "real search input should retain raw query");
+  const artistNames = () => [...document.querySelectorAll(".collection-artist-entry")].map(node => node.title);
+  // Existing scorer: exact, field prefix, token prefix, then substring
+  // by position. The all-results surface must retain its five best matches.
+  assert.deepEqual(artistNames(), ["Mix", "Mix 夜航", "A Mix 现场", "风Mix", "Remix"]);
+  await click([...document.querySelectorAll(".search-filter button")].find(node => node.textContent.startsWith("艺术家")));
+  assert.deepEqual(artistNames(), ["Mix", "Mix 夜航", "A Mix 现场", "风Mix", "Remix", "深夜Remix"]);
+  const scroll = document.querySelector('[data-collection-scroll="search"]');
+  scroll.scrollTop = 42;
+  await click(document.querySelector('[title="Mix 夜航"].collection-artist-entry'));
+  assert.equal(document.querySelector(".collection-entity-heading h1")?.textContent, "Mix 夜航");
+  await click(document.querySelector(".collection-back"));
+  assert.equal(document.querySelector('[aria-label="搜索音乐"]').value, "ＭＩＸ");
+  assert.equal(navigation.location.filter, "artists");
+  assert.equal(document.querySelector('[data-collection-scroll="search"]').scrollTop, 42);
+  assert.equal(document.activeElement.title, "Mix 夜航");
+  assert.deepEqual(artistNames(), ["Mix", "Mix 夜航", "A Mix 现场", "风Mix", "Remix", "深夜Remix"]);
+  // Metadata changes use the same stable track ID, rebuilding the same
+  // library index: removed matches must disappear without stale results.
+  await act(async () => replaceTracks(library.map(track =>
+    track.artist === "Mix 夜航" ? { ...track, artist: "晴朗" } : track)));
+  assert.equal(navigation.location.filter, "artists");
+  assert.deepEqual(artistNames(), ["Mix", "A Mix 现场", "风Mix", "Remix", "深夜Remix"]);
+  assert.deepEqual(played, [], "search, detail, and metadata refresh must not start audio");
+});
 
 test("artist and album selection keeps three panes, scroll and transport separate, with supplementary detail return", async t => {
   await mount(t, tracks.map(track => ({ ...track, cover_path: `cover-${track.id}.jpg` })));

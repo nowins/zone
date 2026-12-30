@@ -7,15 +7,17 @@ import { CollectionBrowseView } from "./CollectionBrowseView";
 import { useCollectionContext } from "../components/CollectionContext";
 import { initialCollectionBrowser, sortCollectionTracks } from "../utils/collectionBrowser";
 import { PlaylistBrowser } from "./PlaylistBrowser";
-import type { AlbumGroup, ContextPayload, Playlist, Track, TrackActivityMap, ViewMode } from "../types";
+import type { AlbumGroup, ContextPayload, Playlist, QueueEntry, Track, TrackActivityMap, ViewMode } from "../types";
 
 export type LibraryViewProps = {
   view: ViewMode;
   index: CollectionIndex;
-  queueIds: string[];
+  queueEntries: QueueEntry[];
+  activeQueueEntryId: string | null;
   activeTrackId: string | null;
   onOpen: (entity: CollectionEntityRef) => void;
   onPlay: (track: Track, sourceTracks?: Track[]) => void;
+  onPlayQueueTrack: (entry: QueueEntry) => void;
   onPlayTracks: (tracks: Track[]) => void;
   onContextMenu: (event: MouseEvent, payload: ContextPayload) => void;
   playlists: Playlist[];

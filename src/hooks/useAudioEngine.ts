@@ -1,22 +1,25 @@
 import { recordDiagnostic } from "../utils/diagnostics";
 import { useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../app/viewRequests.js";
 import { VISUALIZER_SAMPLE_COUNT } from "../constants";
+import { BeatGridCache } from "../utils/beatCache";
 import {
   createIdleBeatFrame,
   RealtimeBeatAnalyzer,
   type BeatFrame,
   type BeatGrid,
 } from "../utils/beatAnalysis";
-import { AudioVisualizerAnalyzer, createAudioVisualizerFrame, createSilentVisualizerFrame } from "../utils/visualizer";
-import { isDocumentVisible, isVisualizerSurfaceActive, publishVisualizerFrame, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
+import { AudioVisualizerAnalyzer, createSilentVisualizerFrame } from "../utils/visualizer";
+import { isDocumentVisible, isVisualizerSurfaceActive, publishGlowFrame, publishVisualizerFrame, WINDOW_VISIBILITY_EVENT } from "../utils/visualizerBus";
 import { useReducedMotion } from "../motion/useReducedMotion";
+import type { NativePlayback } from "./nativePlayback";
 import type { ActivePlayback } from "./usePlaybackControls";
 import type { Track } from "../types";
 import { createPodcastAudioEnhancement, type PodcastAudioOptions } from "./podcastAudioEnhancement";
 import { createZuneGlowBands, EMPTY_GLOW_BANDS, GLOW_FFT_SIZE } from "../utils/zuneSpectrumGlow";
 
 export type AudioEngineHandle = {
+  beatCache: Pick<BeatGridCache, "snapshot" | "restore">;
   resumeAudioGraph: () => Promise<void>;
   preAnalyzeBeatGrid: (track: Track) => Promise<void>;
   publishIdleBeatFrame: () => void;
@@ -30,6 +33,7 @@ export type AudioEngineHandle = {
 
 type UseAudioEngineParams = {
   audioRef: React.RefObject<HTMLAudioElement | null>;
+  nativeRef?: React.RefObject<NativePlayback | null>;
   volume: number;
   progress: number;
   isPlaying: boolean;
@@ -37,12 +41,14 @@ type UseAudioEngineParams = {
   activePlaybackSourceKey: string | null;
   activeTrackId: string | null;
   visualizerVisible: boolean;
+  nativeSpectrum?: "full" | "stereo";
   podcastAudio?: { rate: number; normalize: boolean; trim: boolean };
   onEnhancementError?: () => void;
 };
 
 export function useAudioEngine({
   audioRef,
+  nativeRef,
   volume,
   progress,
   isPlaying,
@@ -50,6 +56,7 @@ export function useAudioEngine({
   activePlaybackSourceKey,
   activeTrackId,
   visualizerVisible,
+  nativeSpectrum = "full",
   podcastAudio,
   onEnhancementError,
 }: UseAudioEngineParams): AudioEngineHandle {
@@ -67,7 +74,8 @@ export function useAudioEngine({
   const beatFrameRef = useRef<BeatFrame>(createIdleBeatFrame());
   const realtimeBeatRef = useRef<RealtimeBeatAnalyzer | null>(null);
   const offlineBeatGridRef = useRef<BeatGrid | null>(null);
-  const beatGridCacheRef = useRef(new Map<string, BeatGrid | null>());
+  const beatGridCacheRef = useRef<BeatGridCache | null>(null);
+  const beatCache = beatGridCacheRef.current ??= new BeatGridCache();
   const beatAnalysisRequestRef = useRef(0);
   const beatWorkerRef = useRef<Worker | null>(null);
   const finishWorkerRef = useRef<(() => void) | null>(null);
@@ -96,16 +104,25 @@ export function useAudioEngine({
   }, []);
 
   useEffect(() => {
-    if (!audioRef.current) return;
-    audioRef.current.volume = volume;
-  }, [volume]);
+    if (audioRef.current) audioRef.current.volume = volume;
+    nativeRef?.current?.setVolume(volume);
+  }, [volume, nativeRef, activePlaybackSourceKey]);
+
+  useEffect(() => {
+    const context = audioContextRef.current;
+    if (!nativeRef?.current || context?.state !== "running" || !context.suspend) return;
+    // A previous podcast/fallback must not leave a second audio device active.
+    void context.suspend().then(() => {
+      if (!nativeRef.current && !audioRef.current?.paused) return context.resume();
+    }).catch(() => {});
+  }, [activePlaybackSourceKey, nativeRef]);
 
   useEffect(() => {
     if (!isPlaying || activePlayback?.kind !== "music") return;
     const returned = () => {
       // Resume only an existing music graph. Media play and podcast sleep intent
       // remain owned by transport; focus must never call audio.play().
-      if (isDocumentVisible() && audioRef.current && !audioRef.current.paused
+      if (!nativeRef?.current && isDocumentVisible() && audioRef.current && !audioRef.current.paused
         && audioContextRef.current?.state === "suspended") void resumeAudioGraph();
     };
     window.addEventListener("focus", returned);
@@ -118,10 +135,13 @@ export function useAudioEngine({
       document.removeEventListener("visibilitychange", returned);
       document.removeEventListener(WINDOW_VISIBILITY_EVENT, returned);
     };
-  }, [activePlayback?.kind, isPlaying, audioRef]);
+  }, [activePlayback?.kind, isPlaying, audioRef, nativeRef]);
 
   useEffect(() => {
+    let stopNative: (() => void) | undefined;
     const stopLoop = () => {
+      stopNative?.();
+      stopNative = undefined;
       if (visualizerFrameRef.current) {
         cancelAnimationFrame(visualizerFrameRef.current);
         visualizerFrameRef.current = null;
@@ -138,7 +158,7 @@ export function useAudioEngine({
         else publishIdleBeatFrame();
         return;
       }
-      if (!visualizerFrameRef.current) startVisualizer();
+      if (!visualizerFrameRef.current && !stopNative) stopNative = startVisualizer();
     };
 
     syncLoop();
@@ -150,7 +170,7 @@ export function useAudioEngine({
       document.removeEventListener(WINDOW_VISIBILITY_EVENT, onVisibility);
       stopLoop();
     };
-  }, [activePlaybackSourceKey, audible, activePlayback?.kind, visualizerVisible, reducedMotion]);
+  }, [activePlaybackSourceKey, audible, activePlayback?.kind, visualizerVisible, nativeSpectrum, reducedMotion]);
 
   function ensureAudioGraph() {
     if (visualizerUnavailableRef.current) return;
@@ -207,13 +227,22 @@ export function useAudioEngine({
   }
 
   async function resumeAudioGraph() {
-    if (!audioRef.current || visualizerUnavailableRef.current) return;
+    if (nativeRef?.current || !audioRef.current || visualizerUnavailableRef.current) return;
 
     ensureAudioGraph();
     if (audioResumeRef.current) return audioResumeRef.current;
     const context = audioContextRef.current;
     if (context?.state !== "suspended") return;
-    const pending = Promise.resolve().then(() => context.resume()).catch(() => {
+    const pending = Promise.resolve().then(async () => {
+      if (nativeRef?.current) return;
+      await context.resume();
+      // Ownership can switch while the browser's resume promise is pending.
+      // Do not leave a second device running after native music takes over.
+      if (nativeRef?.current && audioContextRef.current?.state === "running" && context.suspend) {
+        await context.suspend();
+        if (!nativeRef.current && !audioRef.current?.paused) await context.resume();
+      }
+    }).catch(() => {
       recordDiagnostic({ domain: enhancementOptionsRef.current.podcast ? "podcast" : "music", event: "audio_graph_resume", outcome: "error" });
     }).finally(() => {
       if (audioResumeRef.current === pending) audioResumeRef.current = null;
@@ -263,11 +292,17 @@ export function useAudioEngine({
     try {
       await nativeCancellationRef.current;
       if (requestId !== beatAnalysisRequestRef.current) return;
-      const bytes = await invoke<ArrayBuffer>("music_decode_beat_window", { trackId: track.id });
+      const cached = beatCache.get(track.id);
+      const bytes = await invoke<ArrayBuffer>("music_decode_beat_window", {
+        trackId: track.id, knownVersion: cached?.version,
+      });
       if (requestId !== beatAnalysisRequestRef.current) return;
-      const cacheKey = `${track.id}:${Array.from(new Uint8Array(bytes, 0, 24)).join(".")}`;
-      let grid = beatGridCacheRef.current.get(cacheKey);
-      if (grid === undefined) {
+      const version = Array.from(new Uint8Array(bytes, 8, 16));
+      let grid: BeatGrid | null;
+      if (bytes.byteLength === 24) {
+        if (!cached || !cached.version.every((value, i) => version[i] === value)) throw new Error("节拍缓存已失效");
+        grid = cached.grid;
+      } else {
         const worker = new Worker(new URL("../workers/beatAnalysis.worker.ts", import.meta.url), { type: "module" });
         beatWorkerRef.current = worker;
         grid = await new Promise<BeatGrid | null>((resolve, reject) => {
@@ -280,9 +315,8 @@ export function useAudioEngine({
         worker.terminate();
         beatWorkerRef.current = null;
         finishWorkerRef.current = null;
-        if (beatGridCacheRef.current.size >= 32) beatGridCacheRef.current.delete(beatGridCacheRef.current.keys().next().value!);
-        beatGridCacheRef.current.set(cacheKey, grid);
       }
+      beatCache.remember(track.id, { version, grid });
       if (activeTrackRef.current === track.id) offlineBeatGridRef.current = grid;
       recordDiagnostic({ domain: "visualizer", event: "beat_analysis", outcome: "ok", elapsedMs: performance.now() - started });
     } catch {
@@ -322,13 +356,72 @@ export function useAudioEngine({
   }
 
   function startVisualizer() {
+    const visualizer = new AudioVisualizerAnalyzer();
+    function publish(
+      frequency: Uint8Array,
+      pcm: Uint8Array | number,
+      rate: number | undefined,
+      position: number,
+      glowBands: readonly number[],
+    ) {
+      const fftSize = frequency.length * 2;
+      const frame = visualizer.sample(position, frequency, pcm, VISUALIZER_SAMPLE_COUNT, rate, fftSize);
+      if (!realtimeBeatRef.current) realtimeBeatRef.current = new RealtimeBeatAnalyzer();
+      const beat = realtimeBeatRef.current.update(frequency, pcm, position, rate, fftSize, offlineBeatGridRef.current);
+      beatFrameRef.current = beat;
+      publishVisualizerFrame({
+        glowBands,
+        sourceKey: activePlaybackSourceKey,
+        get samples() { return frame.samples; },
+        get transients() { return frame.transients; },
+        energy: frame.energy,
+        bass: frame.bass,
+        texture: frame.texture,
+        beatPulse: beat.beatPulse * Math.min(1, frame.onsetStrength * 2),
+        beatPhase: beat.beatPhase,
+        onsetStrength: frame.onsetStrength,
+        beatConfidence: beat.confidence,
+      });
+    }
+
+    const native = nativeRef?.current;
+    if (native) {
+      let stopped = false, pending = false;
+      const glowOnly = nativeSpectrum === "stereo";
+      if (glowOnly) {
+        beatFrameRef.current = createIdleBeatFrame();
+        publishIdleBeatFrame();
+      }
+      native.analyze(true, glowOnly);
+      const active = () => !stopped && nativeRef?.current === native && isDocumentVisible();
+      const sample = () => {
+        if (!active()) return;
+        visualizerFrameRef.current = requestAnimationFrame(sample);
+        if (pending) return;
+        pending = true;
+        void native.spectrum().then(data => {
+          if (!active()) return;
+          if (!data) { publishIdleBeatFrame(); return; }
+          const glow = createZuneGlowBands(data.left, data.right, data.leftRms, data.rightRms);
+          if (data.mono) publish(data.mono, data.monoRms, data.rate, data.position, glow);
+          else publishGlowFrame(activePlaybackSourceKey, glow);
+        }, () => {
+          if (active()) publishIdleBeatFrame();
+        }).finally(() => { pending = false; });
+      };
+      sample();
+      return () => {
+        stopped = true;
+        native.analyze(false);
+      };
+    }
+
     void resumeAudioGraph();
     ensureStereoSpectrum();
     const frequencyData = new Uint8Array(analyserRef.current?.frequencyBinCount ?? 512);
     const timeData = new Uint8Array(analyserRef.current?.fftSize ?? 1024);
     const leftFrequency = new Uint8Array(GLOW_FFT_SIZE / 2), rightFrequency = new Uint8Array(GLOW_FFT_SIZE / 2);
     const leftPcm = new Uint8Array(GLOW_FFT_SIZE), rightPcm = new Uint8Array(GLOW_FFT_SIZE);
-    const visualizer = new AudioVisualizerAnalyzer();
     const sample = () => {
       if (!isDocumentVisible() || !isPlaying) {
         visualizerFrameRef.current = null;
@@ -336,8 +429,7 @@ export function useAudioEngine({
         return;
       }
       const analyser = analyserRef.current;
-      let frame = createSilentVisualizerFrame(VISUALIZER_SAMPLE_COUNT);
-      let beat = createIdleBeatFrame();
+
       let glowBands: readonly number[] = EMPTY_GLOW_BANDS;
 
       if (analyser && !visualizerUnavailableRef.current) {
@@ -352,40 +444,10 @@ export function useAudioEngine({
           // Older/failed audio graphs retain a truthful mono visualization.
           glowBands = createZuneGlowBands(frequencyData, frequencyData, timeData, timeData);
         }
-        const audioFrame = createAudioVisualizerFrame(
-          frequencyData,
-          timeData,
-          VISUALIZER_SAMPLE_COUNT,
-          audioContextRef.current?.sampleRate,
-          analyser.fftSize,
-        );
-        frame = visualizer.update(audioFrame, audioRef.current?.currentTime ?? progress);
-
-        if (!realtimeBeatRef.current) realtimeBeatRef.current = new RealtimeBeatAnalyzer();
-        beat = realtimeBeatRef.current.update(
-          frequencyData,
-          timeData,
-          audioRef.current?.currentTime ?? progress,
-          audioContextRef.current?.sampleRate,
-          analyser.fftSize,
-          offlineBeatGridRef.current,
-        );
-        beatFrameRef.current = beat;
+        publish(frequencyData, timeData, audioContextRef.current?.sampleRate, audioRef.current?.currentTime ?? progress, glowBands);
+      } else {
+        publishIdleBeatFrame();
       }
-
-      publishVisualizerFrame({
-        glowBands,
-        sourceKey: activePlaybackSourceKey,
-        samples: frame.samples,
-        transients: frame.transients,
-        energy: frame.energy,
-        bass: frame.bass,
-        texture: frame.texture,
-        beatPulse: beat.beatPulse * Math.min(1, frame.onsetStrength * 2),
-        beatPhase: beat.beatPhase,
-        onsetStrength: frame.onsetStrength,
-        beatConfidence: beat.confidence,
-      });
       visualizerFrameRef.current = requestAnimationFrame(sample);
     };
 
@@ -393,6 +455,7 @@ export function useAudioEngine({
   }
 
   return {
+    beatCache,
     resumeAudioGraph,
     preAnalyzeBeatGrid,
     publishIdleBeatFrame,

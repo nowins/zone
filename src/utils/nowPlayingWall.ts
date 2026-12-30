@@ -1,13 +1,34 @@
+import type { CollectionIndex } from "./collectionEntities.js";
 import type { AlbumGroup, Track } from "../types";
 import { albumKey } from "./music.js";
 
 export const NOW_PLAYING_WALL_TILE_COUNT = 20;
+// Keep room for the current pool and a complete change of artwork.
+export const WALL_MAX_IMAGE_CACHE = 2 * NOW_PLAYING_WALL_TILE_COUNT;
 
-export function buildNowPlayingWall(tracks: Track[], active: Track | null, queue: Track[] = []) {
+export function buildNowPlayingWall(tracks: Track[], active: Track | null, queue: Track[] = [], index?: CollectionIndex) {
+  // An explicit empty album artist has different key semantics on the wall.
+  // Keep the direct path for that legacy case and callers without a collection.
+  const library = index?.tracks === tracks && !index.artwork.hasEmptyAlbumCredit ? index : null;
   const albumMap = new Map<string, AlbumGroup>();
   const addedTrackIds = new Set<string>();
   const queueWindow = queue.slice(0, NOW_PLAYING_WALL_TILE_COUNT);
-  for (const item of [...tracks, ...queueWindow, ...(active ? [active] : [])]) {
+  if (library) {
+    const keys = new Set(library.artwork.firstCovers);
+    if (active) keys.add(albumKey(active.album, active.album_artist ?? active.artist));
+    for (const track of queueWindow) keys.add(albumKey(track.album, track.album_artist ?? track.artist));
+    for (const key of keys) {
+      const items = library.artwork.originalOrder.get(key) ?? library.albumByKey.get(key)?.tracks;
+      if (!items?.length) continue;
+      const first = items[0];
+      albumMap.set(key, {
+        key, album: first.album, artist: first.album_artist ?? first.artist, tracks: items,
+        coverPath: items.find(item => item.cover_path)?.cover_path,
+      });
+    }
+  }
+  const extras = active ? [...queueWindow, active] : queueWindow;
+  for (const item of library ? extras : [...tracks, ...extras]) {
     const key = albumKey(item.album, item.album_artist ?? item.artist);
     if (!albumMap.has(key)) {
       albumMap.set(key, {
@@ -22,8 +43,9 @@ export function buildNowPlayingWall(tracks: Track[], active: Track | null, queue
     }
 
     const album = albumMap.get(key)!;
-    if (!addedTrackIds.has(item.id)) {
-      album.tracks.push(item);
+    if (!addedTrackIds.has(item.id) && !library?.trackById.has(item.id)) {
+      if (library) album.tracks = [...album.tracks, item];
+      else album.tracks.push(item);
       addedTrackIds.add(item.id);
     }
     if (!album.coverPath && item.cover_path) album.coverPath = item.cover_path;
@@ -39,7 +61,7 @@ export function buildNowPlayingWall(tracks: Track[], active: Track | null, queue
   if (activeArtist) {
     const relatedFirst = [
       ...(activeAlbumKey ? albumMap.get(activeAlbumKey)?.tracks ?? [] : []),
-      ...tracks,
+      ...(library ? library.artwork.photoTracks.get(activeArtist) ?? [] : tracks),
       ...(active ? [active] : []),
     ];
     for (const track of relatedFirst) {

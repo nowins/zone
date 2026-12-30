@@ -16,7 +16,7 @@ const definitions = [
 export function selectLayers(files) {
   const paths = files.map(path => path.replaceAll('\\', '/'));
   const code = paths.some(path => !/\.md$/.test(path));
-  const native = paths.some(path => /^(src\/|src-tauri\/|scripts\/ci\/|tests\/.*[Aa]rtifact|\.github\/|\.gitattributes$|packaging\/.*\.(mjs|ps1|json))/.test(path));
+  const native = paths.some(path => /^(src\/|src-tauri\/|scripts\/ci\/|tests\/(native\/|.*[Aa]rtifact)|\.github\/|\.gitattributes$|packaging\/.*\.(mjs|ps1|json))/.test(path));
   const persistence = paths.some(path => /src\/App\.tsx|useMusicLibrary|legacyMigration|src-tauri\/src\/(db\/|music\/store|library\.rs)|tests\/run-native-artifact|scripts\/qa\//.test(path));
   const reasons = {
     fast: '所有改动检查差异；代码改动补构建/回归。',
@@ -26,9 +26,26 @@ export function selectLayers(files) {
   const recommended = new Set(['fast']);
   if (native) recommended.add('artifact');
   if (persistence) { recommended.add('artifact'); recommended.add('faults'); }
-  if (paths.some(path => /^src\/(views|components|styles|motion)\//.test(path) || path === 'src/styles.css')) recommended.add('visual');
-  if (paths.some(path => /useCollection|collectionEntities|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
-  if (paths.some(path => /useAudioEngine|usePlaybackControls|audio_protocol|audio_transcode|system_media/.test(path))) recommended.add('hardware');
+  const stage = paths.some(path => path === 'src/App.tsx' || path === 'src/app/coverAccess.ts'
+    || /^src\/(views\/(Quickplay|NowPlaying)View|components\/(AudioGlowCanvas|NowPlayingMosaicCanvas|NowPlayingArtistCanvas|PlaybackProgress))\.tsx$/.test(path)
+    || /^src\/(motion\/surface(Snapshot|Transition)|hooks\/use(Navigation|PlaybackPosition))\.ts$/.test(path)
+    || /^src\/utils\/(irisGpuRenderer|mosaic\w+|nowPlaying(Wall|Canvas)|visualizerBus|zuneSpectrumGlow)\.ts$/.test(path)
+    || /^src\/styles\/((base|motion|now-playing|quickplay|player)\.css|stage-wash\.png)$/.test(path)
+    || /^tests\/native\/(mosaicFrame(s|Fixture)|glowFrameFixture|surfaceHandoff|quickplayJourney|stagePaint)\.mjs$/.test(path));
+  const index = paths.some(path => /^src\/(lyrics\/(providers|amllResume)|utils\/(amllTtml|lyricsProviders))\.ts$/.test(path)
+    || /^src-tauri\/src\/lyrics_provider(\/amll)?\.rs$/.test(path));
+  if (stage || paths.some(path => /^src\/(views|components|styles|motion)\//.test(path) || path === 'src/styles.css')) recommended.add('visual');
+  const background = paths.some(path => /^src-tauri\/src\/tray(\.rs|\/)|^src\/(hooks\/useTrayRelease|app\/(nativeEvents|viewRequests)|lyrics\/amllResume)\.ts$|^tests\/native\/(background|foreground)/.test(path)
+    || path === 'scripts/qa/background.mjs');
+  const checks = [];
+  if (stage) checks.push('播放交接与持续绘制见 --handoff、--journey 和 --mosaic');
+  if (index) checks.push('AMLL 检查索引复用、候选评分和有界重连');
+  if (background) checks.push('后台播放检查托盘释放与重连');
+  if (checks.length) reasons.performance = checks.join('。') + '。资源口径见 design/engineering/performance.md。';
+  if (checks.length || paths.some(path => /useCollection|collectionEntities|useNativeWindowVisibility|src-tauri\/src\/(library|music\/store)/.test(path))) recommended.add('performance');
+  if (background || paths.some(path => /useAudioEngine|usePlaybackControls|nativePlayback|audio_protocol|audio_transcode|system_media/.test(path)
+    || /^src-tauri\/(playback\/|src\/playback(\.rs|\/))/.test(path)
+    || path === 'scripts/qa/playback.mjs' || path === 'tests/native/musicResources.mjs')) recommended.add('hardware');
   if (paths.some(path => /packaging\/(build-|Package\.appxmanifest|test-msix)|src-tauri\/tauri.*\.conf\.json|webview_runtime/.test(path))) recommended.add('installer');
   return { code, rust: paths.some(path => /^src-tauri\//.test(path)), layers: definitions.map(([id, name, environment]) => ({
     id, name, environment, recommended: recommended.has(id), reason: reasons[id] ?? (recommended.has(id) ? '根据差异建议专用验证。' : '本次差异未建议此层。'),

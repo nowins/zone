@@ -1,8 +1,11 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel } from "@tauri-apps/api/core";
+import { invoke } from "./viewRequests.js";
 import type {
   HomePin,
+  PinTrackLabel,
   MusicFolder,
   Playlist,
+  QueueEntry,
   RepeatMode,
   Track,
   TrackActivityMap,
@@ -11,7 +14,12 @@ import type {
 export type MusicPlaybackSnapshot = {
   activeTrackId: string | null;
   positionSeconds: number;
-  queue: string[];
+  queue: string[]; // Derived Track-ID projection for older clients.
+  queueEntries: QueueEntry[];
+  activeQueueEntryId: string | null;
+  shuffleOrder: string[] | null;
+  // Renderer-only ownership marker, never serialized to the music store.
+  nativeManaged?: boolean;
   playHistory: string[];
   volume: number;
   shuffle: boolean;
@@ -34,8 +42,9 @@ export type MusicScanWriteResult = {
   folders: string[];
   tracks: Track[];
   skipped: number;
+  unavailable?: number;
   libraryRevision: number;
-};
+} | { libraryRevision: number; tracks?: never; unavailable?: number };
 
 export type LegacyPlayerStateV1 = {
   librarySchemaVersion?: number;
@@ -54,9 +63,13 @@ export type LegacyPlayerStateV1 = {
 };
 
 export type MusicPlaybackStateInput = {
+  positionOnly?: boolean;
   activeTrackId?: string | null;
   positionSeconds?: number;
   queue?: string[];
+  queueEntries?: QueueEntry[];
+  activeQueueEntryId?: string | null;
+  shuffleOrder?: string[] | null;
   playHistory?: string[];
   volume?: number;
   shuffle?: boolean;
@@ -64,30 +77,49 @@ export type MusicPlaybackStateInput = {
   selectedPlaylistId?: string | null;
 };
 
-export async function musicGetLibrarySnapshot() {
+let openingSnapshot: Promise<MusicLibrarySnapshot> | undefined;
+
+async function readLibrarySnapshot() {
   return invoke<MusicLibrarySnapshot>("music_get_library_snapshot");
+}
+
+// Overlap the read with loading App on tray resume. Observe early failures
+// immediately, but let the normal restore path handle the original rejection.
+export function startLibraryRestore() {
+  if (openingSnapshot) return;
+  openingSnapshot = readLibrarySnapshot();
+  void openingSnapshot.catch(() => {});
+}
+
+export function musicGetLibrarySnapshot() {
+  const result = openingSnapshot;
+  openingSnapshot = undefined;
+  return result ?? readLibrarySnapshot();
+}
+
+export function musicGetPinTrackLabels(trackIds: string[]) {
+  return invoke<PinTrackLabel[]>("music_get_pin_track_labels", { trackIds });
 }
 
 export async function musicImportLegacyPlayerState(legacy: LegacyPlayerStateV1) {
   return invoke<MusicLibrarySnapshot>("music_import_legacy_player_state", { legacy });
 }
 
-export async function musicScanLibrary(folders: MusicFolder[], onProgress: (count: number) => void = () => {}) {
+export async function musicScanLibrary(
+  folders: MusicFolder[], onProgress: (count: number) => void = () => {},
+  changedPaths?: string[], knownRevision?: number,
+) {
   const progress = new Channel<number>();
   progress.onmessage = onProgress;
-  return invoke<MusicScanWriteResult>("music_scan_library", { folders, progress });
+  return invoke<MusicScanWriteResult>("music_scan_library", { folders, progress, changedPaths, knownRevision });
 }
 
-export async function musicSavePlaylists(playlists: Playlist[]) {
-  return invoke<void>("music_save_playlists", { playlists });
+export async function musicSavePlaylists(playlists: Playlist[], removedIds?: string[]) {
+  return invoke<void>("music_save_playlists", { playlists, removedIds });
 }
 
 export async function musicSaveHomePins(pins: HomePin[]) {
   return invoke<void>("music_save_home_pins", { pins });
-}
-
-export async function musicSaveTrackActivity(activity: TrackActivityMap) {
-  return invoke<void>("music_save_track_activity", { activity });
 }
 
 export async function musicSavePlaybackState(playback: MusicPlaybackStateInput) {

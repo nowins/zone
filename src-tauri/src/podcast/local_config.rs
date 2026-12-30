@@ -144,12 +144,26 @@ pub struct LocalStatus {
     pub engine_ready: bool,
     pub engine_error: Option<String>,
 }
-fn status(db: &Path, app: &AppHandle) -> Result<LocalStatus, String> {
-    let root = directory(db, "podcast-models")?;
+// Read the saved route first, independently of whether local files can be used.
+// An unreadable preference must still fail closed: never silently upload audio.
+fn status_with_engine(db: &Path, engine: impl FnOnce() -> Option<String>) -> Result<LocalStatus, String> {
+    let settings = settings(db)?;
     let mut available = models();
-    for m in &mut available { m.installed = plain(&root.join(m.filename), false) && fs::metadata(root.join(m.filename)).is_ok_and(|v| v.len() == m.bytes); }
-    let engine_error = super::local_transcript::engine_path(app).err();
-    Ok(LocalStatus { settings: settings(db)?, models: available, model_directory: root.to_string_lossy().into(), available_bytes: available_bytes(&root), engine_ready: engine_error.is_none(), engine_error })
+    let (root, free_bytes, local_error) = match directory(db, "podcast-models") {
+        Ok(root) => {
+            for m in &mut available {
+                m.installed = plain(&root.join(m.filename), false) && fs::metadata(root.join(m.filename)).is_ok_and(|v| v.len() == m.bytes);
+            }
+            let free_bytes = available_bytes(&root);
+            (root, free_bytes, None)
+        }
+        Err(error) => (db.parent().ok_or("无法定位本地模型目录")?.join("podcast-models"), None, Some(error)),
+    };
+    let engine_error = local_error.or_else(engine);
+    Ok(LocalStatus { settings, models: available, model_directory: root.to_string_lossy().into(), available_bytes: free_bytes, engine_ready: engine_error.is_none(), engine_error })
+}
+fn status(db: &Path, app: &AppHandle) -> Result<LocalStatus, String> {
+    status_with_engine(db, || super::local_transcript::engine_path(app).err())
 }
 #[tauri::command]
 pub async fn podcast_local_transcription_status(state: State<'_, PodcastState>, app: AppHandle) -> Result<LocalStatus, String> {
@@ -178,6 +192,32 @@ pub async fn podcast_import_local_model(state: State<'_, PodcastState>, app: App
 mod tests {
     use super::*;
     use crate::podcast::test_support::*;
+    #[test]
+    fn unavailable_local_directory_does_not_hide_or_change_the_saved_route() {
+        let dir = test_directory("local-status-unavailable");
+        let state = PodcastState::initialize_at(&dir).unwrap();
+        let obstruction = dir.join("podcast-models");
+        fs::write(&obstruction, b"leave this file alone").unwrap();
+        let cloud = status_with_engine(&state.db_path, || panic!("unavailable directory blocks local engine")).unwrap();
+        assert_eq!(cloud.settings.backend, "cloud");
+        assert!(!cloud.engine_ready && cloud.engine_error.is_some());
+        assert!(cloud.models.iter().all(|model| !model.installed));
+        let mut settings = cloud.settings;
+        settings.backend = "local".into();
+        save(&state.db_path, &settings).unwrap();
+        let local = status_with_engine(&state.db_path, || panic!("unavailable directory blocks local engine")).unwrap();
+        assert_eq!(local.settings, settings);
+        assert!(!local.engine_ready);
+        assert_eq!(fs::read(&obstruction).unwrap(), b"leave this file alone");
+
+        // Invalid preference data cannot be interpreted as permission to send audio.
+        open_database(&state.db_path).unwrap().execute(
+            "UPDATE app_settings SET value_json='{}' WHERE key=?1", [KEY]
+        ).unwrap();
+        assert!(status_with_engine(&state.db_path, || None).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn settings_stay_local_and_invalid_import_preserves_files() {
         let dir = test_directory("local-settings");

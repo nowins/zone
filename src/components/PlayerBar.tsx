@@ -5,6 +5,7 @@ import {
   ListMusic,
 } from "lucide-react";
 import { Cover } from "./Cover";
+import type { PlaybackPosition } from "../hooks/usePlaybackPosition";
 import { PlaybackProgress } from "./PlaybackProgress";
 import { TransportControls, VolumeControl } from "./TransportControls";
 import { attachCoverReturn, playCoverFlip, registerCoverFlipSource, rememberCoverReturnTarget } from "../motion/coverFlip";
@@ -35,7 +36,7 @@ export function PlayerBar({
 }: {
   track: Track | null;
   isPlaying: boolean;
-  progress: number;
+  progress: number | PlaybackPosition;
   duration: number;
   volume: number;
   shuffle: boolean;

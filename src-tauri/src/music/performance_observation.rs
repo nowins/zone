@@ -29,7 +29,7 @@ fn fresh_process_read() {
   assert!(folder.starts_with(&root));
   assert_eq!(fs::read_to_string(folder.join("generated-fixture.txt")).unwrap(), "Zone generated performance fixture v1");
   let count: usize = std::env::var("ZONE_PERF_COUNT").unwrap().parse().unwrap();
-  let state = MusicState { db_path: folder.join("zone.sqlite"), initialization_error: None };
+  let state = MusicState { db_path: folder.join("zone.sqlite"), initialization_error: None, scan_versions: Default::default() };
   println!("ZONE_PERF_SAMPLE {}", read_sample(&state, count));
 }
 
@@ -56,6 +56,22 @@ fn seed_library(folder: &Path, count: usize) -> MusicState {
   tx.commit().unwrap();db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();state
 }
 
+#[test]
+fn generated_fixture_reads_current_identity_schema() {
+  let folder = std::env::temp_dir().join(format!("zone-generated-perf-{}-{}", std::process::id(), unix_millis()));
+  let state = seed_library(&folder, 128);
+  let _ = read_sample(&state, 128);
+  // Verify the same on-disk schema using a fresh process-equivalent state,
+  // as fresh_process_read does. No user library or Tauri is launched.
+  let reopened = MusicState { db_path: folder.join("zone.sqlite"), initialization_error: None, scan_versions: Default::default() };
+  let _ = read_sample(&reopened, 128);
+  let media = folder.join("scan-fixture");
+  fs::create_dir(&media).unwrap();
+  fs::write(media.join("sample.wav"), wave()).unwrap();
+  let scanned = crate::library::scan_library_controlled(vec![media.to_string_lossy().into_owned()], &||false, &|_|{}, &mut crate::library::track_from_path).unwrap();
+  assert_eq!(scanned.tracks.len(), 1);
+  fs::remove_dir_all(folder).unwrap();
+}
 fn wave() -> Vec<u8> {
   let frames = 22050u32; let size = frames * 2; let mut bytes = Vec::with_capacity(44+size as usize);
   bytes.extend(b"RIFF");bytes.extend((36+size).to_le_bytes());bytes.extend(b"WAVEfmt ");bytes.extend(16u32.to_le_bytes());
@@ -96,7 +112,7 @@ fn generated_library_observation() {
     let (first,initial_ms)=timed(||scan_and_store_library_controlled(&state,folders.clone(),&||false,&|_|{}).unwrap());assert_eq!(first.tracks.len(),count);
     let mut rescan=Vec::new();let mut parse=Vec::new();
     for _ in 0..7 {
-      let (value,ms)=timed(||crate::library::scan_library_controlled(vec![folders[0].path.clone()],&||false,&|_|{}).unwrap());assert_eq!(value.tracks.len(),count);parse.push(ms);
+      let (value,ms)=timed(||crate::library::scan_library_controlled(vec![folders[0].path.clone()],&||false,&|_|{},&mut crate::library::track_from_path).unwrap());assert_eq!(value.tracks.len(),count);parse.push(ms);
       let (value,ms)=timed(||scan_and_store_library_controlled(&state,folders.clone(),&||false,&|_|{}).unwrap());assert_eq!(value.tracks.len(),count);rescan.push(ms);
     }
     scans.push(json!({"files":count,"generatedBytes":count*bytes.len(),"initialScanAndStoreMs":initial_ms,"warmParse":durations(parse),"warmRescanAndStore":durations(rescan)}));

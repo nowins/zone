@@ -2,14 +2,16 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { flushSync } from "react-dom";
 import { useEntranceCompletion } from "../hooks/useEntranceCompletion";
 import { useNowPlayingFullscreen } from "../hooks/useNowPlayingFullscreen";
+import type { PlaybackPosition } from "../hooks/usePlaybackPosition";
 import { useEvent } from "../hooks/useEvent";
+import { NowPlayingQueue } from "../components/NowPlayingQueue";
+import { NOW_PLAYING_WALL_TILE_COUNT } from "../utils/nowPlayingWall";
 import { ArrowLeft, Heart } from "lucide-react";
 import { AudioGlowCanvas } from "../components/AudioGlowCanvas";
 import { Cover } from "../components/Cover";
 import { LyricsStage } from "../components/LyricsStage";
 import { NowPlayingMosaicCanvas } from "../components/NowPlayingMosaicCanvas";
 import { NowPlayingArtistCanvas } from "../components/NowPlayingArtistCanvas";
-import { NowPlayingQueue } from "../components/NowPlayingQueue";
 import { PlaybackProgress } from "../components/PlaybackProgress";
 import { TransportControls, VolumeControl } from "../components/TransportControls";
 import { useLyrics } from "../hooks/useLyrics";
@@ -19,21 +21,20 @@ import type { FlipSource } from "../motion/flip";
 import { Presence, useLastNonNull } from "../motion/presence";
 import { MOTION_DURATIONS, NOW_PLAYING_MOTION } from "../motion/tokens";
 import { useReducedMotion } from "../motion/useReducedMotion";
-import type { RepeatMode, Track } from "../types";
+import type { CollectionIndex } from "../utils/collectionEntities";
+import type { QueueEntry, RepeatMode, Track } from "../types";
 
 const IDLE_CHROME_DELAY = 5_000;
-// Total stage-entrance budget: the wall reveal plus the track card's delayed
-// entrance must settle before `stage-entering` clears (see
-// animations-responsive.css for the paired keyframes).
-const STAGE_ENTRANCE_MS = NOW_PLAYING_MOTION.nowStage;
-
 export function NowPlayingView({
+  initialSurface,
+  collectionIndex,
   track,
   tracks,
-  queue,
+  queueEntries,
+  activeQueueEntryId,
   isPlaying,
   playbackClock,
-  progress,
+  progress: position,
   duration,
   shuffle,
   repeat,
@@ -54,12 +55,15 @@ export function NowPlayingView({
   onOpenArtist,
   onOpenAlbum,
 }: {
+  initialSurface?: { lyrics: boolean; queueVisible: boolean };
   track: Track | null;
   tracks: Track[];
-  queue: Track[];
+  collectionIndex: CollectionIndex;
+  queueEntries: QueueEntry[];
+  activeQueueEntryId: string | null;
   isPlaying: boolean;
   playbackClock: () => number;
-  progress: number;
+  progress: number | PlaybackPosition;
   duration: number;
   shuffle: boolean;
   repeat: RepeatMode;
@@ -67,7 +71,7 @@ export function NowPlayingView({
   volume: number;
   onBack: () => void;
   backLabel?: string;
-  onPlay: (track: Track, sourceTracks?: Track[]) => void;
+  onPlay: (entry: QueueEntry) => void;
   onPlayPause: () => void;
   onToggleFavorite: () => void;
   onPrevious: () => void;
@@ -80,14 +84,14 @@ export function NowPlayingView({
   onOpenArtist?: () => void;
   onOpenAlbum?: () => void;
 }) {
-  const [chromeMode, setChromeMode] = useState<"active" | "immersive">("active");
-  const [surfaceMode, setSurfaceMode] = useState<"ambient" | "lyrics">("ambient");
+  const [chromePhase, setChromePhase] = useState<"active" | "fading" | "hidden">("active");
+  const chromeMode = chromePhase === "active" ? "active" : "immersive";
+  const [surfaceMode, setSurfaceMode] = useState<"ambient" | "lyrics">(initialSurface?.lyrics ? "lyrics" : "ambient");
   const [keyboardSurfaceChange, setKeyboardSurfaceChange] = useState(false);
-  const [wallRevealStarted, setWallRevealStarted] = useState(false);
   const [artistOpaque, setArtistOpaque] = useState(false);
-  const isEntering = !useEntranceCompletion(wallRevealStarted, STAGE_ENTRANCE_MS);
-  const [flipCoverActive, setFlipCoverActive] = useState(false);
-  const [queueVisible, setQueueVisible] = useState(true);
+  // Keep controls awake through the last tile, independent of artwork readiness.
+  const isEntering = !useEntranceCompletion(true, NOW_PLAYING_MOTION.nowStage);
+  const [queueVisible, setQueueVisible] = useState(initialSurface?.queueVisible ?? true);
   const fullscreen = useNowPlayingFullscreen();
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [playlistNameDraft, setPlaylistNameDraft] = useState("正在播放");
@@ -96,8 +100,12 @@ export function NowPlayingView({
   const queuePanelRef = useRef<HTMLElement | null>(null);
   const pointerHeld = useRef(false);
   const previousTrackIdRef = useRef(track?.id ?? null);
-  const displayedQueue = useMemo(() => queue.length ? queue : track ? [track] : [], [queue, track]);
-  const playQueueItem = useEvent((item: Track) => item.id === track?.id ? onPlayPause() : onPlay(item, queue));
+  const { trackById } = collectionIndex;
+  const queue = useMemo(() => queueEntries.filter(entry => trackById.has(entry.trackId)), [queueEntries, trackById]);
+  const wallQueue = useMemo(() => queue.slice(0, NOW_PLAYING_WALL_TILE_COUNT).map(entry => trackById.get(entry.trackId)!),
+    [queue, trackById]);
+  const playQueueItem = useEvent((entry: QueueEntry) => entry.entryId === activeQueueEntryId
+    ? onPlayPause() : onPlay(entry));
   const lyricsOpen = surfaceMode === "lyrics" && Boolean(track);
   const queueOpen = !lyricsOpen && queueVisible;
   const lyrics = useLyrics(track, duration);
@@ -122,12 +130,12 @@ export function NowPlayingView({
       const focused = document.activeElement;
       // A keyboard user must never lose the control they are reading or using.
       if (stageRef.current?.contains(focused) && focused?.matches(":focus-visible")) return;
-      setChromeMode("immersive");
+      setChromePhase("fading");
     }, IDLE_CHROME_DELAY);
   }
 
   function wakeChrome() {
-    setChromeMode("active");
+    setChromePhase("active");
     scheduleChromeFade();
   }
 
@@ -142,10 +150,6 @@ export function NowPlayingView({
     setQueueVisible(lyricsOpen || !queueVisible);
     wakeChrome();
   }
-
-  const handleInitialWallRevealStart = useCallback(() => {
-    setWallRevealStarted(true);
-  }, []);
 
   function openSaveDialog() {
     if (queue.length === 0) return;
@@ -212,7 +216,6 @@ export function NowPlayingView({
     const target = card?.querySelector<HTMLElement>(".mini-cover");
     if (!card || !target) return;
     const flip = playCoverFlip({ id: `cover:${track.id}`, source, target });
-    setFlipCoverActive(Boolean(flip));
     return () => flip?.cancel();
   }, []);
 
@@ -245,15 +248,7 @@ export function NowPlayingView({
     queuePanelRef.current = panel;
     if (!panel) return;
     panel.toggleAttribute("inert", !queueOpen || chromeMode === "immersive");
-    const list = panel.querySelector<HTMLElement>(".now-panel-tracks");
-    const current = list?.querySelector<HTMLElement>('[aria-current="true"]');
-    if (!list || !current || !queueOpen) return;
-    const viewport = list.getBoundingClientRect();
-    const row = current.getBoundingClientRect();
-    // Keep the queue order and scroll position; reveal only an offscreen row.
-    if (row.top < viewport.top) list.scrollTop += row.top - viewport.top;
-    else if (row.bottom > viewport.bottom) list.scrollTop += row.bottom - viewport.bottom;
-  }, [track?.id, queueOpen]);
+  }, [queueOpen, chromeMode]);
 
   useLayoutEffect(() => {
     queuePanelRef.current?.toggleAttribute("inert", !queueOpen || chromeMode === "immersive");
@@ -320,13 +315,11 @@ export function NowPlayingView({
   return (
     <section
       ref={stageRef}
+      data-queue-visible={queueVisible}
       className={`now-playing-stage chrome-${chromeMode} ${isEntering ? "stage-entering" : ""} ${
-        wallRevealStarted ? "wall-reveal-started" : ""
-      } ${
         isPlaying ? "wall-playing" : "wall-paused"
       } ${lyricsOpen ? "lyrics-mode" : "ambient-mode"} ${keyboardSurfaceChange ? "keyboard-surface-change" : ""} ${
-        flipCoverActive ? "flip-cover-active" : ""
-      } ${fullscreen.active ? "now-fullscreen" : ""}`}
+        fullscreen.active ? "now-fullscreen" : ""}`}
       onMouseMove={wakeChrome}
       onPointerDownCapture={() => { pointerHeld.current = true; wakeChrome(); }}
       onMouseEnter={wakeChrome}
@@ -336,13 +329,13 @@ export function NowPlayingView({
       onBlurCapture={wakeChrome}
     >
       <NowPlayingMosaicCanvas
+        collectionIndex={collectionIndex}
         tracks={tracks}
         activeTrack={track}
-        queue={queue}
+        queue={wallQueue}
         isPlaying={isPlaying && !artistOpaque}
-        onInitialRevealStart={handleInitialWallRevealStart}
       />
-      <NowPlayingArtistCanvas tracks={tracks} activeTrack={track} isPlaying={isPlaying} onOpaqueChange={setArtistOpaque} />
+      <NowPlayingArtistCanvas collectionIndex={collectionIndex} tracks={tracks} activeTrack={track} isPlaying={isPlaying} onOpaqueChange={setArtistOpaque} />
       <div className="now-canvas-grade" />
       <LyricsStage
         document={lyrics.document}
@@ -355,7 +348,7 @@ export function NowPlayingView({
         searchMetadata={lyrics.searchMetadata}
         hasSearchMetadataOverride={lyrics.hasSearchMetadataOverride}
         error={lyrics.error}
-        progress={progress}
+        progress={position}
         isPlaying={isPlaying}
         playbackClock={playbackClock}
         duration={duration}
@@ -385,7 +378,7 @@ export function NowPlayingView({
           aria-label="正在播放列表"
           aria-hidden={!queueOpen || chromeMode === "immersive"}
         >
-          <NowPlayingQueue tracks={displayedQueue} activeTrackId={track?.id ?? null} onPlay={playQueueItem} />
+          <NowPlayingQueue entries={queue} activeEntryId={activeQueueEntryId} tracks={trackById} open={queueOpen} onPlay={playQueueItem} />
 
           <button className="save-queue" onClick={openSaveDialog} disabled={queue.length === 0}>
             另存为播放列表
@@ -416,11 +409,20 @@ export function NowPlayingView({
         volume={volume}
       />
 
-      <div ref={attachChrome} className="now-transport" aria-hidden={chromeMode === "immersive"}>
+      <div
+        ref={attachChrome}
+        className="now-transport"
+        aria-hidden={chromeMode === "immersive"}
+        onTransitionEnd={event => {
+          if (event.target === event.currentTarget && event.propertyName === "opacity" && chromePhase === "fading") {
+            setChromePhase("hidden");
+          }
+        }}
+      >
         <PlaybackProgress
           mediaKey={track?.id}
           label={track?.title ?? "Zone"}
-          progress={progress}
+          progress={chromePhase === "hidden" && typeof position !== "number" ? position.read() : position}
           duration={duration}
           disabled={!track}
           onSeek={onSeek}

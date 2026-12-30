@@ -5,7 +5,7 @@ export type IrisProjectedVertex = { x: number; y: number; w: number };
 export type IrisTextureCoordinate = { u: number; v: number };
 /** Clockwise order: top-left, top-right, bottom-right, bottom-left. */
 export type IrisQuad<T> = readonly [T, T, T, T];
-export type IrisMediaImage = HTMLImageElement | HTMLCanvasElement;
+export type IrisMediaImage = HTMLImageElement | HTMLCanvasElement | ImageBitmap;
 /** Decoded dimensions must not depend on an image's optional CSS size. */
 export function irisMediaImageSize(image: IrisMediaImage) {
   return "naturalWidth" in image
@@ -14,6 +14,8 @@ export function irisMediaImageSize(image: IrisMediaImage) {
 }
 export type IrisPalette = readonly [RgbColor & { a?: number }, RgbColor & { a?: number }, RgbColor & { a?: number }, ...RgbColor[]];
 export type IrisRasterSize = { width: number; height: number; rasterScale: number };
+/** Integer framebuffer coordinates, origin at the lower left. */
+export type IrisScissor = { x: number; y: number; width: number; height: number };
 export type IrisFrame = {
   width: number; height: number; rasterScale: number; dpiScale: number; transparent?: boolean;
 };
@@ -43,7 +45,7 @@ export type IrisGpuRenderer = {
   readonly available: boolean;
   readonly canvas: HTMLCanvasElement;
   readonly rasterSize: IrisRasterSize;
-  begin(frame: IrisFrame): boolean;
+  begin(frame: IrisFrame, clip?: IrisScissor, clears?: readonly IrisScissor[]): boolean;
   cover(cover: IrisCover): boolean;
   finishWall(options: { palette: IrisPalette; timeSeconds: number; pathIndex?: number; opacity: number }): HTMLCanvasElement | null;
   photo(photo: IrisPhoto): boolean;
@@ -114,6 +116,9 @@ function positive(value: number) {
 
 function unit(value: number) { return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 0; }
 
+const OUTPUT_QUAD = new Float32Array([-1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, -1, 1, 1, 0, 1, 0, -1, -1, 1, 0, 0, 0, 0]);
+
 type Gl = WebGLRenderingContext | WebGL2RenderingContext;
 type Program = { program: WebGLProgram; position: number; uv: number; previousUv: number; uniforms: Map<string, WebGLUniformLocation | null> };
 
@@ -176,14 +181,14 @@ vec4 lightField(vec4 image) {
   return vec4(field, 800.0 / 1050.0 + uHighlight1.a * first + uHighlight2.a * second + uPrimary.a);
 }`;
 
-const WALL_SHADER = `
+const wallShader = (mono: boolean) => `
 precision highp float;
 varying vec2 vUv;
 uniform sampler2D uImage;
 uniform float uOpacity;
 ${LIGHTING_FUNCTIONS}
 void main() {
-  vec4 destination = texture2D(uImage, vUv);
+  vec4 destination = texture2D(uImage, vUv)${mono ? ".rrra" : ""};
   vec4 field = lightField(vec4(1.0));
   vec3 lit = overlayColor(destination.rgb, field.rgb);
   gl_FragColor = vec4(mix(destination.rgb, lit, clamp(field.a * uOpacity, 0.0, 1.0)), destination.a);
@@ -229,8 +234,10 @@ void main() {
   gl_FragColor = vec4(color, glyph.a * uOpacity);
 }`;
 
+type IrisScene = "wall" | "artist" | "both" | "opaque-wall";
+
 /** A bounded media renderer; it has no clock and performs no GPU readback. */
-export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer | null {
+export function createIrisGpuRenderer(ownerDocument: Document, sourceLimit = MAX_TEXTURES, scene: IrisScene = "both"): IrisGpuRenderer | null {
   const canvas = ownerDocument.createElement("canvas");
   let gl: Gl | null = null;
   let version2 = false;
@@ -239,24 +246,60 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
       alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false,
       preserveDrawingBuffer: false,
     };
-    gl = canvas.getContext("webgl2", attributes);
+    // Only the stage's opaque, single-pass output can bypass the extra
+    // compositor queue. Keep its last frame intact between presentations.
+    const agent = ownerDocument.defaultView?.navigator.userAgent ?? "";
+    if (scene === "opaque-wall" && /Windows NT/.test(agent) && /Chrome\//.test(agent)) {
+      try {
+        gl = canvas.getContext("webgl2", {
+          ...attributes, alpha: false, desynchronized: true, preserveDrawingBuffer: true,
+        });
+      } catch { /* Retry with the portable context below. */ }
+    }
+    gl ??= canvas.getContext("webgl2", attributes);
     version2 = Boolean(gl);
     if (!gl) gl = canvas.getContext("webgl", attributes);
   } catch { return null; }
-  if (!gl || typeof gl.getShaderPrecisionFormat !== "function") return null;
-  const context = gl;
+  if (!gl) return null;
+  let renderer: IrisGpuRenderer | null = null;
+  try {
+    renderer = initializeRenderer(canvas, gl, version2, sourceLimit, scene === "opaque-wall" ? "wall" : scene);
+    return renderer;
+  } finally {
+    if (!renderer) retireContext(canvas, gl);
+  }
+}
+
+// The renderer owns a private canvas. Deleting its textures alone leaves
+// the drawing buffer and the context alive until the browser collects it.
+function retireContext(canvas: HTMLCanvasElement, gl: Gl) {
+  try {
+    if (gl.isContextLost()) return;
+    const extension = gl.getExtension("WEBGL_lose_context");
+    if (extension) {
+      extension.loseContext();
+      return;
+    }
+  } catch { /* Extension access can be restricted by the driver. */ }
+  canvas.width = canvas.height = 1;
+}
+
+function initializeRenderer(canvas: HTMLCanvasElement, context: Gl, version2: boolean, sourceLimit: number, scene: IrisScene): IrisGpuRenderer | null {
+  if (typeof context.getShaderPrecisionFormat !== "function") return null;
   const highp = context.getShaderPrecisionFormat(context.FRAGMENT_SHADER, context.HIGH_FLOAT);
   if (!highp || highp.precision === 0) return null;
   let disposed = false, lost = false, started = false;
   let frame: IrisFrame = { width: 1, height: 1, rasterScale: 1, dpiScale: 1 };
   let raster: IrisRasterSize = { width: 1, height: 1, rasterScale: 1 };
-  let targetAllocated = false;
+  // Only the opaque unlit wall has three identical channels and constant
+  // destination alpha. Decoded artwork and the final light pass stay RGBA.
+  let mono = version2 && scene === "wall" ? context as WebGL2RenderingContext : null;
+  let storage: "r8" | "rgba" | null = null;
   const maximumEdge = Math.min(context.getParameter(context.MAX_TEXTURE_SIZE) as number,
     context.getParameter(context.MAX_RENDERBUFFER_SIZE) as number);
   const textures = new Map<IrisMediaImage, WebGLTexture>();
   const textTextures = new Map<IrisMediaImage, WebGLTexture>();
   const failedTextures = new WeakSet<IrisMediaImage>();
-  const programs: Program[] = [];
   const vertexBuffer = context.createBuffer(), indexBuffer = context.createBuffer();
   const targetTexture = context.createTexture(), framebuffer = context.createFramebuffer();
   if (!vertexBuffer || !indexBuffer || !targetTexture || !framebuffer) {
@@ -267,42 +310,53 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
   context.bindBuffer(context.ELEMENT_ARRAY_BUFFER, indexBuffer);
   context.bufferData(context.ELEMENT_ARRAY_BUFFER, QUAD_INDICES, context.STATIC_DRAW);
 
-  function compileProgram(fragmentSource: string): Program | null {
-    const program = context.createProgram();
-    if (!program) return null;
-    const shaders: WebGLShader[] = [];
-    for (const [type, source] of [[context.VERTEX_SHADER, VERTEX_SHADER], [context.FRAGMENT_SHADER, fragmentSource]] as const) {
-      const shader = context.createShader(type);
-      if (!shader) { context.deleteProgram(program); shaders.forEach(value => context.deleteShader(value)); return null; }
-      let compiledSource = source;
-      if (version2) {
-        compiledSource = "#version 300 es\n" + source.replace(/attribute /g, "in ")
-          .replace(/varying /g, type === context.VERTEX_SHADER ? "out " : "in ")
-          .replace(/texture2D\(/g, "texture(").replace(/gl_FragColor/g, "irisFragmentColor");
-        if (type === context.FRAGMENT_SHADER) compiledSource = compiledSource.replace("precision highp float;", "precision highp float;\nout vec4 irisFragmentColor;");
-      }
-      context.shaderSource(shader, compiledSource);
-      context.compileShader(shader);
-      if (!context.getShaderParameter(shader, context.COMPILE_STATUS)) {
-        context.deleteShader(shader); context.deleteProgram(program); shaders.forEach(value => context.deleteShader(value)); return null;
-      }
-      shaders.push(shader); context.attachShader(program, shader);
+  function compileShader(type: number, source: string) {
+    const shader = context.createShader(type);
+    if (!shader) return null;
+    if (version2) {
+      source = "#version 300 es\n" + source.replace(/attribute /g, "in ")
+        .replace(/varying /g, type === context.VERTEX_SHADER ? "out " : "in ")
+        .replace(/texture2D\(/g, "texture(").replace(/gl_FragColor/g, "irisFragmentColor");
+      if (type === context.FRAGMENT_SHADER) source = source.replace("precision highp float;", "precision highp float;\nout vec4 irisFragmentColor;");
     }
-    context.linkProgram(program);
-    shaders.forEach(shader => context.deleteShader(shader));
-    if (!context.getProgramParameter(program, context.LINK_STATUS)) { context.deleteProgram(program); return null; }
-    const result = { program, position: context.getAttribLocation(program, "aPosition"), uv: context.getAttribLocation(program, "aUv"),
-      previousUv: context.getAttribLocation(program, "aPreviousUv"),
-      uniforms: new Map<string, WebGLUniformLocation | null>() };
-    programs.push(result);
-    return result;
+    context.shaderSource(shader, source);
+    context.compileShader(shader);
+    return shader;
   }
 
-  const coverProgram = compileProgram(COVER_SHADER), wallProgram = compileProgram(WALL_SHADER);
-  const photoProgram = compileProgram(PHOTO_SHADER), copyProgram = compileProgram(COPY_SHADER);
-  const textProgram = compileProgram(TEXT_SHADER);
-  if (!coverProgram || !wallProgram || !photoProgram || !copyProgram || !textProgram) {
-    programs.forEach(value => context.deleteProgram(value.program));
+  // Submit the entire scene before the first driver round trip. Link status
+  // covers compilation failures of either attached shader as well.
+  const programs: WebGLProgram[] = [];
+  const vertex = compileShader(context.VERTEX_SHADER, VERTEX_SHADER);
+  function link(fragmentSource: string) {
+    if (!vertex) return null;
+    const program = context.createProgram();
+    if (!program) return null;
+    programs.push(program);
+    const fragment = compileShader(context.FRAGMENT_SHADER, fragmentSource);
+    if (!fragment) return null;
+    context.attachShader(program, vertex);
+    context.attachShader(program, fragment);
+    context.linkProgram(program);
+    context.deleteShader(fragment);
+    return program;
+  }
+  const wall = scene !== "artist", artist = scene !== "wall";
+  const cover = wall && link(COVER_SHADER);
+  const light = wall && link(wallShader(!!mono));
+  const photo = artist && link(PHOTO_SHADER);
+  const copy = artist && link(COPY_SHADER);
+  const text = artist && link(TEXT_SHADER);
+  if (vertex) context.deleteShader(vertex);
+  function resolve(program: WebGLProgram | null | false): Program | null {
+    if (!program || !context.getProgramParameter(program, context.LINK_STATUS)) return null;
+    return { program, position: context.getAttribLocation(program, "aPosition"), uv: context.getAttribLocation(program, "aUv"),
+      previousUv: context.getAttribLocation(program, "aPreviousUv"), uniforms: new Map() };
+  }
+  const coverProgram = resolve(cover), wallProgram = resolve(light);
+  const photoProgram = resolve(photo), copyProgram = resolve(copy), textProgram = resolve(text);
+  if ((wall && (!coverProgram || !wallProgram)) || (artist && (!photoProgram || !copyProgram || !textProgram))) {
+    programs.forEach(program => context.deleteProgram(program));
     context.deleteBuffer(vertexBuffer); context.deleteBuffer(indexBuffer);
     context.deleteTexture(targetTexture); context.deleteFramebuffer(framebuffer);
     return null;
@@ -314,6 +368,15 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
   context.disable(context.DEPTH_TEST); context.disable(context.CULL_FACE); context.disable(context.DITHER);
 
   function available() { return !disposed && !lost && !context.isContextLost(); }
+  function allocateTarget(next: IrisRasterSize, red: WebGL2RenderingContext | null): boolean {
+    context.bindTexture(context.TEXTURE_2D, targetTexture);
+    setTextureParameters(context);
+    context.texImage2D(context.TEXTURE_2D, 0, red?.R8 ?? context.RGBA, next.width, next.height, 0,
+      red?.RED ?? context.RGBA, context.UNSIGNED_BYTE, null);
+    if (context.getError() !== context.NO_ERROR) return false;
+    context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT0, context.TEXTURE_2D, targetTexture, 0);
+    return context.checkFramebufferStatus(context.FRAMEBUFFER) === context.FRAMEBUFFER_COMPLETE;
+  }
   function location(program: Program, name: string) {
     if (!program.uniforms.has(name)) program.uniforms.set(name, context.getUniformLocation(program.program, name));
     return program.uniforms.get(name) ?? null;
@@ -324,7 +387,13 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
     context.activeTexture(context.TEXTURE0 + unitIndex); context.bindTexture(context.TEXTURE_2D, texture);
     context.uniform1i(location(program, name), unitIndex);
   }
+  // This renderer has exclusive use of its context. A lighting-only pass
+  // leaves the same program and vertex buffer bound for the next frame.
+  let outputProgram: Program | null = null;
+  let outputBound = false;
   function geometry(program: Program, data: Float32Array) {
+    outputBound = false;
+    outputProgram = null;
     context.useProgram(program.program);
     context.bindBuffer(context.ARRAY_BUFFER, vertexBuffer);
     context.bufferData(context.ARRAY_BUFFER, data, context.DYNAMIC_DRAW);
@@ -346,11 +415,12 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
     context.blendEquationSeparate(context.FUNC_ADD, context.FUNC_ADD);
     context.blendFuncSeparate(context.SRC_ALPHA, context.ONE_MINUS_SRC_ALPHA, context.ONE, context.ONE);
   }
-  function sourceTexture(source: IrisMediaImage, cache = textures, maximum = MAX_TEXTURES): WebGLTexture | null {
+  function sourceTexture(source: IrisMediaImage, cache = textures, maximum = sourceLimit): WebGLTexture | null {
     const cached = cache.get(source);
     if (cached) { cache.delete(source); cache.set(source, cached); return cached; }
     const { width, height } = irisMediaImageSize(source);
     if (failedTextures.has(source) || width < 1 || height < 1 || Math.max(width, height) > maximumEdge) return null;
+    outputBound = false;
     const texture = context.createTexture();
     if (!texture) return null;
     try {
@@ -371,61 +441,99 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
     }
     return texture;
   }
+  const colorNames = ["uPrimary", "uHighlight1", "uHighlight2"];
+  const wallColors: (RgbColor & { a?: number })[] = [];
+  let wallFrame: IrisFrame | null = null;
+  let wallOpacity = -1;
   function lighting(program: Program, palette: IrisPalette, timeSeconds: number, pathIndex = 0) {
     const positions = createMosaicColorFieldMotion(timeSeconds, pathIndex);
     const dpi = Math.max(1, frame.dpiScale);
-    two(program, "uLogicalSize", frame.width, frame.height); two(program, "uRasterSize", raster.width, raster.height);
-    one(program, "uDpi", dpi);
-    for (const [name, color] of [["uPrimary", palette[0]], ["uHighlight1", palette[1]], ["uHighlight2", palette[2]]] as const) {
-      context.uniform4f(location(program, name), unit(color.r / 255), unit(color.g / 255), unit(color.b / 255), unit(color.a ?? 1));
+    // Uniforms belong to the linked program, even across intervening cover draws.
+    if (program !== wallProgram || wallFrame !== frame) {
+      two(program, "uLogicalSize", frame.width, frame.height); two(program, "uRasterSize", raster.width, raster.height);
+      one(program, "uDpi", dpi);
+      if (program === wallProgram) wallFrame = frame;
+    }
+    for (let i = 0; i < colorNames.length; ++i) {
+      const color: RgbColor & { a?: number } = palette[i];
+      const last = program === wallProgram ? wallColors[i] : undefined;
+      if (last && last.r === color.r && last.g === color.g && last.b === color.b && last.a === color.a) continue;
+      context.uniform4f(location(program, colorNames[i]), unit(color.r / 255), unit(color.g / 255), unit(color.b / 255), unit(color.a ?? 1));
+      if (program === wallProgram) wallColors[i] = { ...color };
     }
     two(program, "uLight1", positions.highlight1[0] * frame.width * dpi, positions.highlight1[1] * frame.height * dpi);
     two(program, "uLight2", positions.highlight2[0] * frame.width * dpi, positions.highlight2[1] * frame.height * dpi);
   }
   function outputGeometry(program: Program) {
+    if (outputBound && outputProgram === program) return;
+    context.disable(context.SCISSOR_TEST);
     // FBO texture coordinates use GL's lower-left origin.
-    geometry(program, new Float32Array([-1, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1,
-      1, -1, 1, 1, 0, 1, 0, -1, -1, 1, 0, 0, 0, 0]));
+    if (outputProgram !== program) {
+      geometry(program, OUTPUT_QUAD);
+      outputProgram = program;
+    }
     context.bindFramebuffer(context.FRAMEBUFFER, null); context.viewport(0, 0, raster.width, raster.height);
     context.disable(context.BLEND);
     bindTexture(program, "uImage", targetTexture!, 0);
+    outputBound = true;
   }
 
   return {
     get available() { return available(); }, canvas,
     get rasterSize() { return { ...raster }; },
-    begin(nextFrame) {
+    begin(nextFrame, clip, clears) {
       started = false;
+      outputBound = false;
       if (!available()) return false;
       try {
         positive(nextFrame.dpiScale);
         const nextRaster = irisBoundedRasterSize(nextFrame.width, nextFrame.height, nextFrame.rasterScale, maximumEdge);
+        const red = nextFrame.transparent ? null : mono;
+        const allocate = storage !== (red ? "r8" : "rgba") || nextRaster.width !== raster.width || nextRaster.height !== raster.height;
+        if ((clip || clears) && allocate) return false;
         frame = { ...nextFrame };
         if (canvas.width !== nextRaster.width || canvas.height !== nextRaster.height) {
           canvas.width = nextRaster.width; canvas.height = nextRaster.height;
         }
-        // Allocate on the first frame or a genuine size change, never per draw.
-        if (raster.width !== nextRaster.width || raster.height !== nextRaster.height || !targetAllocated) {
-          context.bindTexture(context.TEXTURE_2D, targetTexture); setTextureParameters(context);
-          context.texImage2D(context.TEXTURE_2D, 0, context.RGBA, nextRaster.width, nextRaster.height, 0,
-            context.RGBA, context.UNSIGNED_BYTE, null);
-          targetAllocated = true;
+        context.bindFramebuffer(context.FRAMEBUFFER, framebuffer);
+        if (allocate) {
+          storage = null;
+          if (allocateTarget(nextRaster, red)) storage = red ? "r8" : "rgba";
+          else {
+            if (!red || !available()) return false;
+            mono = null;
+            if (!allocateTarget(nextRaster, null)) return false;
+            storage = "rgba";
+          }
         }
         raster = nextRaster;
-        context.bindFramebuffer(context.FRAMEBUFFER, framebuffer);
-        context.framebufferTexture2D(context.FRAMEBUFFER, context.COLOR_ATTACHMENT0, context.TEXTURE_2D, targetTexture, 0);
-        if (context.checkFramebufferStatus(context.FRAMEBUFFER) !== context.FRAMEBUFFER_COMPLETE) return false;
         context.viewport(0, 0, raster.width, raster.height); context.disable(context.BLEND);
         if (nextFrame.transparent) context.clearColor(0, 0, 0, 0);
         else context.clearColor(3 / 255, 3 / 255, 3 / 255, 1);
-        context.clear(context.COLOR_BUFFER_BIT);
+        if (clears) {
+          // The unrotated cell faces are disjoint. A partial entrance needs
+          // separate erases but no scissor on subsequent cover draws.
+          context.enable(context.SCISSOR_TEST);
+          for (const area of clears) {
+            context.scissor(area.x, area.y, area.width, area.height);
+            context.clear(context.COLOR_BUFFER_BIT);
+          }
+          context.disable(context.SCISSOR_TEST);
+        } else {
+          if (clip) {
+            context.enable(context.SCISSOR_TEST);
+            context.scissor(clip.x, clip.y, clip.width, clip.height);
+          }
+          context.clear(context.COLOR_BUFFER_BIT);
+        }
         started = true;
         return true;
       } catch { return false; }
     },
     cover(options) {
-      if (!started || !available()) return false;
-      const image = sourceTexture(options.image), previous = sourceTexture(options.previous ?? options.image);
+      if (!coverProgram || !started || !available()) return false;
+      const image = sourceTexture(options.image);
+      const previous = options.previous && options.previous !== options.image ? sourceTexture(options.previous) : image;
       if (!image || !previous) return false;
       try {
         let uv = options.uv, previousUv = options.previousUv;
@@ -452,13 +560,18 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
       } catch { return false; }
     },
     finishWall(options) {
-      if (!started || !available()) return null;
+      if (!wallProgram || !started || !available()) return null;
       outputGeometry(wallProgram); lighting(wallProgram, options.palette, options.timeSeconds, options.pathIndex);
-      one(wallProgram, "uOpacity", unit(options.opacity)); drawQuad();
+      const opacity = unit(options.opacity);
+      if (opacity !== wallOpacity) {
+        one(wallProgram, "uOpacity", opacity);
+        wallOpacity = opacity;
+      }
+      drawQuad();
       return available() ? canvas : null;
     },
     photo(options) {
-      if (!started || !available()) return false;
+      if (!photoProgram || !started || !available()) return false;
       const texture = sourceTexture(options.image);
       if (!texture) return false;
       try {
@@ -470,7 +583,7 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
       } catch { return false; }
     },
     finishPhoto(typography = []) {
-      if (!started || !available()) return null;
+      if (!copyProgram || !textProgram || !started || !available()) return null;
       outputGeometry(copyProgram); drawQuad();
       for (const layer of typography) {
         if (!layer.glyphs.length) continue;
@@ -493,9 +606,10 @@ export function createIrisGpuRenderer(ownerDocument: Document): IrisGpuRenderer 
       canvas.removeEventListener("webglcontextlost", contextLost);
       textures.forEach(texture => context.deleteTexture(texture)); textures.clear();
       textTextures.forEach(texture => context.deleteTexture(texture)); textTextures.clear();
-      programs.forEach(program => context.deleteProgram(program.program));
+      programs.forEach(program => context.deleteProgram(program));
       context.deleteBuffer(vertexBuffer); context.deleteBuffer(indexBuffer);
       context.deleteTexture(targetTexture); context.deleteFramebuffer(framebuffer);
+      retireContext(canvas, context);
     },
   };
 }

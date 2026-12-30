@@ -14,9 +14,9 @@ bootstrap.window.close();
 
 // Isolate media/network leaves while exercising the real view, queue and controls.
 const leaves = {
-  NowPlayingMosaicCanvas: `import React, {useEffect} from 'react'; export function NowPlayingMosaicCanvas({onInitialRevealStart,isPlaying}) { useEffect(onInitialRevealStart, [onInitialRevealStart]); return React.createElement('canvas', {'data-mosaic-playing':String(isPlaying)}); }`,
+  NowPlayingMosaicCanvas: `import React from 'react'; export function NowPlayingMosaicCanvas({isPlaying}) { return React.createElement('canvas', {'data-mosaic-playing':String(isPlaying)}); }`,
   NowPlayingArtistCanvas: `import React,{useEffect} from 'react'; export function NowPlayingArtistCanvas({onOpaqueChange}) { useEffect(()=>{window.artistOpaqueChange=onOpaqueChange;return()=>{delete window.artistOpaqueChange;};},[onOpaqueChange]); return React.createElement('canvas'); }`,
-  AudioGlowCanvas: "export function AudioGlowCanvas() { return null; }",
+  AudioGlowCanvas: "export function AudioGlowCanvas() { window.countGlowRender?.(); return null; }",
   Cover: `import React from 'react'; export function Cover() { return React.createElement('div', {className:'mini-cover'}); }`,
   LyricsStage: "export function LyricsStage() { return null; }",
   useLyrics: "export function useLyrics() { return {}; }",
@@ -50,9 +50,19 @@ async function fixture(queue = tracks, { settle = true } = {}) {
   const played = [];
   let props = { track: tracks[0], tracks: queue, queue, isPlaying: true, playbackClock: () => 10,
     progress: 10, duration: 300, shuffle: false, repeat: "off", isFavorite: false, volume: 0.5,
-    onBack: noop, onPlay: track => played.push(track.id), onPlayPause: noop, onToggleFavorite: noop,
+    onBack: noop, onPlay: entry => played.push(entry.trackId), onPlayPause: noop, onToggleFavorite: noop,
     onPrevious: noop, onNext: noop, onSeek: noop, onShuffle: noop, onRepeat: noop, onVolume: noop, onSaveQueueAsPlaylist: noop };
-  const render = async patch => { props = { ...props, ...patch }; await act(() => root.render(React.createElement(React.StrictMode, null, React.createElement(NowPlayingView, props)))); };
+  let source;
+  const render = async patch => {
+    props = { ...props, ...patch };
+    if (source !== props.queue) {
+      source = props.queue;
+      props.collectionIndex = { trackById: new Map(source.map(item => [item.id, item])) };
+      props.queueEntries = source.map((item,index)=>({entryId:item.id+'-'+index,trackId:item.id}));
+    }
+    props.activeQueueEntryId=props.queueEntries.find(item=>item.trackId===props.track?.id)?.entryId??null;
+    await act(() => root.render(React.createElement(React.StrictMode, null, React.createElement(NowPlayingView, props))));
+  };
   const advance = async ms => act(() => {
     const end = time + ms;
     while (true) {
@@ -87,7 +97,7 @@ test("an opaque artist photo sleeps the covered mosaic while preserving music an
   } finally { await env.close(); }
 });
 
-test("the delayed track card completes before the idle countdown starts", async () => {
+test("the stage stays awake through the last tile even without a canvas callback", async () => {
   const env = await fixture(tracks, { settle: false });
   try {
     await env.advance(1699);
@@ -126,6 +136,89 @@ test("idle chrome becomes inert, wakes from document keys and preserves the moun
   } finally { await env.close(); }
 });
 
+test("large playback queues preserve position, focus and cursor-only actions with bounded DOM", async () => {
+  for (const size of [59, 429, 10000, 100000]) {
+    const queue = Array.from({ length: size }, (_, i) => ({ ...tracks[0], id: String(i), title: "歌曲 " + i }));
+    const start = performance.now();
+    const env = await fixture(queue);
+    try {
+      const list = document.querySelector(".now-panel-tracks");
+      const rows = () => [...list.querySelectorAll("button")];
+      const button = i => list.querySelector(`[aria-posinset="${i + 1}"] button`);
+      const current = Math.floor(size / 2);
+      assert.ok(rows().length <= 20);
+      console.log(`queue ${size}: ${rows().length} buttons, ${list.querySelectorAll("*").length} nodes, ${(performance.now()-start).toFixed(1)}ms including fixture`);
+      assert.equal(button(0).parentElement.getAttribute("aria-setsize"), String(size));
+      const focused = button(4);
+      await act(() => focused.focus());
+      list.scrollTop = current * 56;
+      await env.event(list, "scroll");
+      assert.equal(document.activeElement, focused);
+      assert.ok(button(3) && button(5), "Tab and Shift+Tab can reach adjacent items");
+      assert.equal(button(current).querySelector("strong").textContent, queue[current].title);
+      const scroll = list.scrollTop;
+      await env.render({ track: queue[current] });
+      assert.equal(list.scrollTop, scroll);
+      assert.equal(button(current).getAttribute("aria-current"), "true");
+      await env.render({ track: queue[size - 2] });
+      assert.ok(list.scrollTop > scroll);
+      assert.equal(button(size - 2).getAttribute("aria-current"), "true");
+      assert.equal(document.activeElement, focused, "a source change never steals keyboard focus");
+      assert.ok(rows().length <= 24);
+      const calls = [];
+      await env.render({ onPlay: (...args) => calls.push(args) });
+      await env.event(button(size - 1), "click");
+      assert.deepEqual(calls[0][0], {entryId:queue[size-1].id+'-'+(size-1),trackId:queue[size-1].id});
+      assert.equal(calls[0].length, 1, "queue click sends only the selected item, not a rewritten 100000-item source");
+    } finally { await env.close(); }
+  }
+});
+
+test("music clock notifications update the progress bar without traversing the stage", async () => {
+  const env = await fixture();
+  let value = 10, renders = 0;
+  const observers = new Set();
+  const progress = { read: () => value, subscribe: fn => { observers.add(fn); return () => observers.delete(fn); } };
+  try {
+    await env.render({ progress });
+    window.countGlowRender = () => renders++;
+    for (value = 11; value <= 15; value++) await act(() => { for (const notify of observers) notify(); });
+    assert.match(document.querySelector(".zune-progress").textContent, /0:15/);
+    assert.equal(renders, 0);
+  } finally { await env.close(); }
+  assert.equal(observers.size, 0);
+});
+
+test("progress sleeps only after the transport dissolve and wakes on the current position", async () => {
+  const env = await fixture();
+  const observers = new Set();
+  let value = 10;
+  const progress = { read: () => value, subscribe: fn => { observers.add(fn); return () => observers.delete(fn); } };
+  const finish = async (el, propertyName) => {
+    const event = Object.assign(new window.Event("transitionend", { bubbles: true }), { propertyName });
+    await act(() => el.dispatchEvent(event));
+  };
+  try {
+    await env.render({ progress });
+    const transport = document.querySelector(".now-transport");
+    const range = transport.querySelector(".zune-progress input");
+    await env.advance(5000);
+    await finish(range, "opacity");
+    await finish(transport, "transform");
+    assert.equal(observers.size, 1, "keep updating through the visible fade");
+    await finish(transport, "opacity");
+    assert.equal(observers.size, 0);
+    value = 85;
+    assert.equal(range.value, "10");
+    await env.event(document.body, "keydown", { key: "Tab" });
+    assert.equal(transport.querySelector(".zune-progress input"), range);
+    assert.equal(range.value, "85");
+    await finish(transport, "opacity");
+    assert.equal(observers.size, 1, "a late end event cannot put an active display to sleep");
+  } finally { await env.close(); }
+  assert.equal(observers.size, 0);
+});
+
 test("progress updates reuse long queue elements while handlers keep current playback behavior", async () => {
   let iconRenders = 0;
   const original = AudioLines.render;
@@ -134,13 +227,14 @@ test("progress updates reuse long queue elements while handlers keep current pla
   const env = await fixture(queue);
   try {
     const rows = [...document.querySelectorAll('.now-panel-upcoming button')];
+    assert.ok(rows.length <= 24, `mounted ${rows.length} buttons for a 300-row queue`);
     const calls = [];
     iconRenders = 0;
     for (let progress = 20; progress < 25; progress++) await env.render({ progress,
-      onPlay: (item, source) => calls.push([progress, item.id, source]), onPlayPause: () => calls.push([progress, "pause"]) });
+      onPlay: (...args) => calls.push([progress, args[0].trackId, args.length]), onPlayPause: () => calls.push([progress, "pause"]) });
     assert.equal(iconRenders, 0, "the queue is not reconciled for clock ticks or new callback identities");
     await env.event(rows[6], "click");
-    assert.deepEqual(calls[0], [24, "6", queue], "a cached row calls the latest playback handler with the complete source");
+    assert.deepEqual(calls[0], [24, "6", 1], "a cached row calls the latest cursor-only playback handler");
     await env.event(rows[0], "click");
     assert.deepEqual(calls[1], [24, "pause"]);
     await env.render({ track: queue[6] });

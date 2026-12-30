@@ -129,7 +129,12 @@ export function SearchResultsView({
                 canExpand={filter === "all" && results.artists.length > artistResults.length}
                 onExpand={() => setFilter("artists")}
               />
-              {context ? <ArtistBrowser artists={context.index.artists.filter(artist => artistResults.some(result => result.artist === artist.artist))}
+              {context ? <ArtistBrowser artists={artistResults.flatMap(result => {
+                // Resolve the richer indexed artist without replacing search
+                // relevance order with the collection's alphabetical order.
+                const artist = context.index.artistsByName.get(result.artist);
+                return artist ? [artist] : [];
+              })}
                 onOpen={context.open} onContextMenu={onContextMenu} /> : (
               <div className="search-artist-list">
                 {artistResults.map((artist) => (

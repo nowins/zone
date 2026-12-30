@@ -4,8 +4,8 @@ import { recordEpisodeBookmark, downloadPodcastEpisode, getPodcastPreferences, s
 import { formatTime } from "../utils/music";
 import { DEFAULT_PODCAST_PREFERENCES, effectivePodcastPreferences, podcastIntroPosition, podcastOutroReached, type PodcastPreferences } from "../utils/podcastPreferences.js";
 import { useEffect, useRef, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { invoke } from "../app/viewRequests.js";
+import { listen } from "../app/nativeEvents";
 import { movePodcastQueueItem, podcastPlaybackForEpisode } from "../utils/podcastPlayback";
 import { shouldConsumePendingQueueEpisode } from "../utils/playbackTransport";
 import { createPodcastProgressWriteGate } from "../utils/podcastProgress";
@@ -18,7 +18,7 @@ import {
   readPodcastPlaybackRate,
 } from "../app/podcastPlaybackSettings";
 import type { PodcastTransportBridge } from "./podcastTransport";
-import type { PlaybackControlsHandle, PlaybackSession } from "./usePlaybackControls";
+import type { PlaybackControlsHandle } from "./usePlaybackControls";
 import type {
   AppPage,
   PodcastAutoQueueMode,
@@ -35,7 +35,6 @@ type UsePodcastPlaybackParams = {
   showActionNotice: (message: string) => void;
   requestNavigation: (next: AppPage) => void;
   playbackControlsRef: React.MutableRefObject<PlaybackControlsHandle | null>;
-  playbackSessionRef: React.MutableRefObject<PlaybackSession | null>;
 };
 
 export function usePodcastPlayback({
@@ -43,7 +42,6 @@ export function usePodcastPlayback({
   showActionNotice,
   requestNavigation,
   playbackControlsRef,
-  playbackSessionRef,
 }: UsePodcastPlaybackParams) {
   const activePodcastEpisodeRef = useRef<PodcastPlayback | null>(null);
   const podcastQueueRef = useRef<PodcastQueueItem[]>([]);
@@ -454,7 +452,6 @@ export function usePodcastPlayback({
 
     flushPodcastProgress();
     resumePodcastProgressWrites(episode.episodeId);
-    playbackSessionRef.current = null;
     setPodcastPlaybackStatus("loading");
     pendingPodcastQueueConsumeRef.current = podcastQueueRef.current.some(
       (item) => item.episode.id === episode.id,

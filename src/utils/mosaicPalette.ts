@@ -73,6 +73,10 @@ export function advanceMosaicPalette(clock: MosaicPaletteClock, deltaMs: number,
     clock.target = pickPalette(clock.moodIndex, random);
   }
   const amount = Math.min(1, (clock.elapsedMs - clock.changedAt) / NOW_PLAYING_MOTION.mosaicPaletteTransition);
+  if (amount === 1) {
+    clock.palette = clock.target;
+    return clock.palette;
+  }
   clock.palette = clock.from.map((from, index) => {
     const to = clock.target[index];
     return { r: from.r + (to.r - from.r) * amount, g: from.g + (to.g - from.g) * amount,

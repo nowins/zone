@@ -1,7 +1,7 @@
 use encoding_rs::GBK;
 use lofty::file::TaggedFileExt;
 use lofty::prelude::ItemKey;
-use lofty::read_from_path;
+use lofty::{file::FileType,probe::Probe};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -89,51 +89,61 @@ fn normalized_lyrics_export_name(value: &str, extension: &str) -> String {
 }
 
 #[tauri::command]
-pub(crate) fn load_local_lyrics(
-  track_path: String,
-  manual_path: Option<String>,
-) -> Result<Option<LocalLyricsSource>, String> {
-  let track_path = PathBuf::from(track_path);
-  if !track_path.is_file() {
-    return Err("音频文件不存在".to_string());
-  }
-
-  // A manual binding is an explicit override. Automatic discovery resumes as
-  // soon as the binding is cleared by the user.
-  if let Some(manual_path) = manual_path.filter(|value| !value.trim().is_empty()) {
-    let path = PathBuf::from(manual_path);
-    return read_lyrics_source(&path, "manual", true).map(Some);
-  }
-
-  if let Some(content) = embedded_lyrics(&track_path) {
-    return Ok(Some(LocalLyricsSource {
-      source_id: format!("embedded:{}", stable_track_id(&track_path)),
-      origin: "embedded".to_string(),
-      format_hint: infer_lyrics_format(&content, None).to_string(),
-      label: "内嵌歌词".to_string(),
-      content,
-      path: None,
-      modified_at: file_modified_at(&track_path),
-      is_manual: false,
-    }));
-  }
-
-  let Some(path) = find_sidecar_lyrics(&track_path) else {
-    return Ok(None);
-  };
-
-  read_lyrics_source(&path, "sidecar", false).map(Some)
+pub(crate) async fn load_local_lyrics(
+  state:tauri::State<'_,crate::music::MusicState>, track_id:String, manual_path:Option<String>
+)->Result<Option<LocalLyricsSource>,String>{
+  let state=state.inner().clone();
+  tauri::async_runtime::spawn_blocking(move||{
+    let db=crate::music::open_music_db(&state)?;
+    lookup_registered_lyrics(&db,&track_id,manual_path)
+  }).await.map_err(|_|"Lyrics lookup failed".to_string())?
 }
 
-fn embedded_lyrics(path: &Path) -> Option<String> {
-  let tagged_file = read_from_path(path).ok()?;
-  tagged_file
-    .tags()
-    .iter()
-    .find_map(|tag| tag.get_string(&ItemKey::Lyrics))
-    .map(str::trim)
-    .filter(|content| !content.is_empty())
-    .map(str::to_string)
+fn lookup_registered_lyrics(db:&rusqlite::Connection,track_id:&str,manual_path:Option<String>)->Result<Option<LocalLyricsSource>,String>{
+  let source=crate::music::media_source::open_registered_source(db,track_id,&||false)?;
+  let mut lyrics=load_lyrics_from_source(&source, manual_path)?;
+  if !source.still_current(db){return Err("Music source changed during lyrics lookup".into());}
+  // New, never path-derived track IDs can use stable content-based lyric
+  // source IDs from birth. Keep legacy source identifiers unchanged here:
+  // mapping old calibration after a move requires separately proven lyric
+  // equality, not a guessed migration based on path or recording alone.
+  if source.has_observed_identity(){
+    if let Some(lyrics)=lyrics.as_mut(){
+      use sha2::{Digest,Sha256};
+      lyrics.source_id=format!("{}:{track_id}:{:x}",lyrics.origin,Sha256::digest(lyrics.content.as_bytes()));
+    }
+  }
+  Ok(lyrics)
+}
+
+fn load_lyrics_from_source(source:&crate::music::media_source::RegisteredSource,manual_path:Option<String>)->Result<Option<LocalLyricsSource>,String>{
+  let track_path=&source.path;
+  if let Some(manual_path)=manual_path.filter(|value|!value.trim().is_empty()){
+    return read_lyrics_source(&PathBuf::from(manual_path),"manual",true).map(Some);
+  }
+  // Lofty reads the same checked media handle, not today's contents of an
+  // old pathname. A stale track cannot discover lyrics for a new recording.
+  if let Some(content)=embedded_lyrics(source) {
+    return Ok(Some(LocalLyricsSource{
+      source_id:format!("embedded:{}",stable_track_id(track_path)),
+      origin:"embedded".into(),format_hint:infer_lyrics_format(&content,None).into(),
+      label:"内嵌歌词".into(),content,path:None,
+      modified_at:source.file.metadata().ok().and_then(|m|m.modified().ok()).and_then(|m|m.duration_since(UNIX_EPOCH).ok()).and_then(|d|u64::try_from(d.as_millis()).ok()),
+      is_manual:false,
+    }));
+  }
+  let Some(path)=find_sidecar_lyrics(track_path)else{return Ok(None);};
+  read_lyrics_source(&path,"sidecar",false).map(Some)
+}
+
+fn embedded_lyrics(source:&crate::music::media_source::RegisteredSource)->Option<String>{
+  use std::io::{Seek,SeekFrom};
+  let mut file=source.file.try_clone().ok()?;
+  file.seek(SeekFrom::Start(0)).ok()?;
+  let ty=FileType::from_path(&source.path)?;
+  let tagged=Probe::with_file_type(std::io::BufReader::new(file),ty).guess_file_type().ok()?.read().ok()?;
+  tagged.tags().iter().find_map(|tag|tag.get_string(&ItemKey::Lyrics))
+    .map(str::trim).filter(|content|!content.is_empty()).map(str::to_string)
 }
 
 fn find_sidecar_lyrics(track_path: &Path) -> Option<PathBuf> {
@@ -286,6 +296,31 @@ mod lyrics_tests {
     ));
     fs::create_dir_all(&directory).expect("create test directory");
     directory
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn observed_track_and_proven_sidecar_contents_keep_source_identity_without_path_guesses(){
+    let root=test_directory("track-source");let media=root.join("media");fs::create_dir(&media).unwrap();
+    let state=crate::music::MusicState::initialize_at(&root).unwrap();
+    let folder=crate::library::MusicFolder{path:media.to_string_lossy().into_owned(),name:"music".into()};
+    let audio=media.join("old.wav");let lyrics=media.join("old.lrc");
+    fs::write(&audio,crate::podcast::pcm_export::wav(&vec![100;16000])).unwrap();
+    fs::write(&lyrics,"[00:01.00]Synthetic lyric").unwrap();
+    let scan=||crate::music::scan_and_store_library_controlled(&state,vec![folder.clone()],&||false,&|_|{}).unwrap();
+    let track=scan().tracks.remove(0);let db=crate::music::open_music_db(&state).unwrap();
+    let old=lookup_registered_lyrics(&db,&track.id,None).unwrap().unwrap();
+    assert_eq!(old.origin,"sidecar");
+    let moved=media.join("moved.wav");let moved_lyrics=media.join("moved.lrc");
+    fs::rename(&audio,&moved).unwrap();fs::rename(&lyrics,&moved_lyrics).unwrap();
+    assert!(lookup_registered_lyrics(&db,&track.id,None).is_err());
+    assert_eq!(scan().tracks[0].id,track.id);
+    let after=lookup_registered_lyrics(&db,&track.id,None).unwrap().unwrap();
+    assert_eq!(after.source_id,old.source_id);assert_eq!(after.content,old.content);
+    fs::write(&moved_lyrics,"[00:02.00]Other synthetic lyric").unwrap();
+    let changed=lookup_registered_lyrics(&db,&track.id,None).unwrap().unwrap();
+    assert_ne!(changed.source_id,old.source_id);
+    drop(db);drop(state);fs::remove_dir_all(root).unwrap();
   }
 
   #[test]

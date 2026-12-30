@@ -23,6 +23,24 @@ const lyricsSourceBrowserSource = readFileSync("src/components/lyricsStage/Lyric
 const lyricsHookSource = readFileSync("src/hooks/useLyrics.ts", "utf8");
 const lyricsCss = readFileSync("src/styles/lyrics.css", "utf8");
 
+test("vector surfaces stay local to playback controls and never promote an entire list", () => {
+  const selectors = [...baseCss.matchAll(/([^{}]+)\{\s*will-change:\s*transform;\s*\}/g)]
+    .map(match => match[1].replace(/\/\*[\s\S]*?\*\//g, "").trim()).filter(selector => selector.includes("svg"));
+  assert.equal(selectors.length, 1);
+  const [scope] = selectors;
+  assert.match(scope, /\.shell:has\(> \.workspace:is\(\[data-page="quickplay"\], \[data-page="nowPlaying"\]\)\)/);
+  assert.match(scope, /\.now-panel-current/);
+  assert.doesNotMatch(scope, /(?:\.shell|\.quickplay|\.queue-row|\.now-panel-tracks|\.now-playing-stage)\s+svg\b/);
+});
+
+test("the empty artist canvas keeps its layout box without painting or filtering", () => {
+  const body = nowPlayingCss.match(/\.now-artist-canvas\[width="0"\]\s*\{([^}]*)\}/)?.[1] ?? "";
+  assert.match(body, /visibility:\s*hidden/);
+  assert.match(body, /filter:\s*none/);
+  assert.doesNotMatch(body, /display:\s*none/);
+  assert.match(nowPlayingCss, /animation: now-stage-dissolve [^;]+ backwards;/);
+});
+
 test("now playing visual layers are canvas based", () => {
   assert.ok(nowPlayingView.includes("<NowPlayingMosaicCanvas"));
   assert.ok(nowPlayingView.includes("<AudioGlowCanvas"));
@@ -159,9 +177,12 @@ test("queue and shared bottom controls follow the compact Zune layout", () => {
   assert.ok(playbackProgressView.includes("zune-progress-time-start"));
   assert.ok(playbackProgressView.includes("zune-progress-time-end"));
   assert.ok(!nowPlayingView.includes("queueAfterCurrent("), "changing songs must not rotate the displayed queue");
-  assert.ok(nowPlayingView.includes("<NowPlayingQueue tracks={displayedQueue}"), "windowing must receive the complete ordered source");
-  assert.ok(nowPlayingQueue.includes('aria-current={track.id === activeTrackId'));
-  assert.ok(nowPlayingView.includes("useState(true)"), "queue should be expanded on first entry");
+  assert.ok(nowPlayingView.includes("<NowPlayingQueue entries={queue}"));
+  assert.ok(nowPlayingQueue.includes('aria-current={current ?'));
+  assert.ok(nowPlayingQueue.includes("useCollectionRows("));
+  assert.ok(!nowPlayingView.includes("displayedQueue.map("));
+  assert.ok(nowPlayingView.includes("const [queueVisible, setQueueVisible] = useState(initialSurface?.queueVisible ?? true)"),
+    "a fresh queue must start expanded and a resumed queue must preserve its previous visibility");
   assert.ok(!nowPlayingView.includes("orderedQueue.slice("), "collapsed queue preserves the same items and order");
   assert.ok(nowPlayingView.includes("<Presence show={queueOpen}"), "queue toggles the entire panel with an exit transition");
   assert.ok(nowPlayingView.includes('aria-hidden={!queueOpen || chromeMode === "immersive"}'));
@@ -171,14 +192,18 @@ test("queue and shared bottom controls follow the compact Zune layout", () => {
 
 test("now playing enters in layered Zune order without delaying transport", () => {
   assert.ok(nowPlayingView.includes('isEntering ? "stage-entering"'));
-  assert.ok(nowPlayingView.includes('wallRevealStarted ? "wall-reveal-started"'));
-  assert.ok(nowPlayingView.includes("onInitialRevealStart={handleInitialWallRevealStart}"));
+  assert.ok(!nowPlayingView.includes("onInitialRevealStart"), "metadata is independent of canvas startup");
   assert.ok(animationCss.includes(".stage-entering .now-side-panel"));
-  assert.ok(cssRule(animationCss, ".stage-entering .now-track-card").includes("opacity: 0"));
-  assert.ok(animationCss.includes(".stage-entering.wall-reveal-started .now-track-card"));
+  assert.ok(!animationCss.includes(".stage-entering .now-track-card"), "the FLIP target always has final geometry");
+  assert.ok(cssRule(animationCss, ".stage-entering .now-track-copy").includes("now-track-info-enter"));
   assert.ok(animationCss.includes(".stage-entering .now-transport"));
   assert.ok(animationCss.includes("animation: now-queue-enter var(--motion-nowQueue) var(--motion-nowQueueDelay)"));
-  assert.ok(animationCss.includes("animation: now-track-info-enter var(--motion-nowCard) var(--motion-nowCardDelay)"));
+  assert.ok(animationCss.includes("animation: now-track-info-enter var(--motion-coverInfo) var(--motion-coverInfoDelay)"));
+});
+
+test("reduced motion positions lyrics immediately after a long seek", () => {
+  const reduced = motionCss.slice(motionCss.indexOf("@media (prefers-reduced-motion: reduce)"));
+  assert.match(reduced, /\.lyrics-line\s*\{[^}]*transition-property:\s*opacity;[^}]*translate3d\(0, var\(--lyrics-y\), 0\)/);
 });
 
 test("lyrics word fill follows the media clock at animation-frame cadence", () => {
@@ -261,7 +286,7 @@ test("mosaic canvas overlays the recovered point-light field at bounded resoluti
 
 test("mosaic reveals immediately while covers decode progressively without text placeholders", () => {
   assert.ok(!mosaicCanvasSource.includes("await preloadWallImages(wallAlbums)"));
-  assert.ok(mosaicCanvasSource.includes("preloadWallImagesProgressively(wallAlbums)"));
+  assert.ok(mosaicCanvasSource.includes("preloadWallImagesProgressively(wallAlbums, wallCache)"));
   assert.ok(mosaicCanvasSource.includes("WALL_IMAGE_LOAD_CONCURRENCY"));
   assert.ok(mosaicCanvasSource.includes("withImageLoadSlot"));
   assert.ok(mosaicCanvasSource.includes("MAX_WALL_IMAGE_EDGE"));
